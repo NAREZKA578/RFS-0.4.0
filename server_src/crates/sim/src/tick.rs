@@ -12,7 +12,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use crate::ballistics::{BallisticsCalculator, BallisticsConfig, RICOCHET_ELASTICITY};
-use crate::physics::{ShipPhysics, ShipPhysicsConfig, ShipPhysicsState, yaw_heading};
+use crate::physics::{yaw_heading, ShipPhysics, ShipPhysicsConfig, ShipPhysicsState};
 
 /// How much of the kinetic energy of a ram becomes hull damage.
 ///
@@ -803,7 +803,10 @@ impl TickSystem {
             .filter_map(|(id, p)| {
                 let seed = *seeds.get(id)?;
                 p.set_pose(
-                    seed.position, seed.rotation, seed.velocity, seed.angular_velocity,
+                    seed.position,
+                    seed.rotation,
+                    seed.velocity,
+                    seed.angular_velocity,
                 );
                 p.update(FIXED_DT, seed.throttle, seed.rudder);
                 Some((*id, p.get_state()))
@@ -814,12 +817,14 @@ impl TickSystem {
 
         // Phase 3 (the ships write guard only): the serial merge verbatim.
         let mut ships = self.ships.write();
+        let mut sunk_ids: Vec<EntityId> = Vec::new();
         for (id, prev, mut state, _seed) in updates {
             // Bug №57: a ship that finished sinking leaves the simulation —
             // the old code kept it around forever with an empty sink-timer
             // body.
             if state.has_sunk {
                 ships.remove(&id);
+                sunk_ids.push(id);
                 result.events.push(GameEvent::ShipSunk {
                     ship: id,
                     position: state.transform.position,
@@ -861,6 +866,13 @@ impl TickSystem {
                     rudder_angle: ship.rudder_angle(),
                     throttle: ship.throttle(),
                 });
+            }
+        }
+        drop(ships);
+        if !sunk_ids.is_empty() {
+            let mut physics = self.ship_physics.write();
+            for id in sunk_ids {
+                physics.remove(&id);
             }
         }
     }
@@ -1015,13 +1027,7 @@ impl TickSystem {
             // makes that hold without comparing depths afterwards.
             let obstacle_hit = map
                 .as_ref()
-                .and_then(|m| {
-                    m.swept_obstacle(
-                        proj.prev_position,
-                        proj.position,
-                        broadphase,
-                    )
-                });
+                .and_then(|m| m.swept_obstacle(proj.prev_position, proj.position, broadphase));
             if let Some((target, kind, position, penetration)) = obstacle_hit {
                 collisions.push(CollisionEvent {
                     tick: self.current_tick,
@@ -1488,12 +1494,14 @@ impl TickSystem {
     pub fn add_ship(&self, ship: Ship) {
         // Bug №743: the integrator is born with its ship, configured from the
         // ship class the loader built it from.
-        let physics =
-            ShipPhysics::new(ShipPhysicsConfig::from_ship_config(ship.config()));
+        let physics = ShipPhysics::new(ShipPhysicsConfig::from_ship_config(ship.config()));
         self.ship_physics.write().insert(ship.entity_id(), physics);
         self.ships.write().insert(ship.entity_id(), Arc::new(ship));
     }
 
+    // Bug №876: no server_src caller today; kept per the dead-is-not-removed
+    // policy (see also №605).
+    #[allow(dead_code)]
     pub fn remove_ship(&self, entity_id: EntityId) {
         self.ships.write().remove(&entity_id);
         self.ship_physics.write().remove(&entity_id);
@@ -1525,6 +1533,7 @@ impl TickSystem {
         // Unbounded spawn is a DoS/OOM (256 clients x 30Hz x 12s), so the count is
         // capped. Reject non-finite ballistics too: they would create immortal shells.
         if !projectile.position.is_finite()
+            || !projectile.prev_position.is_finite()
             || !projectile.velocity.is_finite()
             || !projectile.lifetime.is_finite()
         {

@@ -6,14 +6,9 @@
 
 use crate::render::materials::{Material, MaterialLibrary};
 use crate::render::meshes::{Mesh, MeshLibrary};
-use crate::render::textures::{
-    SamplerDesc, Texture, TextureFilterMode, TextureLibrary, TextureWrapMode,
-};
-use crate::rhi::{
-    AddressMode, BorderColor, CompareOp, Device, FilterMode, Pipeline, Sampler, ShaderModule,
-    ShaderModuleDesc,
-};
+use crate::render::textures::{SamplerDesc, Texture, TextureLibrary};
 use crate::rhi::command::pass::render::RenderPass;
+use crate::rhi::{Device, Pipeline, Sampler, ShaderModule, ShaderModuleDesc};
 use glam::{Vec2, Vec4};
 use std::collections::HashMap;
 use std::path::Path;
@@ -90,18 +85,30 @@ impl ResourceManager {
         Some(mesh)
     }
 
-    /// Creates a primitive mesh
+    /// Creates a primitive mesh.
+    ///
+    /// #262: device-backed construction where reachable - GPU buffers are created/uploaded
+    /// when the device accepts them; failure leaves a CPU mesh and is logged.
     pub fn create_primitive_mesh(&mut self, name: &str, mesh_type: PrimitiveMeshType) -> Arc<Mesh> {
         if let Some(mesh) = self.mesh_library.get(name) {
             return mesh;
         }
 
-        let mesh = match mesh_type {
+        let mut mesh = match mesh_type {
             PrimitiveMeshType::Cube => Mesh::cube(name, 1.0),
             PrimitiveMeshType::Sphere => Mesh::sphere(name, 0.5, 32, 32),
             PrimitiveMeshType::Plane => Mesh::plane(name, 1.0, 1.0),
             PrimitiveMeshType::Cylinder => Mesh::cylinder(name, 0.5, 1.0, 32),
         };
+
+        if let Err(e) = mesh.create_buffers(&self.device) {
+            crate::error!(
+                "resource_manager",
+                "primitive mesh {}: GPU buffer upload failed, keeping CPU mesh: {}",
+                name,
+                e
+            );
+        }
 
         let arc_mesh = self.mesh_library.add(name, mesh);
         self.stats.meshes_loaded += 1;
@@ -157,13 +164,14 @@ impl ResourceManager {
         )
         .map_err(|e| crate::rhi::RhiError::BackendError(format!("the '{name}' texture: {e}")))?;
         // The counter must not claim a texture arrived when the upload failed:
-        // it is used as evidence that assets are present on the GPU.
-        // Registered in the library rather than wrapped in a bare `Arc`: an
-        // unregistered texture is unreachable from `clear()`, so it outlives the
-        // manager and its GPU memory is never released.
-        if texture.upload_data(&data_bytes, &self.device) {
-            self.stats.textures_loaded += 1;
+        // it is used as evidence that assets are present on the GPU. A failed
+        // upload must also not register a broken texture in the library (#1012).
+        if !texture.upload_data(&data_bytes, &self.device) {
+            return Err(crate::rhi::RhiError::BackendError(format!(
+                "the '{name}' texture upload failed"
+            )));
         }
+        self.stats.textures_loaded += 1;
         Ok(self.texture_library.add(name, texture))
     }
 
@@ -182,7 +190,11 @@ impl ResourceManager {
             ProceduralTextureGenerator::Gray(v) => {
                 vec![Vec4::new(v, v, v, 1.0); (width * height) as usize]
             }
-            ProceduralTextureGenerator::Checkerboard { size, color_a, color_b } => {
+            ProceduralTextureGenerator::Checkerboard {
+                size,
+                color_a,
+                color_b,
+            } => {
                 let mut data = Vec::with_capacity((width * height) as usize);
                 for y in 0..height {
                     for x in 0..width {
@@ -217,8 +229,8 @@ impl ResourceManager {
                         let mut amplitude = 1.0f32;
                         let mut frequency = scale;
                         for _ in 0..octaves {
-                            value += amplitude * ((x as f32 * frequency).sin()
-                                * (y as f32 * frequency).cos());
+                            value += amplitude
+                                * ((x as f32 * frequency).sin() * (y as f32 * frequency).cos());
                             amplitude *= 0.5;
                             frequency *= 2.0;
                         }
@@ -263,11 +275,14 @@ impl ResourceManager {
             &self.device,
         )
         .map_err(|e| crate::rhi::RhiError::BackendError(format!("the '{name}' texture: {e}")))?;
-        // Same reason as `create_color_texture`: the library owns the texture, so
-        // `clear()` can actually reach it.
-        if texture.upload_data(&data_bytes, &self.device) {
-            self.stats.textures_loaded += 1;
+        // Same reason as `create_color_texture`: a failed upload must not
+        // register a broken texture in the library (#1012).
+        if !texture.upload_data(&data_bytes, &self.device) {
+            return Err(crate::rhi::RhiError::BackendError(format!(
+                "the '{name}' texture upload failed"
+            )));
         }
+        self.stats.textures_loaded += 1;
         Ok(self.texture_library.add(name, texture))
     }
 
@@ -283,11 +298,21 @@ impl ResourceManager {
         config: PbrMaterialConfig,
     ) -> Arc<crate::render::materials::PbrMaterial> {
         let mut material = crate::render::materials::PbrMaterial::new(name);
-        material.set_albedo([config.albedo.x, config.albedo.y, config.albedo.z, config.albedo.w]);
+        material.set_albedo([
+            config.albedo.x,
+            config.albedo.y,
+            config.albedo.z,
+            config.albedo.w,
+        ]);
         material.set_roughness(config.roughness);
         material.set_metallic(config.metallic);
         material.set_ao(config.ao);
-        material.set_emissive([config.emissive.x, config.emissive.y, config.emissive.z, config.emissive.w]);
+        material.set_emissive([
+            config.emissive.x,
+            config.emissive.y,
+            config.emissive.z,
+            config.emissive.w,
+        ]);
         material.set_normal_intensity(config.normal_scale);
         material.set_packed_material(config.two_sided);
         self.material_library.add_pbr(material.clone());
@@ -402,15 +427,17 @@ impl ResourceManager {
         use crate::rhi::{
             BlendFactor, BlendOp, ColorBlendAttachment, ColorBlendState, CompareOp,
             CullMode as RhiCullMode, DepthStencilState, FrontFace, InputAssemblyState,
-            PipelineShaderStage, PolygonMode, RasterizerState,
-            ShaderStage as RhiShaderStage, VertexInputState,
+            PipelineShaderStage, PolygonMode, RasterizerState, ShaderStage as RhiShaderStage,
+            VertexInputState,
         };
 
-        let vertex_shader = self.load_shader(
-            &desc.vertex_shader,
-            &desc.vertex_shader_path,
-            ShaderStage::Vertex,
-        )?;
+        let vertex_shader_path = if desc.vertex_shader_path.is_empty() {
+            &desc.vertex_shader
+        } else {
+            &desc.vertex_shader_path
+        };
+        let vertex_shader =
+            self.load_shader(&desc.vertex_shader, vertex_shader_path, ShaderStage::Vertex)?;
         let fragment_shader = desc.fragment_shader.as_ref().and_then(|s| {
             let path = desc.fragment_shader_path.as_deref().unwrap_or(s);
             self.load_shader(s, path, ShaderStage::Fragment)
@@ -435,14 +462,18 @@ impl ResourceManager {
                 stride: std::mem::size_of::<crate::render::meshes::Vertex>() as u32,
                 input_rate: crate::rhi::VertexInputRate::Vertex,
             }],
-            attributes: desc.vertex_layout.attributes.iter().enumerate().map(|(i, a)| {
-                crate::rhi::VertexAttribute {
+            attributes: desc
+                .vertex_layout
+                .attributes
+                .iter()
+                .enumerate()
+                .map(|(i, a)| crate::rhi::VertexAttribute {
                     location: i as u32,
                     binding: 0,
                     format: crate::rhi::Format::from(a.format),
                     offset: a.offset,
-                }
-            }).collect(),
+                })
+                .collect(),
         };
 
         let pipeline_desc = crate::rhi::GraphicsPipelineDesc {
@@ -496,7 +527,10 @@ impl ResourceManager {
         // The device is the only path that attaches a native pipeline handle.
         // `GraphicsPipeline::new` would leave `backend: None` and the pipeline
         // would be unusable while still looking complete.
-        let pipeline = match self.device.create_graphics_pipeline(&pipeline_desc, &render_pass, &[]) {
+        let pipeline = match self
+            .device
+            .create_graphics_pipeline(&pipeline_desc, &render_pass, &[])
+        {
             Ok(pipeline) => pipeline,
             Err(e) => {
                 crate::error!(
@@ -521,39 +555,38 @@ impl ResourceManager {
             return None;
         }
         let arc_pipeline = Arc::new(pipeline);
-        self.pipelines.insert(name.to_string(), arc_pipeline.clone());
+        self.pipelines
+            .insert(name.to_string(), arc_pipeline.clone());
         self.stats.pipelines_created += 1;
         Some(arc_pipeline)
     }
 
     /// Creates a sampler
-    pub fn create_sampler(&mut self, name: &str, desc: SamplerDesc) -> Arc<Sampler> {
+    pub fn create_sampler(&mut self, name: &str, desc: SamplerDesc) -> Option<Arc<Sampler>> {
         if let Some(sampler) = self.samplers.get(name) {
-            return sampler.clone();
+            return Some(sampler.clone());
         }
 
-        let rhi_desc = crate::rhi::SamplerDesc {
-            mag_filter: map_filter_mode(desc.filter_mode),
-            min_filter: map_filter_mode(desc.filter_mode),
-            mipmap_mode: FilterMode::Linear,
-            address_mode_u: map_wrap_mode(desc.wrap_mode),
-            address_mode_v: map_wrap_mode(desc.wrap_mode),
-            address_mode_w: map_wrap_mode(desc.wrap_mode),
-            mip_lod_bias: desc.lod_bias,
-            max_anisotropy: desc.anisotropy,
-            compare_enable: false,
-            compare_op: CompareOp::Always,
-            min_lod: desc.min_lod,
-            max_lod: desc.max_lod,
-            border_color: BorderColor::FloatOpaqueBlack,
-            unnormalized_coordinates: false,
-        };
+        // Bug №124: reuse the render->RHI sampler bridge instead of maintaining a
+        // lossy local mapping that drops mip/filter/border semantics.
+        let rhi_desc = desc.to_rhi();
 
-        let sampler = Sampler::new(rhi_desc);
+        let sampler = match self.device.create_sampler_from_desc(&rhi_desc) {
+            Ok(sampler) => sampler,
+            Err(e) => {
+                crate::error!(
+                    "resource_manager",
+                    "the device refused to create sampler '{}': {}",
+                    name,
+                    e
+                );
+                return None;
+            }
+        };
         let arc_sampler = Arc::new(sampler);
         self.samplers.insert(name.to_string(), arc_sampler.clone());
 
-        arc_sampler
+        Some(arc_sampler)
     }
 
     /// Gets the mesh library
@@ -584,6 +617,7 @@ impl ResourceManager {
         self.shaders.clear();
         self.pipelines.clear();
         self.samplers.clear();
+        self.render_passes.clear();
         self.stats = ResourceStats::default();
     }
 
@@ -641,7 +675,8 @@ impl ResourceManager {
             return None;
         }
         let arc = Arc::new(pass);
-        self.render_passes.insert(desc.render_pass.clone(), arc.clone());
+        self.render_passes
+            .insert(desc.render_pass.clone(), arc.clone());
         Some(arc)
     }
 }
@@ -688,6 +723,11 @@ pub enum PrimitiveMeshType {
 }
 
 /// Shader stage
+///
+/// Bug №126: this enum used to be missing tessellation, mesh, task, callable,
+/// and intersection stages that `rhi::types::ShaderStage` already exposes.
+/// Variants are appended (not reordered) to keep the existing `as u32`
+/// discriminants stable for cache keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShaderStage {
     Vertex,
@@ -698,6 +738,12 @@ pub enum ShaderStage {
     AnyHit,
     ClosestHit,
     Miss,
+    TessellationControl,
+    TessellationEvaluation,
+    Mesh,
+    Task,
+    Callable,
+    Intersection,
 }
 
 /// Pipeline description.
@@ -813,27 +859,7 @@ impl From<Format> for crate::rhi::Format {
             Format::R32G32Float => crate::rhi::Format::R32G32_SFLOAT,
             Format::R32Float => crate::rhi::Format::R32_SFLOAT,
             Format::R8G8B8A8Unorm => crate::rhi::Format::RGBA8_UNORM,
-            Format::R8G8B8A8Srgb => crate::rhi::Format::B8G8R8A8_SRGB,
+            Format::R8G8B8A8Srgb => crate::rhi::Format::RGBA8_SRGB,
         }
-    }
-}
-
-
-
-/// Map a render filter mode to an RHI filter mode
-fn map_filter_mode(mode: TextureFilterMode) -> FilterMode {
-    match mode {
-        TextureFilterMode::Nearest => FilterMode::Nearest,
-        _ => FilterMode::Linear,
-    }
-}
-
-/// Map a render wrap mode to an RHI address mode
-fn map_wrap_mode(mode: TextureWrapMode) -> AddressMode {
-    match mode {
-        TextureWrapMode::Repeat => AddressMode::Repeat,
-        TextureWrapMode::MirroredRepeat => AddressMode::MirroredRepeat,
-        TextureWrapMode::ClampToEdge => AddressMode::ClampToEdge,
-        TextureWrapMode::ClampToBorder => AddressMode::ClampToBorder,
     }
 }

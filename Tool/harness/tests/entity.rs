@@ -1,6 +1,6 @@
 use rfs_core::entity::*;
-use rfs_core::math::{Vec3f, Bounds, Transform};
-use rfs_core::packet::{EntityId, EntityType, StationType, PlayerPosture, ProjectileType};
+use rfs_core::math::{Bounds, Transform, Vec3f};
+use rfs_core::packet::{EntityId, EntityType, PlayerPosture, ProjectileType, StationType};
 
 fn make_ship() -> ShipEntity {
     ShipEntity {

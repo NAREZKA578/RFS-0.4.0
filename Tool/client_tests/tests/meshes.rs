@@ -28,13 +28,22 @@ fn mesh_buffers_reach_the_gpu_with_their_geometry() {
         panic!("no Vulkan device available");
     }
     let device = backend
-        .create_device(&devices[0], &DeviceDesc { features: Features::default(), ..Default::default() })
+        .create_device(
+            &devices[0],
+            &DeviceDesc {
+                features: Features::default(),
+                ..Default::default()
+            },
+        )
         .expect("create device");
 
     let mut mesh = Mesh::cube("cube", 1.0);
     let vertex_count = mesh.vertices.len();
     let index_count = mesh.indices.len();
-    assert!(vertex_count > 0 && index_count > 0, "the primitive should have geometry");
+    assert!(
+        vertex_count > 0 && index_count > 0,
+        "the primitive should have geometry"
+    );
 
     mesh.create_buffers(&device).expect(
         "buffer creation is the whole point of this test; a discarded error would \
@@ -43,8 +52,14 @@ fn mesh_buffers_reach_the_gpu_with_their_geometry() {
 
     let vertex_buffer = mesh.vertex_buffer().expect("vertex buffer");
     let index_buffer = mesh.index_buffer().expect("index buffer");
-    assert!(vertex_buffer.has_gpu_backing(), "vertex buffer has no GPU backing");
-    assert!(index_buffer.has_gpu_backing(), "index buffer has no GPU backing");
+    assert!(
+        vertex_buffer.has_gpu_backing(),
+        "vertex buffer has no GPU backing"
+    );
+    assert!(
+        index_buffer.has_gpu_backing(),
+        "index buffer has no GPU backing"
+    );
 
     // Sizes must match the data actually submitted, not a guess.
     assert_eq!(
@@ -195,10 +210,7 @@ fn plane_triangles_face_the_same_way_as_their_vertex_normals() {
              — back-face culling would discard it"
         );
         // And the plane's shading normal is +Y, so it must be visible from above.
-        assert!(
-            n.y > 0.0,
-            "the plane must face up, got {n:?}"
-        );
+        assert!(n.y > 0.0, "the plane must face up, got {n:?}");
     }
 }
 

@@ -13,7 +13,6 @@
 //! ## Supported Graphics APIs (the honest list, bug №796)
 //! - Vulkan 1.3 — the only backend that renders; Windows-only.
 //! - Direct3D 12 / Direct3D 11 — skeletons returning NotSupported.
-//! - OpenGL — stub, slated for removal by owner decision (bug №719).
 //!
 //! ## Architecture
 //! The render graph declares many passes; the live frame today is drawn
@@ -38,10 +37,9 @@ pub mod net_world;
 // Re-export common types from render for convenience
 pub use render::{
     Camera, CameraController, Entity, Light, LightProbe, Material, MaterialLibrary, Mesh,
-    MeshLibrary, OrthographicCamera, ParticleEmitter, ParticleSystem,
-    PerspectiveCamera, PostProcessConfig, RenderContext, RenderGraph, RenderStats, Renderer,
-    RendererConfig, Scene, ShadowConfig, Transform, WaterConfig, WaterRenderer, HUD,
-    MAX_LOD_LEVELS,
+    MeshLibrary, OrthographicCamera, ParticleEmitter, ParticleSystem, PerspectiveCamera,
+    PostProcessConfig, RenderContext, RenderGraph, RenderStats, Renderer, RendererConfig, Scene,
+    ShadowConfig, Transform, WaterConfig, WaterRenderer, HUD, MAX_LOD_LEVELS,
 };
 
 // Re-export RHI types for convenience

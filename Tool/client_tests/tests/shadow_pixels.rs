@@ -28,7 +28,7 @@ use rhi::types::{Extent2D, Features};
 use rhi::RhiConfig;
 
 const EXTENT: u32 = 256;
-const SHADER: &[u8] = include_bytes!("../assets/shaders/shadow.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/shadow.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -42,7 +42,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -79,11 +82,7 @@ fn the_shadow_map_holds_the_geometry() {
     // The light in front of the cube, looking at it.
     let light_space = light_view_projection(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, 50.0);
     assert!(
-        ShadowPass::update_light(
-            &state,
-            &device,
-            &[light_space],
-        ),
+        ShadowPass::update_light(&state, &device, &[light_space],),
         "the light's uniform upload must succeed"
     );
 

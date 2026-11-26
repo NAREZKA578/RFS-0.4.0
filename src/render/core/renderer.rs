@@ -63,6 +63,13 @@ pub struct Renderer {
     /// The surface is kept alive here because it owns the loader that destroys
     /// the `VkSurfaceKHR`, and it must outlive the swapchain.
     presentation: Option<Presentation>,
+
+    /// Optional debug dump requests (env-gated from main). Taken as one-shot per frame match.
+    dump_scene_color_path: Option<std::path::PathBuf>,
+    dump_presented_path: Option<std::path::PathBuf>,
+    dump_frame: Option<u32>,
+    /// Monotonic frame counter for debug dump matching.
+    render_frame_index: u32,
 }
 
 /// A surface and the swapchain presenting to it.
@@ -119,12 +126,13 @@ fn select_physical_device(
             .position(|device| device.name.to_lowercase().contains(&needle))
         {
             let selected = devices.swap_remove(index);
-            println!("[render] GPU selected by RFS_GPU preference: {}", selected.name);
+            println!(
+                "[render] GPU selected by RFS_GPU preference: {}",
+                selected.name
+            );
             return Ok(selected);
         }
-        println!(
-            "[render] preferred GPU '{needle}' not found; falling back to the device ranking"
-        );
+        println!("[render] preferred GPU '{needle}' not found; falling back to the device ranking");
     }
 
     let rank = |device_type: crate::rhi::core::PhysicalDeviceType| match device_type {
@@ -138,7 +146,10 @@ fn select_physical_device(
             .memory_properties
             .memory_heaps
             .iter()
-            .filter(|heap| heap.flags.contains(crate::rhi::types::MemoryHeapFlags::DEVICE_LOCAL))
+            .filter(|heap| {
+                heap.flags
+                    .contains(crate::rhi::types::MemoryHeapFlags::DEVICE_LOCAL)
+            })
             .map(|heap| heap.size)
             .max()
             .unwrap_or(0)
@@ -226,6 +237,10 @@ impl Renderer {
             last_execution_summary: String::new(),
             last_execution_health: (Vec::new(), Vec::new(), Vec::new()),
             presentation: None,
+            dump_scene_color_path: None,
+            dump_presented_path: None,
+            dump_frame: None,
+            render_frame_index: 0,
         })
     }
 
@@ -257,9 +272,10 @@ impl Renderer {
         // chain as handed over, and `self` is borrowed immutably below.
         let mut old = self.presentation.take();
         let swapchain = match old.as_mut() {
-            Some(existing) => self
-                .device
-                .create_swapchain(&surface, request, Some(&mut existing.swapchain))?,
+            Some(existing) => {
+                self.device
+                    .create_swapchain(&surface, request, Some(&mut existing.swapchain))?
+            }
             None => self.device.create_swapchain(&surface, request, None)?,
         };
         self.presentation = Some(Presentation { surface, swapchain });
@@ -293,7 +309,9 @@ impl Renderer {
     /// not for whatever the RHI would have preferred, so anything registering
     /// a pass has to read it from here after `attach_presentation`.
     pub fn presentation_format(&self) -> Option<Format> {
-        self.presentation.as_ref().and_then(|p| p.swapchain.rhi_format())
+        self.presentation
+            .as_ref()
+            .and_then(|p| p.swapchain.rhi_format())
     }
 
     /// The size of the presentation images, which follows the window.
@@ -306,9 +324,10 @@ impl Renderer {
 
     /// The render graph, for registering passes.
     ///
-    /// Needed because nothing else registers them: `RenderGraph::initialize`
-    /// does not add passes, and `add_pass` has no caller, so without this a
-    /// pass could not be added to a graph at all.
+    /// Pass registration is application-owned: `RenderGraph::initialize`
+    /// initializes resources and already-added pass nodes, but does not add
+    /// passes. The application registers passes via this accessor before
+    /// `Renderer::initialize()`/first frame (see `src/main.rs`).
     pub fn render_graph_mut(&mut self) -> &mut RenderGraph {
         &mut self.render_graph
     }
@@ -320,7 +339,6 @@ impl Renderer {
             GraphicsApi::Vulkan => RenderApi::Vulkan,
             GraphicsApi::Direct3D12 => RenderApi::Direct3D12,
             GraphicsApi::Direct3D11 => RenderApi::Direct3D11,
-            GraphicsApi::OpenGL => RenderApi::OpenGL,
         };
         let physical_device = device.physical_device();
         config.device_name = physical_device.name.clone();
@@ -348,9 +366,15 @@ impl Renderer {
         config
     }
 
-    /// Initialize the renderer with a scene
+    /// Initialize the renderer with a scene.
+    ///
+    /// This initializes the render graph's resources and any passes that were
+    /// already registered on it. It does **not** register passes: pass
+    /// registration is application-owned and must happen before initialization
+    /// (for example via [`Self::render_graph_mut`]). Initializing a graph with
+    /// no registered passes leaves it valid but empty; see bug #139/#103.
     pub fn initialize(&mut self, scene: &mut Scene) {
-        // Initialize render graph passes
+        // Initialize graph resources and already-registered passes.
         self.render_graph
             .initialize(&self.device, &self.context, scene);
     }
@@ -360,6 +384,7 @@ impl Renderer {
         if !self.running {
             return;
         }
+        self.render_frame_index = self.render_frame_index.saturating_add(1);
         self.stats.begin_frame();
 
         // Calculate delta time
@@ -426,7 +451,7 @@ impl Renderer {
                     // from the new chain. Logging matters: without it, a failed
                     // rebuild and a stale acquire look identical from outside.
                     Err(RhiError::SwapchainOutOfDate) => {
-                        self.rebuild_presentation();
+                        self.rebuild_presentation("acquire_out_of_date");
                         return;
                     }
                     Err(e) => {
@@ -445,7 +470,12 @@ impl Renderer {
             }
             None => {
                 // Headless. Say so once per frame rather than silently.
-                self.context.set_presentation(None, self.context.resolution, Vec::new(), Vec::new());
+                self.context.set_presentation(
+                    None,
+                    self.context.resolution,
+                    Vec::new(),
+                    Vec::new(),
+                );
                 0
             }
         };
@@ -554,11 +584,45 @@ impl Renderer {
             }
         }
 
-        if self.presentation.is_some() {
-            let presentation = self
-                .presentation
-                .as_mut()
-                .expect("presentation presence was just checked");
+        // Debug dumps: do before present. Presented swapchain image must be
+        // downloaded before vkQueuePresentKHR; after present it's no longer acquired.
+        if self.dump_frame == Some(self.render_frame_index)
+            && (self.dump_scene_color_path.is_some() || self.dump_presented_path.is_some())
+        {
+            if let Err(e) = self.device.wait_idle() {
+                crate::error!("renderer", "dump wait_idle failed: {e}");
+            }
+            if let Some(path) = self.dump_scene_color_path.take() {
+                match self.dump_graph_texture_png("scene_color", &path) {
+                    Ok(true) => crate::info!(
+                        "renderer",
+                        "dumped scene_color frame {} -> {}",
+                        self.render_frame_index,
+                        path.display()
+                    ),
+                    Ok(false) => {
+                        crate::warn!("renderer", "dump scene_color: resource/texture unavailable")
+                    }
+                    Err(e) => crate::error!("renderer", "dump scene_color failed: {e}"),
+                }
+            }
+            if let Some(path) = self.dump_presented_path.take() {
+                match self.dump_presented_png(&path) {
+                    Ok(true) => crate::info!(
+                        "renderer",
+                        "dumped presented frame {} -> {}",
+                        self.render_frame_index,
+                        path.display()
+                    ),
+                    Ok(false) => {
+                        crate::warn!("renderer", "dump presented: presentation view unavailable")
+                    }
+                    Err(e) => crate::error!("renderer", "dump presented failed: {e}"),
+                }
+            }
+        }
+
+        if let Some(presentation) = self.presentation.as_mut() {
             // The submit that just ran signalled this slot's semaphore, and
             // consuming it is what releases the image for the next acquire.
             // `render_finished_semaphore` returns the slot the *last* submit
@@ -568,7 +632,10 @@ impl Renderer {
                 .backend_resource()
                 .map(|backend| backend.render_finished_semaphore())
                 .unwrap_or_else(crate::rhi::ash::vk::Semaphore::null);
-            if let Err(e) = presentation.swapchain.present(acquired_index, render_finished) {
+            if let Err(e) = presentation
+                .swapchain
+                .present(acquired_index, render_finished)
+            {
                 // Bug #649: an out-of-date chain has to be rebuilt here too, not
                 // only on the acquire path. The present is where a suboptimal
                 // chain is first reported (Bug #640), and the acquire only
@@ -580,7 +647,7 @@ impl Renderer {
                 // return, because the frame has already been recorded and
                 // submitted. It rebuilds and lets the frame go.
                 if matches!(e, RhiError::SwapchainOutOfDate) {
-                    self.rebuild_presentation();
+                    self.rebuild_presentation("present_out_of_date");
                 } else {
                     crate::error!("renderer", "present failed: {e}");
                 }
@@ -611,6 +678,9 @@ impl Renderer {
         let width = width.max(1);
         let height = height.max(1);
         self.context.resolution = crate::rhi::types::Extent2D::new(width, height);
+        if self.presentation.is_none() {
+            self.context.presentation_extent = self.context.resolution;
+        }
 
         // The context's own depth texture is deliberately *not* cleared here.
         //
@@ -629,7 +699,7 @@ impl Renderer {
         // stale dimensions. Order does not matter between this and the rebuild
         // below — both happen before the next frame is recorded — but both must
         // happen before it, which is why neither is deferred to `render_frame`.
-        self.render_graph.resize(width, height);
+        self.render_graph.resize(width, height, Some(&self.device));
 
         // Rebuild the swapchain at the new extent.
         //
@@ -657,52 +727,77 @@ impl Renderer {
                 height,
                 present_mode: crate::rhi::present::PresentMode::Fifo,
             };
-            match self
-                    .device
-                    .create_swapchain(&presentation.surface, request, Some(&mut presentation.swapchain))
-                {
-                    Ok(swapchain) => {
-                        presentation.swapchain = swapchain;
-                        // Bug №289: assigning above drops the previous `Swapchain`,
-                        // and its `Drop` destroys the image views that any framebuffer
-                        // cached for those images still references. Bumping the
-                        // generation is what tells passes their cache is stale; without
-                        // it a resize that leaves the extent unchanged serves a dead
-                        // framebuffer and the driver reports an invalid `VkImageView`
-                        // at the next `beginRenderPass`.
-                        self.context.swapchain_generation =
-                            self.context.swapchain_generation.wrapping_add(1);
-                    }
-                    Err(e) => {
-                        // Reported rather than swallowed: a resize that could not
-                        // rebuild the chain leaves presentation permanently broken,
-                        // and the next frames will fail to acquire for a reason that
-                        // has nothing to do with acquire itself.
-                        crate::error!("renderer", "swapchain rebuild on resize failed: {e}");
-                    }
+            let old_generation = self.context.swapchain_generation;
+            let old_extent = presentation.swapchain.extent();
+            let old_format = presentation.swapchain.rhi_format();
+            match self.device.create_swapchain(
+                &presentation.surface,
+                request,
+                Some(&mut presentation.swapchain),
+            ) {
+                Ok(swapchain) => {
+                    presentation.swapchain = swapchain;
+                    // Bug №289: assigning above drops the previous `Swapchain`,
+                    // and its `Drop` destroys the image views that any framebuffer
+                    // cached for those images still references. Bumping the
+                    // generation is what tells passes their cache is stale; without
+                    // it a resize that leaves the extent unchanged serves a dead
+                    // framebuffer and the driver reports an invalid `VkImageView`
+                    // at the next `beginRenderPass`.
+                    self.context.swapchain_generation =
+                        self.context.swapchain_generation.wrapping_add(1);
+                    let new_extent = self
+                        .presentation
+                        .as_ref()
+                        .map(|p| p.swapchain.extent())
+                        .unwrap_or(old_extent);
+                    let new_format = self
+                        .presentation
+                        .as_ref()
+                        .and_then(|p| p.swapchain.rhi_format());
+                    crate::warn!(
+                        "renderer",
+                        "swapchain rebuilt (resize): {old_extent:?}/{old_format:?}/gen={old_generation} -> {new_extent:?}/{new_format:?}/gen={}",
+                        self.context.swapchain_generation
+                    );
                 }
-                // Same reason as in `rebuild_presentation`: the new handles have to
-                // reach the context now, or the next frame renders through the
-                // retired chain.
-                self.refresh_presentation_state();
+                Err(e) => {
+                    // Reported rather than swallowed: a resize that could not
+                    // rebuild the chain leaves presentation permanently broken,
+                    // and the next frames will fail to acquire for a reason that
+                    // has nothing to do with acquire itself.
+                    crate::error!(
+                        "renderer",
+                        "swapchain rebuild on resize failed: {e} (requested {width}x{height}, old_extent={old_extent:?}, old_format={old_format:?}, gen={old_generation})"
+                    );
+                }
             }
+            // Same reason as in `rebuild_presentation`: the new handles have to
+            // reach the context now, or the next frame renders through the
+            // retired chain.
+            self.refresh_presentation_state();
+        }
     }
 
     /// Rebuild the presentation chain from the surface's current extent.
     ///
-    /// Two callers: `resize`, which knows the new size, and `acquire` reporting
-    /// out of date, which does not — the surface itself is then the authority.
-    /// Falling back to `context.resolution` only when the surface reports nothing
-    /// keeps a zero extent from producing a 1x1 chain that then fails again.
-    fn rebuild_presentation(&mut self) {
+    /// Two callers: `resize`, which knows the new size, and `acquire`/present
+    /// reporting out of date, which do not — the surface itself is then the
+    /// authority. Falling back to `context.resolution` only when the surface
+    /// reports nothing keeps a zero extent from producing a 1x1 chain that then
+    /// fails again.
+    fn rebuild_presentation(&mut self, reason: &str) {
         if self.presentation.is_none() {
-            crate::warn!("renderer", "out-of-date presentation but no surface to rebuild from");
+            crate::warn!(
+                "renderer",
+                "out-of-date presentation but no surface to rebuild from (reason={reason})"
+            );
             return;
         }
         // The surface is the authority here, because the caller that reaches this
-        // path (a failed acquire) does not know the new size — only the surface
-        // does. `context.resolution` is the fallback when the surface reports
-        // nothing.
+        // path (a failed acquire/present) does not know the new size — only the
+        // surface does. `context.resolution` is the fallback when the surface
+        // reports nothing.
         let extent = self.presentation_extent();
         let (width, height) = if extent.width > 0 && extent.height > 0 {
             (extent.width, extent.height)
@@ -717,8 +812,26 @@ impl Renderer {
         // is not an error — the chain is rebuilt when the window returns, which
         // arrives as a resize.
         if width == 0 || height == 0 {
+            crate::warn!(
+                "renderer",
+                "presentation rebuild skipped (reason={reason}, extent={width}x{height})"
+            );
             return;
         }
+        let old_generation = self.context.swapchain_generation;
+        let (old_extent, old_format) = match self.presentation.as_ref() {
+            Some(presentation) => (
+                presentation.swapchain.extent(),
+                presentation.swapchain.rhi_format(),
+            ),
+            None => {
+                crate::warn!(
+                    "renderer",
+                    "out-of-date presentation but no surface to rebuild from (reason={reason})"
+                );
+                return;
+            }
+        };
         let Some(presentation) = self.presentation.as_mut() else {
             return;
         };
@@ -727,29 +840,36 @@ impl Renderer {
             height,
             present_mode: crate::rhi::present::PresentMode::Fifo,
         };
-        match self
-            .device
-            .create_swapchain(&presentation.surface, request, Some(&mut presentation.swapchain))
-        {
+        match self.device.create_swapchain(
+            &presentation.surface,
+            request,
+            Some(&mut presentation.swapchain),
+        ) {
             Ok(swapchain) => {
-                crate::warn!("renderer", "presentation rebuilt at {width}x{height}");
                 presentation.swapchain = swapchain;
-                // Republish immediately: until the context knows the new handles,
-                // a pass would build a framebuffer from the retired chain.
+                // Bug №289/resize parity: out-of-date/suboptimal rebuilds also retire
+                // swapchain image views. Bump generation so framebuffer caches keyed by
+                // (extent, generation) invalidate even when extent is unchanged.
+                self.context.swapchain_generation =
+                    self.context.swapchain_generation.wrapping_add(1);
+                let (new_extent, new_format) = (
+                    presentation.swapchain.extent(),
+                    presentation.swapchain.rhi_format(),
+                );
+                crate::warn!(
+                    "renderer",
+                    "presentation rebuilt (reason={reason}): {old_extent:?}/{old_format:?}/gen={old_generation} -> {new_extent:?}/{new_format:?}/gen={}",
+                    self.context.swapchain_generation
+                );
+                // Republish once: until the context knows the new handles, a pass
+                // would build a framebuffer from the retired chain.
                 self.refresh_presentation_state();
             }
-            Err(e) => crate::error!("renderer", "presentation rebuild failed: {e}"),
+            Err(e) => crate::error!(
+                "renderer",
+                "presentation rebuild failed (reason={reason}): {e} (requested {width}x{height}, old_extent={old_extent:?}, old_format={old_format:?}, gen={old_generation})"
+            ),
         }
-        // The context must be republish now, not on the next acquire.
-        //
-        // Without this the passes keep building framebuffers from the *previous*
-        // chain's image handles, and rendering continues against views the driver
-        // has already retired — which surfaced as
-        // VUID-VkRenderPassBeginInfo-framebuffer-parameter: pAttachments[0]
-        // VkImageView ... is invalid. The acquire path does this on every frame,
-        // which is why the frame after a successful rebuild is the first one with
-        // valid handles.
-        self.refresh_presentation_state();
     }
 
     /// Copy the current chain's format, extent and image handles into the context.
@@ -817,13 +937,15 @@ impl Renderer {
         // swapchain destroying *its* views does not touch ours.
         let previous = std::mem::take(&mut self.context.presentation_texture_views);
         if !previous.is_empty() {
-            let stale: Vec<crate::rhi::core::device::Releasable<'_>> =
-                previous.iter().map(crate::rhi::core::device::Releasable::TextureView).collect();
+            let stale: Vec<crate::rhi::core::device::Releasable<'_>> = previous
+                .iter()
+                .map(crate::rhi::core::device::Releasable::TextureView)
+                .collect();
             self.device.release_many(&stale);
         }
 
         for &image in swapchain.images().iter() {
-            let texture = self.device.adopt_texture(
+            let texture = match self.device.adopt_texture(
                 crate::rhi::TextureDesc {
                     width,
                     height,
@@ -843,7 +965,18 @@ impl Renderer {
                     queue_family_indices: Vec::new(),
                 },
                 image,
-            );
+            ) {
+                Ok(texture) => texture,
+                Err(e) => {
+                    crate::error!(
+                        "renderer",
+                        "typed adoption for a swapchain image failed: {e}; passes needing a \
+                         typed view will fall back to the raw handles"
+                    );
+                    self.context.set_presentation_texture_views(Vec::new());
+                    return;
+                }
+            };
             match self.device.create_texture_view(
                 &texture,
                 &crate::rhi::TextureViewDesc {
@@ -934,6 +1067,102 @@ impl Renderer {
     /// Get device
     pub fn device(&self) -> &Arc<Device> {
         &self.device
+    }
+
+    /// Dump a named graph texture to PNG for diagnostics/evidence.
+    ///
+    /// Returns `Ok(true)` if dumped, `Ok(false)` if resource/texture unavailable.
+    pub fn dump_graph_texture_png(
+        &self,
+        name: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<bool, String> {
+        let Some(resource) = self.render_graph.get_resource(name) else {
+            return Ok(false);
+        };
+        let Some(texture) = resource.texture().cloned() else {
+            return Ok(false);
+        };
+        self.dump_texture_png(&texture, name, path, None)
+    }
+
+    /// Configure one-shot debug dumps for a specific frame index.
+    pub fn set_debug_dumps(
+        &mut self,
+        scene_color_path: Option<std::path::PathBuf>,
+        presented_path: Option<std::path::PathBuf>,
+        frame: Option<u32>,
+    ) {
+        self.dump_scene_color_path = scene_color_path;
+        self.dump_presented_path = presented_path;
+        self.dump_frame = frame;
+    }
+
+    /// Dump the currently presented swapchain image to PNG for diagnostics/evidence.
+    ///
+    /// Returns `Ok(true)` if dumped, `Ok(false)` if presentation view unavailable.
+    /// Swapchain images are externally-owned/untracked; pass PresentSrc layout.
+    pub fn dump_presented_png(&self, path: impl AsRef<std::path::Path>) -> Result<bool, String> {
+        let idx = self.context.swapchain_image_index as usize;
+        let Some(view) = self.context.presentation_texture_views.get(idx) else {
+            return Ok(false);
+        };
+        let texture = view.texture().clone();
+        self.dump_texture_png(
+            &texture,
+            "presented",
+            path,
+            Some(crate::rhi::TextureLayout::PresentSrc),
+        )
+    }
+
+    fn dump_texture_png(
+        &self,
+        texture: &crate::rhi::Texture,
+        name: &str,
+        path: impl AsRef<std::path::Path>,
+        layout: Option<crate::rhi::TextureLayout>,
+    ) -> Result<bool, String> {
+        let width = texture.width();
+        let height = texture.height();
+        let format = texture.format();
+        let mut bytes = match layout {
+            Some(layout) => self
+                .device
+                .download_texture_with_layout(texture, 0, 0, layout)
+                .map_err(|e| format!("download {name}: {e}"))?,
+            None => self
+                .device
+                .download_texture(texture, 0, 0)
+                .map_err(|e| format!("download {name}: {e}"))?,
+        };
+        let expected = (width as usize) * (height as usize) * 4;
+        if bytes.len() < expected {
+            return Err(format!(
+                "download {name}: got {} bytes, expected at least {expected} for {width}x{height}",
+                bytes.len()
+            ));
+        }
+        bytes.truncate(expected);
+        // Normalize to RGBA8 for PNG output.
+        match format {
+            crate::rhi::Format::B8G8R8A8_UNORM | crate::rhi::Format::B8G8R8A8_SRGB => {
+                for px in bytes.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+            }
+            crate::rhi::Format::RGBA8_UNORM => {}
+            _ => {
+                return Err(format!(
+                    "dump {name}: unsupported format {format:?} for PNG dump (add conversion if needed)"
+                ));
+            }
+        }
+        let img = image::RgbaImage::from_raw(width, height, bytes)
+            .ok_or_else(|| format!("dump {name}: failed to build RGBA image"))?;
+        img.save(path.as_ref())
+            .map_err(|e| format!("dump {name} to {:?}: {e}", path.as_ref()))?;
+        Ok(true)
     }
 
     /// Get swapchain

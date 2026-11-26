@@ -2,9 +2,9 @@
 //
 // Covers: ShaderFormat, ShaderModule, ShaderLibrary, stage constants.
 
-use rhi::shader::stage;
 use rhi::shader::library::{ShaderLibrary, ShaderLibraryDesc};
 use rhi::shader::module::{ShaderFormat, ShaderModule, ShaderModuleDesc};
+use rhi::shader::stage;
 
 #[test]
 fn shader_format_variants() {
@@ -74,14 +74,12 @@ fn shader_library_add_and_get() {
 #[test]
 fn shader_library_prepopulated_desc() {
     let desc = ShaderLibraryDesc {
-        modules: vec![
-            ShaderModuleDesc {
-                code: vec![],
-                format: ShaderFormat::Glsl,
-                entry_point: Some("main".to_string()),
-                name: Some("pre".to_string()),
-            },
-        ],
+        modules: vec![ShaderModuleDesc {
+            code: vec![],
+            format: ShaderFormat::Glsl,
+            entry_point: Some("main".to_string()),
+            name: Some("pre".to_string()),
+        }],
         name: "lib".to_string(),
     };
     let lib = ShaderLibrary::new(desc);
@@ -105,7 +103,9 @@ fn shader_stage_constants_are_type() {
 
 #[test]
 fn shader_reflection_new_and_empty() {
-    use rhi::shader::reflection::{ShaderReflection, ScalarType, ShaderVariable, ShaderVariableType};
+    use rhi::shader::reflection::{
+        ScalarType, ShaderReflection, ShaderVariable, ShaderVariableType,
+    };
     let empty = ShaderReflection::default();
     assert!(empty.is_empty());
     assert_eq!(empty.push_constant_size(), 0);

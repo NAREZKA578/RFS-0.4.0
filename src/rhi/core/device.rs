@@ -3,12 +3,12 @@
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
 use crate::backend::common::{BackendResource, ReleaseKind};
-use crate::present::{Swapchain, SwapchainRequest, WindowSurface};
 use crate::command::pass::render::{
     Framebuffer, FramebufferAttachment, FramebufferDesc, RenderPass, RenderPassDesc,
 };
 use crate::error::RhiResult;
 use crate::pipeline::graphics::{GraphicsPipeline, GraphicsPipelineDesc};
+use crate::present::{Swapchain, SwapchainRequest, WindowSurface};
 use crate::resource::{
     AddressMode, Buffer, BufferDesc, FilterMode, Sampler, SamplerDesc, Texture, TextureDesc,
     TextureView, TextureViewDesc,
@@ -39,11 +39,26 @@ pub struct MemoryType {
     pub heap_index: u32,
 }
 
-/// Memory heap
-#[derive(Debug, Clone)]
+/// Canonical physical-device memory heap metadata.
+///
+/// Bug №124: `rhi::memory::heap::MemoryHeap` is unified as a type alias to this
+/// canonical shape (the former `index` field had no in-workspace users). The
+/// `to_indexed`/`memory::heap::from_core` compatibility helpers remain for
+/// source compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryHeap {
     pub size: u64,
     pub flags: MemoryHeapFlags,
+}
+
+impl MemoryHeap {
+    /// Converts this canonical heap into the indexed allocator-oriented heap type.
+    ///
+    /// Bug №124: `memory::heap::MemoryHeap` is unified with this type; `index` is
+    /// accepted for source compatibility and ignored.
+    pub fn to_indexed(self, _index: u32) -> crate::memory::heap::MemoryHeap {
+        self
+    }
 }
 
 /// Queue family
@@ -111,6 +126,15 @@ pub enum Releasable<'a> {
     Texture(&'a Texture),
     TextureView(&'a TextureView),
     Framebuffer(&'a Framebuffer),
+    Buffer(&'a crate::resource::Buffer),
+    Sampler(&'a crate::resource::Sampler),
+    ShaderModule(&'a crate::shader::module::ShaderModule),
+    DescriptorSetLayout(&'a crate::descriptor::layout::DescriptorSetLayout),
+    DescriptorSet(&'a crate::descriptor::set::DescriptorSet),
+
+    RenderPass(&'a crate::command::pass::render::RenderPass),
+    GraphicsPipeline(&'a crate::pipeline::GraphicsPipeline),
+    ComputePipeline(&'a crate::pipeline::compute::ComputePipeline),
 }
 
 /// Logical device
@@ -191,10 +215,7 @@ impl Device {
     ///
     /// Found while fixing №314 in the pipeline path: fixing pipelines alone
     /// would have left every pipeline unable to reach a usable pass.
-    pub fn create_render_pass(
-        &self,
-        desc: &RenderPassDesc,
-    ) -> crate::error::RhiResult<RenderPass> {
+    pub fn create_render_pass(&self, desc: &RenderPassDesc) -> crate::error::RhiResult<RenderPass> {
         if let Some(backend) = &self.backend_resource {
             return backend.create_render_pass(desc);
         }
@@ -268,6 +289,7 @@ impl Device {
             max_anisotropy: anisotropy,
             ..Default::default()
         };
+        desc.validate()?;
         let Some(backend) = &self.backend_resource else {
             return Err(crate::error::RhiError::BackendError(
                 "active backend cannot create samplers".into(),
@@ -288,6 +310,7 @@ impl Device {
     /// a sampler without a native handle cannot be bound to anything, and a
     /// caller that believes it has one draws with a broken descriptor.
     pub fn create_sampler_from_desc(&self, desc: &SamplerDesc) -> crate::error::RhiResult<Sampler> {
+        desc.validate()?;
         let Some(backend) = &self.backend_resource else {
             return Err(crate::error::RhiError::BackendError(
                 "active backend cannot create samplers".into(),
@@ -324,6 +347,7 @@ impl Device {
             sharing_mode: SharingMode::Exclusive,
             queue_family_indices: Vec::new(),
         };
+        desc.validate()?;
         let Some(backend) = &self.backend_resource else {
             return Err(crate::error::RhiError::BackendError(
                 "active backend cannot create textures".into(),
@@ -342,6 +366,7 @@ impl Device {
     /// is exactly the defect, so returning one again would reintroduce it with
     /// the signature as cover.
     pub fn create_texture_from_desc(&self, desc: &TextureDesc) -> RhiResult<Texture> {
+        desc.validate()?;
         let Some(backend) = &self.backend_resource else {
             return Err(crate::error::RhiError::BackendError(
                 "active backend cannot create textures".into(),
@@ -356,7 +381,12 @@ impl Device {
     /// view used to come back as a handle-less stand-in reported as a success.
     /// A view without a native handle cannot be bound to anything, so the
     /// caller only found out when the draw produced nothing.
-    pub fn create_texture_view(&self, texture: &Texture, desc: &TextureViewDesc) -> RhiResult<TextureView> {
+    pub fn create_texture_view(
+        &self,
+        texture: &Texture,
+        desc: &TextureViewDesc,
+    ) -> RhiResult<TextureView> {
+        desc.validate(texture)?;
         let Some(backend) = &self.backend_resource else {
             return Err(crate::error::RhiError::BackendError(
                 "active backend cannot create texture views".into(),
@@ -370,7 +400,12 @@ impl Device {
     /// Bug #642: same shape as [`Self::create_sampler`]. A refused buffer came
     /// back as a handle-less stand-in, and an upload into it wrote nowhere.
     /// The refusal travels to the caller now, and there is no fallback here.
-    pub fn create_buffer(&self, size: u64, usage: BufferUsage, cpu_visible: bool) -> crate::error::RhiResult<Buffer> {
+    pub fn create_buffer(
+        &self,
+        size: u64,
+        usage: BufferUsage,
+        cpu_visible: bool,
+    ) -> crate::error::RhiResult<Buffer> {
         let memory_flags = if cpu_visible {
             MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_COHERENT
         } else {
@@ -397,6 +432,11 @@ impl Device {
     /// buffer used to come back as a handle-less stand-in reported as a
     /// success, and an upload into it then wrote nowhere.
     pub fn create_buffer_from_desc(&self, desc: &BufferDesc) -> RhiResult<Buffer> {
+        if !desc.is_valid() {
+            return Err(crate::error::RhiError::BackendError(
+                "invalid buffer description".into(),
+            ));
+        }
         let Some(backend) = &self.backend_resource else {
             return Err(crate::error::RhiError::BackendError(
                 "active backend cannot create buffers".into(),
@@ -444,7 +484,13 @@ impl Device {
     /// cannot give you a current view" and "here is what was there before" are
     /// different statements, and only one of them is true. The error used to be
     /// discarded, so a stale read looked exactly like a current one.
-    pub fn buffer_data(&self, buffer: &Buffer) -> Option<&[u8]> {
+    ///
+    /// Returns an owned copy (`Vec<u8>`) rather than a borrowed slice tied to
+    /// `&self`. The previous `&[u8]` form bound the slice lifetime to the device,
+    /// not to the buffer mapping, which allowed a caller to keep bytes alive past
+    /// buffer release/remap (UAF footgun, bug #718). Copying is cheap for readback
+    /// paths and makes the API safe by construction.
+    pub fn buffer_data(&self, buffer: &Buffer) -> Option<Vec<u8>> {
         let gpu = buffer.backend()?;
         if gpu.mapped == 0 {
             return None;
@@ -454,7 +500,12 @@ impl Device {
                 return None;
             }
         }
-        Some(unsafe { std::slice::from_raw_parts(gpu.mapped as *const u8, buffer.size() as usize) })
+        let len = buffer.size() as usize;
+        let mut out = vec![0u8; len];
+        unsafe {
+            std::ptr::copy_nonoverlapping(gpu.mapped as *const u8, out.as_mut_ptr(), len);
+        }
+        Some(out)
     }
 
     /// Upload data to a texture (delegated to the backend when available).
@@ -462,6 +513,7 @@ impl Device {
     /// Returns the backend's result rather than discarding it, for the same
     /// reason as [`Self::upload_buffer`].
     pub fn upload_texture(&self, texture: &Texture, data: &[u8]) -> RhiResult<()> {
+        texture.desc().validate()?;
         let Some(backend) = &self.backend_resource else {
             // Nothing was written; see `upload_buffer` for why this is an error
             // rather than a success.
@@ -644,7 +696,7 @@ impl Device {
 
     /// Give back a presentation frame whose submit will not happen. Bug №282.
     ///
-    /// See [`BackendResource::cancel_presentation_frame`](crate::backend::BackendResource::cancel_presentation_frame).
+    /// See `BackendResource::cancel_presentation_frame` on the active backend resource.
     pub fn cancel_presentation_frame(&self) {
         if let Some(backend) = &self.backend_resource {
             backend.cancel_presentation_frame();
@@ -652,31 +704,31 @@ impl Device {
     }
 
     /// Destroy a texture now instead of at device teardown.
-///
-/// Bug №289: objects go into a teardown list that is only walked at
-/// `vkDestroyDevice`. A texture replaced on every resize therefore stayed
-/// resident in VRAM for the whole session — one leak per resize step, which is
-/// not visible in any test and very visible in a long play session.
-///
-/// Waits for the device to be idle first, because Vulkan forbids destroying an
-/// object the GPU may still be reading. That is affordable here: callers release
-/// on resize, not per frame.
-pub fn release_texture(&self, texture: &crate::resource::Texture) {
-    let Some(backend) = &self.backend_resource else {
-        return;
-    };
-    backend.release_texture(texture);
-}
+    ///
+    /// Bug №289: objects go into a teardown list that is only walked at
+    /// `vkDestroyDevice`. A texture replaced on every resize therefore stayed
+    /// resident in VRAM for the whole session — one leak per resize step, which is
+    /// not visible in any test and very visible in a long play session.
+    ///
+    /// Waits for the device to be idle first, because Vulkan forbids destroying an
+    /// object the GPU may still be reading. That is affordable here: callers release
+    /// on resize, not per frame.
+    pub fn release_texture(&self, texture: &crate::resource::Texture) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_texture(texture);
+    }
 
-/// Destroy a framebuffer now instead of at device teardown.
-///
-/// Same reasoning as [`release_texture`](Self::release_texture); see bug №289.
-pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Framebuffer) {
-    let Some(backend) = &self.backend_resource else {
-        return;
-    };
-    backend.release_framebuffer(framebuffer);
-}
+    /// Destroy a framebuffer now instead of at device teardown.
+    ///
+    /// Same reasoning as [`release_texture`](Self::release_texture); see bug №289.
+    pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Framebuffer) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_framebuffer(framebuffer);
+    }
 
     /// Destroy a texture view now instead of at device teardown.
     ///
@@ -688,6 +740,83 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
             return;
         };
         backend.release_texture_view(view);
+    }
+
+    /// Destroy a buffer now instead of at device teardown.
+    ///
+    /// Same resize/rebuild leak class as textures/framebuffers: pass-internal and
+    /// screen-sized buffers replaced on resize must be released explicitly or they
+    /// remain in the backend teardown list for the whole session.
+    pub fn release_buffer(&self, buffer: &crate::resource::Buffer) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_buffer(buffer);
+    }
+
+    /// Destroy a sampler now instead of at device teardown.
+    pub fn release_sampler(&self, sampler: &crate::resource::Sampler) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_sampler(sampler);
+    }
+
+    /// Destroy a shader module now instead of at device teardown.
+    pub fn release_shader_module(&self, module: &crate::shader::module::ShaderModule) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_shader_module(module);
+    }
+
+    /// Destroy a descriptor set layout now instead of at device teardown.
+    pub fn release_descriptor_set_layout(
+        &self,
+        layout: &crate::descriptor::layout::DescriptorSetLayout,
+    ) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_descriptor_set_layout(layout);
+    }
+
+    /// Destroy a descriptor set's backing pool now instead of at device teardown.
+    ///
+    /// Descriptor sets are pool-allocated; Vulkan frees sets when the pool is destroyed.
+    /// This releases the pool tracked for the set. Safe to call on sets without backing.
+    pub fn release_descriptor_set(&self, set: &crate::descriptor::set::DescriptorSet) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_descriptor_set(set);
+    }
+
+    /// Destroy a render pass now instead of at device teardown.
+    pub fn release_render_pass(&self, pass: &crate::command::pass::render::RenderPass) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_render_pass(pass);
+    }
+
+    /// Destroy a graphics pipeline now instead of at device teardown.
+    pub fn release_graphics_pipeline(&self, pipeline: &crate::pipeline::GraphicsPipeline) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_graphics_pipeline(pipeline);
+    }
+
+    /// Destroy a compute pipeline now instead of at device teardown.
+    ///
+    /// Compute pipelines own a pipeline layout in Vulkan backends; implementations
+    /// must release both to avoid tracked-object growth.
+    pub fn release_compute_pipeline(&self, pipeline: &crate::pipeline::compute::ComputePipeline) {
+        let Some(backend) = &self.backend_resource else {
+            return;
+        };
+        backend.release_compute_pipeline(pipeline);
     }
 
     /// How many backend objects are still alive and waiting for teardown.
@@ -713,7 +842,11 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
     /// reachable only as raw `u64` handles, so a pass could target the window and
     /// could not target an offscreen texture — which made the window path impossible
     /// to verify by reading pixels back.
-    pub fn adopt_texture(&self, desc: crate::resource::TextureDesc, image_handle: u64) -> Texture {
+    pub fn adopt_texture(
+        &self,
+        desc: crate::resource::TextureDesc,
+        image_handle: u64,
+    ) -> RhiResult<Texture> {
         crate::resource::Texture::adopt(desc, image_handle)
     }
 
@@ -721,6 +854,16 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
     pub fn tracked_object_summary(&self) -> String {
         match &self.backend_resource {
             Some(backend) => backend.tracked_object_summary(),
+            None => String::new(),
+        }
+    }
+
+    /// Backend-neutral staging pool diagnostics (#834/#805).
+    ///
+    /// Returns an empty string for backends without staging pool telemetry.
+    pub fn staging_pool_summary(&self) -> String {
+        match &self.backend_resource {
+            Some(backend) => backend.staging_pool_summary(),
             None => String::new(),
         }
     }
@@ -740,20 +883,79 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
         let Some(backend) = &self.backend_resource else {
             return;
         };
-        let raw: Vec<(ReleaseKind, u64)> = objects
-            .iter()
-            .filter_map(|item| match item {
+        let mut raw: Vec<(ReleaseKind, u64)> = Vec::with_capacity(objects.len());
+        for item in objects {
+            match item {
                 Releasable::Texture(texture) => {
-                    texture.backend().map(|gpu| (ReleaseKind::Image, gpu.handle))
+                    if let Some(gpu) = texture.backend() {
+                        raw.push((ReleaseKind::Image, gpu.handle));
+                    }
                 }
                 Releasable::TextureView(view) => {
-                    view.backend().map(|gpu| (ReleaseKind::ImageView, gpu.handle))
+                    if let Some(gpu) = view.backend() {
+                        raw.push((ReleaseKind::ImageView, gpu.handle));
+                    }
                 }
-                Releasable::Framebuffer(framebuffer) => framebuffer
-                    .backend()
-                    .map(|gpu| (ReleaseKind::Framebuffer, gpu.handle)),
-            })
-            .collect();
+                Releasable::Framebuffer(framebuffer) => {
+                    if let Some(gpu) = framebuffer.backend() {
+                        raw.push((ReleaseKind::Framebuffer, gpu.handle));
+                    }
+                }
+                Releasable::Buffer(buffer) => {
+                    if let Some(gpu) = buffer.backend() {
+                        raw.push((ReleaseKind::Buffer, gpu.handle));
+                    }
+                }
+                Releasable::Sampler(sampler) => {
+                    if let Some(gpu) = sampler.backend() {
+                        raw.push((ReleaseKind::Sampler, gpu.handle));
+                    }
+                }
+                Releasable::ShaderModule(module) => {
+                    if let Some(gpu) = module.backend() {
+                        raw.push((ReleaseKind::ShaderModule, gpu.handle));
+                    }
+                }
+                Releasable::DescriptorSetLayout(layout) => {
+                    if let Some(gpu) = layout.backend() {
+                        raw.push((ReleaseKind::DescriptorSetLayout, gpu.handle));
+                    }
+                }
+                Releasable::DescriptorSet(set) => {
+                    if let Some(gpu) = set.backend() {
+                        raw.push((ReleaseKind::DescriptorSet, gpu.handle));
+                        if gpu.memory != 0 {
+                            raw.push((ReleaseKind::DescriptorPool, gpu.memory));
+                        }
+                    }
+                }
+                Releasable::RenderPass(pass) => {
+                    if let Some(gpu) = pass.backend() {
+                        raw.push((ReleaseKind::RenderPass, gpu.handle));
+                    }
+                }
+                Releasable::GraphicsPipeline(pipeline) => {
+                    if let Some(gpu) = pipeline.backend() {
+                        raw.push((ReleaseKind::GraphicsPipeline, gpu.handle));
+                        // Vulkan stores pipeline layout handle in GpuResource.memory and
+                        // tracks it separately; releasing both avoids layout leaks.
+                        if gpu.memory != 0 {
+                            raw.push((ReleaseKind::PipelineLayout, gpu.memory));
+                        }
+                    }
+                }
+                Releasable::ComputePipeline(pipeline) => {
+                    if let Some(gpu) = pipeline.backend() {
+                        raw.push((ReleaseKind::ComputePipeline, gpu.handle));
+                        // Vulkan stores pipeline layout handle in GpuResource.memory and
+                        // tracks it separately; releasing both avoids layout leaks.
+                        if gpu.memory != 0 {
+                            raw.push((ReleaseKind::PipelineLayout, gpu.memory));
+                        }
+                    }
+                }
+            }
+        }
         backend.release_many(&raw);
     }
 
@@ -888,8 +1090,16 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
         self.create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
             attachments: vec![
-                FramebufferAttachment { texture_view: view, layer: 0, mip_level: 0 },
-                FramebufferAttachment { texture_view: depth_view, layer: 0, mip_level: 0 },
+                FramebufferAttachment {
+                    texture_view: view,
+                    layer: 0,
+                    mip_level: 0,
+                },
+                FramebufferAttachment {
+                    texture_view: depth_view,
+                    layer: 0,
+                    mip_level: 0,
+                },
             ],
             width,
             height,
@@ -909,10 +1119,15 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
         width: u32,
         height: u32,
     ) -> RhiResult<Framebuffer> {
-        let (_texture, view) = Texture::adopt_backend_image(width, height, format, image, image_view);
+        let (_texture, view) =
+            Texture::adopt_backend_image(width, height, format, image, image_view);
         self.create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
-            attachments: vec![FramebufferAttachment { texture_view: view, layer: 0, mip_level: 0 }],
+            attachments: vec![FramebufferAttachment {
+                texture_view: view,
+                layer: 0,
+                mip_level: 0,
+            }],
             width,
             height,
             layers: 1,
@@ -928,7 +1143,9 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
         sets: &[&crate::descriptor::DescriptorSet],
         vertex_buffer: Option<(&Buffer, u32)>,
         vertex_count: u32,
+        instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
         clear_values: &[ClearValue],
     ) -> RhiResult<()> {
         if let Some(backend) = &self.backend_resource {
@@ -938,7 +1155,9 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
                 sets,
                 vertex_buffer,
                 vertex_count,
+                instance_count,
                 first_vertex,
+                first_instance,
                 clear_values,
             );
         }
@@ -959,7 +1178,9 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
         index_buffer: Option<(&Buffer, u32)>,
         index_type: IndexType,
         vertex_count: u32,
+        instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
         index_count: u32,
         first_index: u32,
         vertex_offset: i32,
@@ -974,7 +1195,9 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
                 index_buffer,
                 index_type,
                 vertex_count,
+                instance_count,
                 first_vertex,
+                first_instance,
                 index_count,
                 first_index,
                 vertex_offset,
@@ -995,6 +1218,24 @@ pub fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Fr
     ) -> RhiResult<Vec<u8>> {
         if let Some(backend) = &self.backend_resource {
             return backend.download_texture(texture, mip_level, array_layer);
+        }
+        Err(crate::error::RhiError::BackendError(
+            "active backend cannot download textures".into(),
+        ))
+    }
+
+    /// Read a texture mip/array slice back when the caller knows the current layout.
+    ///
+    /// Intended for externally-owned/untracked images such as swapchain images.
+    pub fn download_texture_with_layout(
+        &self,
+        texture: &Texture,
+        mip_level: u32,
+        array_layer: u32,
+        layout: crate::resource::TextureLayout,
+    ) -> RhiResult<Vec<u8>> {
+        if let Some(backend) = &self.backend_resource {
+            return backend.download_texture_with_layout(texture, mip_level, array_layer, layout);
         }
         Err(crate::error::RhiError::BackendError(
             "active backend cannot download textures".into(),

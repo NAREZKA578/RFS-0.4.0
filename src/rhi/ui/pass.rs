@@ -42,11 +42,23 @@ use super::{UiError, UiResult};
 pub fn ui_ortho_projection(width: u32, height: u32) -> [f32; 16] {
     let w = width.max(1) as f32;
     let h = height.max(1) as f32;
-        [
-            2.0 / w, 0.0, 0.0, 0.0, // column 0
-            0.0, -2.0 / h, 0.0, 0.0, // column 1
-        0.0, 0.0, 0.0, 0.0, // column 2
-        -1.0, 1.0, 0.0, 1.0, // column 3: translation
+    [
+        2.0 / w,
+        0.0,
+        0.0,
+        0.0, // column 0
+        0.0,
+        -2.0 / h,
+        0.0,
+        0.0, // column 1
+        0.0,
+        0.0,
+        0.0,
+        0.0, // column 2
+        -1.0,
+        1.0,
+        0.0,
+        1.0, // column 3: translation
     ]
 }
 
@@ -84,9 +96,6 @@ pub(crate) fn overlay_pass_desc(format: Format) -> crate::command::pass::render:
         attachments: vec![AttachmentDescription {
             format,
             samples: crate::types::SampleCount::X1,
-            // Load, not Clear: the UI composites *over* what is already there.
-            // Clear is right only for the offscreen variant, which has nothing
-            // to preserve — see `new_offscreen`.
             // Load, not Clear: the UI composites *over* what is already there.
             // Clear is right only for the offscreen variant, which has nothing
             // to preserve — see `new_offscreen`.
@@ -150,10 +159,15 @@ impl UiRenderPass {
     /// `Clear` rather than `Load`: an offscreen texture has no 3D frame to
     /// preserve, and starting from `Undefined` makes the untouched part of the
     /// image a known value rather than a guess.
-    pub fn new_offscreen(device: &Device, format: Format, width: u32, height: u32) -> UiResult<Self> {
+    pub fn new_offscreen(
+        device: &Device,
+        format: Format,
+        width: u32,
+        height: u32,
+    ) -> UiResult<Self> {
         use crate::command::pass::render::{
-            AttachmentDescription, AttachmentReference, LoadOp, PipelineBindPoint,
-            RenderPassDesc, StoreOp, SubpassDescription,
+            AttachmentDescription, AttachmentReference, LoadOp, PipelineBindPoint, RenderPassDesc,
+            StoreOp, SubpassDescription,
         };
         use crate::resource::TextureLayout;
 
@@ -169,14 +183,14 @@ impl UiRenderPass {
                     initial_layout: TextureLayout::Undefined,
                     // The one difference that matters: not `PresentSrc`.
                     // `ColorAttachmentOptimal`, not `TransferSrcOptimal`.
-            // `Device::download_texture` derives its barrier's `oldLayout` from
-            // the texture's *usage flags* - COLOR_ATTACHMENT_OPTIMAL for a
-            // colour attachment - so a pass that already leaves the image in
-            // TRANSFER_SRC_OPTIMAL makes that barrier lie about the old layout.
-            // Validation rejected it as `VUID-vkCmdDraw-None-09600` and the
-            // readback came back empty. Geometry already ends here, which is why
-            // the same readback is clean for it.
-            final_layout: TextureLayout::ColorAttachmentOptimal,
+                    // `Device::download_texture` derives its barrier's `oldLayout` from
+                    // the texture's *usage flags* - COLOR_ATTACHMENT_OPTIMAL for a
+                    // colour attachment - so a pass that already leaves the image in
+                    // TRANSFER_SRC_OPTIMAL makes that barrier lie about the old layout.
+                    // Validation rejected it as `VUID-vkCmdDraw-None-09600` and the
+                    // readback came back empty. Geometry already ends here, which is why
+                    // the same readback is clean for it.
+                    final_layout: TextureLayout::ColorAttachmentOptimal,
                 }],
                 subpasses: vec![SubpassDescription {
                     pipeline_bind_point: PipelineBindPoint::Graphics,
@@ -268,7 +282,10 @@ mod tests {
         let desc = overlay_pass_desc(crate::types::Format::B8G8R8A8_UNORM);
         let attachment = &desc.attachments[0];
         assert!(matches!(attachment.load_op, LoadOp::Load));
-        assert!(matches!(attachment.initial_layout, TextureLayout::PresentSrc));
+        assert!(matches!(
+            attachment.initial_layout,
+            TextureLayout::PresentSrc
+        ));
         assert!(matches!(attachment.final_layout, TextureLayout::PresentSrc));
         // The subpass paints into the attachment as into any colour target.
         assert!(matches!(

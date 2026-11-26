@@ -25,8 +25,7 @@ pub const DEBUG_UTILS_EXT: &CStr = c"VK_EXT_debug_utils";
 /// The first is the generic surface interface; the second is the Win32
 /// platform binding. Both are instance-level — a `VkSurfaceKHR` is created from
 /// the instance, not the device.
-pub const SURFACE_EXTENSIONS: [&CStr; 2] =
-    [c"VK_KHR_surface", c"VK_KHR_win32_surface"];
+pub const SURFACE_EXTENSIONS: [&CStr; 2] = [c"VK_KHR_surface", c"VK_KHR_win32_surface"];
 
 /// Takes anything displayable rather than `&str`, so a caller with a slot number
 /// in the message does not have to allocate a `String` just to borrow it.
@@ -140,7 +139,7 @@ static VALIDATION_ERROR_COUNT: std::sync::atomic::AtomicUsize =
 
 /// How many validation `ERROR` messages have been reported.
 ///
-/// See [`VALIDATION_ERROR_COUNT`] for why this exists. Intended usage is to sample
+/// See `VALIDATION_ERROR_COUNT` above for why this exists. Intended usage is to sample
 /// before and after the operation under test:
 ///
 /// ```ignore
@@ -271,7 +270,8 @@ pub(crate) fn create_instance(config: &RhiConfig) -> RhiResult<Arc<DestroyableIn
         }
     }
 
-    let extension_ptrs: Vec<*const c_char> = enabled_extensions.iter().map(|s| s.as_ptr()).collect();
+    let extension_ptrs: Vec<*const c_char> =
+        enabled_extensions.iter().map(|s| s.as_ptr()).collect();
     let layer_ptrs: Vec<*const c_char> = enabled_layers.iter().map(|s| s.as_ptr()).collect();
 
     let create_info = vk::InstanceCreateInfo {
@@ -289,8 +289,8 @@ pub(crate) fn create_instance(config: &RhiConfig) -> RhiResult<Arc<DestroyableIn
         .map_err(|e| vk_fail(e, "create instance"))?;
 
     let debug_utils_available = has_extension(&available_extensions, DEBUG_UTILS_EXT);
-    let debug_utils = debug_utils_available
-        .then(|| ash::ext::debug_utils::Instance::new(&entry, &instance));
+    let debug_utils =
+        debug_utils_available.then(|| ash::ext::debug_utils::Instance::new(&entry, &instance));
 
     let debug_messenger = if config.validation {
         if let Some(debug_utils) = &debug_utils {
@@ -308,8 +308,9 @@ pub(crate) fn create_instance(config: &RhiConfig) -> RhiResult<Arc<DestroyableIn
             // SAFETY: debug_utils is a valid loader over the live instance; messenger_info's
             // callback pointer refers to the free function `debug_messenger_callback`, which is
             // valid for the process lifetime; no allocator used (None).
-            let messenger = unsafe { debug_utils.create_debug_utils_messenger(&messenger_info, None) }
-                .map_err(|e| vk_fail(e, "create debug messenger"))?;
+            let messenger =
+                unsafe { debug_utils.create_debug_utils_messenger(&messenger_info, None) }
+                    .map_err(|e| vk_fail(e, "create debug messenger"))?;
             Some(messenger)
         } else {
             None

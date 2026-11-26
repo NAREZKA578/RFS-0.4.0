@@ -100,7 +100,10 @@ pub fn report(severity: Severity, subsystem: &'static str, message: impl std::fm
         // Reported on the second sighting so a condition that resolves is not
         // permanently silent, then every hundredth so a long run still shows
         // that it is ongoing.
-        2 => eprintln!("{}{subsystem}: {message} (now repeating)", severity.prefix()),
+        2 => eprintln!(
+            "{}{subsystem}: {message} (now repeating)",
+            severity.prefix()
+        ),
         n if n % 100 == 0 => {
             eprintln!("{}{subsystem}: {message} (x{n})", severity.prefix())
         }

@@ -115,6 +115,25 @@ pub struct ForwardPassState {
     /// objects and the water have to be in front of the *opaque* geometry, and
     /// a depth of their own would be a depth of nothing.
     pub depth: DepthTarget,
+    /// Bug №806: bindings 2-8 (shadows/sampler/lights/clusters) change rarely;
+    /// skip per-item-per-frame descriptor writes when unchanged.
+    pub descriptors_dirty: bool,
+    /// Bug #813: reusable per-frame command buffer to avoid allocations.
+    command_scratch: Vec<Command>,
+    /// Bug #813: reusable descriptor write scratch when descriptors are dirty.
+    write_scratch: Vec<DescriptorWrite>,
+    /// Optional graph resource name for offscreen color target. When set, resolve_target
+    /// uses this graph texture instead of swapchain presentation images.
+    offscreen_color_target: Option<String>,
+    /// Optional graph resource name for offscreen depth target. When set with
+    /// offscreen_color_target, uses this graph depth view instead of pass-owned depth.
+    offscreen_depth_target: Option<String>,
+    /// Cached color view for offscreen target change detection.
+    offscreen_color_view: Option<crate::rhi::TextureView>,
+    /// Cached depth view for offscreen target change detection.
+    offscreen_depth_view: Option<crate::rhi::TextureView>,
+    /// Expected color format for framebuffer/render-pass compatibility.
+    color_format: crate::rhi::Format,
 }
 /// Shared handle to the pass state.
 pub type SharedState = Arc<Mutex<ForwardPassState>>;
@@ -124,6 +143,11 @@ pub type SharedState = Arc<Mutex<ForwardPassState>>;
 /// The light's numbers live in the clustering pass's buffer, so this is only
 /// the description of the light — what the caller writes into that buffer and
 /// what the shadow's matrix is computed from.
+///
+/// Bug #129: this is a pass-local light representation. The canonical scene/light
+/// model is [`crate::render::lighting::Light`]; conversion helpers exist on
+/// `Light` as a migration aid, but the forward pass does not currently consume
+/// this type in its render path.
 #[derive(Debug, Clone, Copy)]
 pub struct ForwardLight {
     pub position: Vec3,
@@ -155,7 +179,11 @@ impl ForwardPass {
         let mut base = BaseRenderPass::new("forward");
         // The shadow map is produced by the shadow pass, and the pass has to
         // come after it: the map is the whole point of the shadow pass.
-        base.add_dependency("shadow", "shadow_map", crate::render::graph::types::ResourceUsage::Sampled);
+        base.add_dependency(
+            "shadow",
+            "shadow_map",
+            crate::render::graph::types::ResourceUsage::Sampled,
+        );
         // The clusters are produced by the clustering pass, and the pass reads
         // the light's index out of them.
         base.add_dependency(
@@ -164,16 +192,17 @@ impl ForwardPass {
             crate::render::graph::types::ResourceUsage::Sampled,
         );
         base.add_output("swapchain");
-        Self {
-            base,
-            state: None,
-        }
+        Self { base, state: None }
     }
 
     /// Build a pass around a new shared state and return both.
     pub fn with_state(state: ForwardPassState) -> (Self, SharedState) {
         let mut base = BaseRenderPass::new("forward");
-        base.add_dependency("shadow", "shadow_map", crate::render::graph::types::ResourceUsage::Sampled);
+        base.add_dependency(
+            "shadow",
+            "shadow_map",
+            crate::render::graph::types::ResourceUsage::Sampled,
+        );
         base.add_dependency(
             "cluster",
             "clusters",
@@ -245,94 +274,98 @@ impl ForwardPass {
         // The descriptor layout: the item's uniform, the frame's uniform, the
         // four cascade maps, the comparison sampler, the lights and the
         // cluster indices.
-        let descriptor_layout = device.create_descriptor_set_layout(
-            &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
-                bindings: vec![
-                    // 0: the item's uniform.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 0,
-                        ty: crate::rhi::DescriptorType::UniformBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::VERTEX | crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    // 1: the frame's uniform.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 1,
-                        ty: crate::rhi::DescriptorType::UniformBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::VERTEX | crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    // 2..=5: the cascade maps.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 2,
-                        ty: crate::rhi::DescriptorType::SampledTexture,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 3,
-                        ty: crate::rhi::DescriptorType::SampledTexture,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 4,
-                        ty: crate::rhi::DescriptorType::SampledTexture,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 5,
-                        ty: crate::rhi::DescriptorType::SampledTexture,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    // 6: the comparison sampler.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 6,
-                        ty: crate::rhi::DescriptorType::Sampler,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    // 7: the lights.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 7,
-                        ty: crate::rhi::DescriptorType::StorageBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    // 8: the cluster indices.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 8,
-                        ty: crate::rhi::DescriptorType::StorageBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                ],
-            },
-        )
-        .map_err(|e| RhiError::BackendError(format!("the forward descriptor layout: {e}")))?;
+        let descriptor_layout = device
+            .create_descriptor_set_layout(
+                &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
+                    bindings: vec![
+                        // 0: the item's uniform.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 0,
+                            ty: crate::rhi::DescriptorType::UniformBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::VERTEX
+                                | crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        // 1: the frame's uniform.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 1,
+                            ty: crate::rhi::DescriptorType::UniformBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::VERTEX
+                                | crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        // 2..=5: the cascade maps.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 2,
+                            ty: crate::rhi::DescriptorType::SampledTexture,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 3,
+                            ty: crate::rhi::DescriptorType::SampledTexture,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 4,
+                            ty: crate::rhi::DescriptorType::SampledTexture,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 5,
+                            ty: crate::rhi::DescriptorType::SampledTexture,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        // 6: the comparison sampler.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 6,
+                            ty: crate::rhi::DescriptorType::Sampler,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        // 7: the lights.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 7,
+                            ty: crate::rhi::DescriptorType::StorageBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        // 8: the cluster indices.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 8,
+                            ty: crate::rhi::DescriptorType::StorageBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                    ],
+                },
+            )
+            .map_err(|e| RhiError::BackendError(format!("the forward descriptor layout: {e}")))?;
 
         // The comparison sampler: a depth image may only be filtered by one,
         // and the RHI refuses anything else for a depth view (§683).
-        let shadow_sampler = device.create_sampler_from_desc(&crate::rhi::resource::SamplerDesc {
-            mag_filter: crate::rhi::FilterMode::Linear,
-            min_filter: crate::rhi::FilterMode::Linear,
-            address_mode_u: crate::rhi::AddressMode::ClampToEdge,
-            address_mode_v: crate::rhi::AddressMode::ClampToEdge,
-            compare_enable: true,
-            compare_op: crate::rhi::CompareOp::LessOrEqual,
-            ..Default::default()
-        })?;
+        let shadow_sampler =
+            device.create_sampler_from_desc(&crate::rhi::resource::SamplerDesc {
+                mag_filter: crate::rhi::FilterMode::Linear,
+                min_filter: crate::rhi::FilterMode::Linear,
+                address_mode_u: crate::rhi::AddressMode::ClampToEdge,
+                address_mode_v: crate::rhi::AddressMode::ClampToEdge,
+                compare_enable: true,
+                compare_op: crate::rhi::CompareOp::LessOrEqual,
+                ..Default::default()
+            })?;
 
         let frame_uniform = device
             .create_buffer(FRAME_UNIFORM_SIZE, crate::rhi::BufferUsage::UNIFORM, true)
@@ -343,9 +376,7 @@ impl ForwardPass {
         for _ in 0..items.len() {
             let uniform = device
                 .create_buffer(ITEM_UNIFORM_SIZE, crate::rhi::BufferUsage::UNIFORM, true)
-                .map_err(|e| {
-                    RhiError::BackendError(format!("the forward item uniform: {e}"))
-                })?;
+                .map_err(|e| RhiError::BackendError(format!("the forward item uniform: {e}")))?;
             let set = device.create_descriptor_set(&descriptor_layout)?;
             device.write_descriptors(
                 &set,
@@ -354,7 +385,11 @@ impl ForwardPass {
                         dst_set: set.clone(),
                         dst_binding: 0,
                         dst_array_element: 0,
-                        descriptors: vec![DescriptorInfo::Buffer(uniform.clone(), 0, ITEM_UNIFORM_SIZE)],
+                        descriptors: vec![DescriptorInfo::Buffer(
+                            uniform.clone(),
+                            0,
+                            ITEM_UNIFORM_SIZE,
+                        )],
                     },
                     DescriptorWrite {
                         dst_set: set.clone(),
@@ -426,7 +461,8 @@ impl ForwardPass {
         // №642: the refusal of the backend is a returned Err now, so the old
         // has_gpu_backing() guard has nothing to guard against — an Ok value
         // is one the backend built.
-        let pipeline = device.create_gpu_graphics_pipeline(&desc, &render_pass, &[&descriptor_layout])?;
+        let pipeline =
+            device.create_gpu_graphics_pipeline(&desc, &render_pass, &[&descriptor_layout])?;
 
         Ok(Self::with_state(ForwardPassState {
             pipeline,
@@ -451,6 +487,14 @@ impl ForwardPass {
             framebuffer_generation: None,
             framebuffer_depth_generation: None,
             depth: DepthTarget::new(),
+            descriptors_dirty: true,
+            command_scratch: Vec::new(),
+            write_scratch: Vec::new(),
+            offscreen_color_target: None,
+            offscreen_depth_target: None,
+            offscreen_color_view: None,
+            offscreen_depth_view: None,
+            color_format,
         }))
     }
 
@@ -463,7 +507,111 @@ impl ForwardPass {
         let Ok(mut state) = state.lock() else {
             return;
         };
-        state.shadow_views = views;
+        // Bug #806: only mark dirty when the actual shadow bindings change.
+        if state.shadow_views != views {
+            state.shadow_views = views;
+            state.descriptors_dirty = true;
+        }
+    }
+
+    /// Bug #851/#854: clear consumer API - copy all cascade shadow views from a
+    /// producer ShadowPass. Mirror/other consumers can use this or `set_shadow_maps`.
+    pub fn sync_shadow_maps_from(
+        state: &SharedState,
+        shadow: &crate::render::passes::shadow::SharedState,
+    ) {
+        let views = crate::render::passes::shadow::ShadowPass::shadow_views(shadow);
+        if !views.is_empty() {
+            Self::set_shadow_maps(state, views);
+        }
+    }
+
+    /// Bug #854: clear consumer API - wire shadow cascade views from render-graph
+    /// resources. Returns the number of depth views applied. Useful for explicit
+    /// producer wiring/tests; execute() also auto-wires when shadow_views is empty.
+    pub fn sync_shadow_maps_from_resources(
+        state: &SharedState,
+        resources: &HashMap<String, GraphResource>,
+    ) -> usize {
+        let views = Self::collect_shadow_views_from_resources(resources);
+        if views.is_empty() {
+            return 0;
+        }
+        let count = views.len();
+        Self::set_shadow_maps(state, views);
+        count
+    }
+
+    /// Bug #854: collect shadow depth views from graph resources using canonical
+    /// and per-cascade names. This keeps auto-wire behavior consistent between
+    /// ForwardPass and MirrorPass without making tests or callers depend on
+    /// producer internals.
+    pub fn collect_shadow_views_from_resources(
+        resources: &HashMap<String, GraphResource>,
+    ) -> Vec<crate::rhi::TextureView> {
+        let mut wired: Vec<crate::rhi::TextureView> = Vec::new();
+        for i in 0..MAX_CASCADES {
+            let n0 = format!("shadow_map_{i}");
+            let n1 = format!("shadow_map_cascade_{i}");
+            let n2 = format!("shadow_cascade_{i}");
+            let found = resources
+                .get(&n0)
+                .or_else(|| resources.get(&n1))
+                .or_else(|| resources.get(&n2))
+                .or_else(|| {
+                    if i == 0 {
+                        resources.get("shadow_map")
+                    } else {
+                        None
+                    }
+                });
+            let Some(resource) = found else {
+                break;
+            };
+            let is_depth = matches!(
+                resource.format,
+                crate::rhi::Format::D32_SFLOAT
+                    | crate::rhi::Format::D32_SFLOAT_S8_UINT
+                    | crate::rhi::Format::D24_UNORM_S8_UINT
+                    | crate::rhi::Format::D16_UNORM
+            );
+            if !is_depth {
+                break;
+            }
+            let Some(view) = resource.view.clone() else {
+                break;
+            };
+            let dup = wired.last().is_some_and(|v| v == &view);
+            if !dup {
+                wired.push(view);
+            }
+        }
+        wired
+    }
+
+    /// Configure offscreen graph-resource targets. When set, the pass renders into
+    /// named graph resources instead of swapchain presentation images. Pass `None`
+    /// to return to swapchain rendering.
+    pub fn set_offscreen_targets(
+        state: &SharedState,
+        color_target: Option<String>,
+        depth_target: Option<String>,
+    ) {
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        let changed = state.offscreen_color_target != color_target
+            || state.offscreen_depth_target != depth_target;
+        state.offscreen_color_target = color_target;
+        state.offscreen_depth_target = depth_target;
+        if changed {
+            state.framebuffer = None;
+            state.framebuffer_pinned = false;
+            state.framebuffer_image = None;
+            state.offscreen_color_view = None;
+            state.offscreen_depth_view = None;
+            state.framebuffer_depth_generation = None;
+        }
     }
 
     /// The clustering pass's buffers: the lights and the cluster indices.
@@ -481,9 +629,16 @@ impl ForwardPass {
         let Ok(mut state) = state.lock() else {
             return;
         };
+        // Bug #806: bindings 7-8 point at these buffers; only dirty when the
+        // actual buffer handles change, not on every frame's resubmit.
+        let buffers_changed = state.lights_buffer.as_ref() != Some(&lights)
+            || state.cluster_indices_buffer.as_ref() != Some(&indices);
         state.lights_buffer = Some(lights);
         state.cluster_indices_buffer = Some(indices);
         state.cluster_config = config;
+        if buffers_changed {
+            state.descriptors_dirty = true;
+        }
     }
 
     /// Pin the framebuffer the scene is drawn into.
@@ -610,10 +765,92 @@ fn resolve_target(
     state: &mut ForwardPassState,
     context: &RenderContext,
     device: &crate::rhi::Device,
+    resources: &HashMap<String, GraphResource>,
 ) -> Option<Framebuffer> {
     if state.framebuffer_pinned {
         return state.framebuffer.clone();
     }
+
+    // Offscreen graph-resource target path: explicit composition target.
+    if let Some(color_name) = state.offscreen_color_target.clone() {
+        let color_res = resources.get(&color_name)?;
+        if color_res.format != state.color_format {
+            crate::warn!(
+                "forward",
+                "offscreen color target {:?} format {:?} != pass format {:?}",
+                color_name,
+                color_res.format,
+                state.color_format
+            );
+            return None;
+        }
+        let color_view = color_res.view.clone()?;
+        let width = color_res.width;
+        let height = color_res.height;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let depth_view = if let Some(depth_name) = state.offscreen_depth_target.as_ref() {
+            let depth_res = resources.get(depth_name)?;
+            if depth_res.width != width || depth_res.height != height {
+                return None;
+            }
+            if !depth_res.format.is_depth() {
+                crate::warn!(
+                    "forward",
+                    "offscreen depth target {:?} format {:?} is not a depth format",
+                    depth_name,
+                    depth_res.format
+                );
+                return None;
+            }
+            depth_res.view.clone()?
+        } else {
+            state.depth.view(device, width, height)?
+        };
+        let same = state.framebuffer_extent == Some((width, height))
+            && state.offscreen_color_view.as_ref() == Some(&color_view)
+            && state.offscreen_depth_view.as_ref() == Some(&depth_view);
+        if same {
+            if let Some(fb) = state.framebuffer.clone() {
+                return Some(fb);
+            }
+        }
+        let framebuffer = match device.create_gpu_framebuffer(&FramebufferDesc {
+            render_pass: state.render_pass.clone(),
+            attachments: vec![
+                FramebufferAttachment {
+                    texture_view: color_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
+                FramebufferAttachment {
+                    texture_view: depth_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
+            ],
+            width,
+            height,
+            layers: 1,
+        }) {
+            Ok(framebuffer) => framebuffer,
+            Err(e) => {
+                crate::error!(
+                    "forward",
+                    "the offscreen framebuffer could not be created: {e}"
+                );
+                return None;
+            }
+        };
+        state.framebuffer = Some(framebuffer.clone());
+        state.framebuffer_extent = Some((width, height));
+        state.framebuffer_image = None;
+        state.offscreen_color_view = Some(color_view);
+        state.offscreen_depth_view = Some(depth_view);
+        return Some(framebuffer);
+    }
+
     let index = context.swapchain_image_index;
     let Some(view) = context.presentation_texture_views.get(index as usize) else {
         return None;
@@ -630,15 +867,9 @@ fn resolve_target(
         state.framebuffer = None;
         state.framebuffer_extent = Some((width, height));
     }
-    // The depth attachment is the frame's shared depth, and it is rebuilt
-    // when the size changes: a framebuffer's attachments must all be the size
-    // of the render area, and the old framebuffer holds the old depth's view.
     let Some(depth_view) = state.depth.view(device, width, height) else {
         return None;
     };
-    // The framebuffer is rebuilt when the depth was rebuilt: the old one holds
-    // the old depth's view, and a framebuffer's attachments must all be the
-    // size of the render area.
     let depth_generation = state.depth.generation();
     if state.framebuffer_depth_generation != Some(depth_generation) {
         state.framebuffer = None;
@@ -707,7 +938,7 @@ impl RenderPass for ForwardPass {
         encoder: &mut CommandEncoder,
         context: &mut RenderContext,
         _scene: &mut Scene,
-        _resources: &HashMap<String, GraphResource>,
+        resources: &HashMap<String, GraphResource>,
     ) -> PassOutcome {
         if !self.base.is_enabled() {
             return PassOutcome::skipped("disabled");
@@ -724,7 +955,53 @@ impl RenderPass for ForwardPass {
         // Without the shadow maps there is nothing to compare the fragment's
         // depth against, and the shadow map is the point of the pass.
         if state.shadow_views.is_empty() {
+            // Bug №851/#854: auto-wire from graph resources when an explicit
+            // set_shadow_maps call was not made. Supports canonical and per-cascade
+            // resource naming so shadow producers can publish all cascades.
+            let wired = Self::collect_shadow_views_from_resources(resources);
+            if !wired.is_empty() && state.shadow_views != wired {
+                crate::warn!(
+                    "forward",
+                    "shadow maps auto-wired from graph resources ({} cascade view(s)); \
+                     explicit producer wiring/dependency is preferred for #851",
+                    wired.len()
+                );
+                state.shadow_views = wired;
+                state.descriptors_dirty = true;
+            }
+        }
+        if state.shadow_views.is_empty() {
             return PassOutcome::skipped("no shadow map: the shadow pass has to run first");
+        }
+        // Bug #802/#1014: auto-wire cluster buffers and config from graph resources
+        // when an explicit set_cluster_buffers call was not made. Config wiring
+        // avoids stale grid dimensions on auto-wire.
+        if state.lights_buffer.is_none() || state.cluster_indices_buffer.is_none() {
+            let lights = resources
+                .get("cluster_lights")
+                .and_then(|r| r.buffer.clone());
+            let indices = resources
+                .get("clusters")
+                .or_else(|| resources.get("cluster_indices"))
+                .and_then(|r| r.buffer.clone());
+            if let (Some(lights), Some(indices)) = (lights, indices) {
+                let buffers_changed = state.lights_buffer.as_ref() != Some(&lights)
+                    || state.cluster_indices_buffer.as_ref() != Some(&indices);
+                state.lights_buffer = Some(lights);
+                state.cluster_indices_buffer = Some(indices);
+                if let Some(cfg_res) = resources.get("cluster_config") {
+                    if cfg_res.width > 0 && cfg_res.height > 0 && cfg_res.depth > 0 {
+                        state.cluster_config = ClusterConfig {
+                            tiles_x: cfg_res.width,
+                            tiles_y: cfg_res.height,
+                            depth_slices: cfg_res.depth,
+                        };
+                    }
+                }
+                if buffers_changed {
+                    state.descriptors_dirty = true;
+                }
+            }
         }
         // Without the clustering pass's buffers there are no lights to look
         // at: the indices in the cluster are indices into the lights buffer,
@@ -739,7 +1016,8 @@ impl RenderPass for ForwardPass {
             return PassOutcome::skipped("no comparison sampler for the shadow map");
         };
         let device = context.device().clone();
-        let Some(framebuffer) = resolve_target(&mut state, context, device.as_ref()) else {
+        let Some(framebuffer) = resolve_target(&mut state, context, device.as_ref(), resources)
+        else {
             return PassOutcome::skipped("no target for the acquired image");
         };
 
@@ -750,7 +1028,9 @@ impl RenderPass for ForwardPass {
             return PassOutcome::skipped("the target has no size");
         }
 
-        let mut commands: Vec<Command> = Vec::with_capacity(9 + state.items.len() * 4);
+        let mut commands = std::mem::take(&mut state.command_scratch);
+        commands.clear();
+        commands.reserve(9 + state.items.len() * 4);
 
         // The barrier before the shadow maps are read.
         //
@@ -766,16 +1046,20 @@ impl RenderPass for ForwardPass {
                 dst_access: crate::rhi::AccessFlags::SHADER_READ,
                 old_layout: crate::rhi::TextureLayout::DepthStencilReadOnlyOptimal,
                 new_layout: crate::rhi::TextureLayout::DepthStencilReadOnlyOptimal,
+                subresource_range: crate::rhi::sync::barrier::TextureSubresourceRange::depth(),
+                ..Default::default()
             });
         }
         if !texture_barriers.is_empty() {
-            commands.push(Command::PipelineBarrier {
-                src_stage: crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS,
-                dst_stage: crate::rhi::PipelineStage::FRAGMENT_SHADER,
-                memory_barriers: vec![],
-                buffer_barriers: vec![],
-                texture_barriers,
-            });
+            commands.push(Command::PipelineBarrier(
+                crate::rhi::sync::barrier::PipelineBarrier {
+                    src_stage: crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS,
+                    dst_stage: crate::rhi::PipelineStage::FRAGMENT_SHADER,
+                    memory_barriers: vec![],
+                    buffer_barriers: vec![],
+                    texture_barriers,
+                },
+            ));
         }
 
         commands.push(Command::BeginRenderPass(
@@ -806,68 +1090,73 @@ impl RenderPass for ForwardPass {
         }));
         commands.push(Command::BindGraphicsPipeline(state.pipeline.clone()));
 
+        let write_descriptors = state.descriptors_dirty;
+        let mut any_write_failed = false;
+        let first_shadow = state.shadow_views.first().cloned();
+        let lights_size = lights_buffer.size();
+        let cluster_size = cluster_indices_buffer.size();
+        let mut write_scratch = std::mem::take(&mut state.write_scratch);
         for (index, item) in state.items.iter().enumerate() {
             let Some(descriptor_set) = state.descriptor_sets.get(index) else {
                 continue;
             };
-            // The shadow maps, the sampler, the lights and the cluster indices
-            // are the same for every item, and they are written into every
-            // set: a descriptor set is per item, so a set that does not have
-            // them is not the set the shader reads.
-            let mut writes = Vec::with_capacity(4 + MAX_CASCADES);
-            // All four cascade slots are written, even when the light has
-            // fewer cascades: the shader names all four maps, and a descriptor
-            // the shader uses but nobody wrote is a validation error and an
-            // undefined read.
-            //
-            // The extra slots get the **first** map, and the shader never
-            // samples them: the cascade index is clamped to the cascade count,
-            // so a light with two cascades cannot send a fragment to the third
-            // map.
-            let first_shadow = state.shadow_views.first().cloned();
-            for cascade in 0..MAX_CASCADES {
-                let Some(view) = state
-                    .shadow_views
-                    .get(cascade)
-                    .cloned()
-                    .or_else(|| first_shadow.clone())
-                else {
-                    continue;
-                };
-                writes.push(DescriptorWrite {
+            // Bug №806/#813: bindings 2-8 are static until shadow/cluster resources change.
+            // Skip per-item-per-frame descriptor writes when unchanged; reuse scratch when dirty.
+            if write_descriptors {
+                write_scratch.clear();
+                write_scratch.reserve(4 + MAX_CASCADES);
+                for cascade in 0..MAX_CASCADES {
+                    let Some(view) = state
+                        .shadow_views
+                        .get(cascade)
+                        .cloned()
+                        .or_else(|| first_shadow.clone())
+                    else {
+                        continue;
+                    };
+                    write_scratch.push(DescriptorWrite {
+                        dst_set: descriptor_set.clone(),
+                        dst_binding: 2 + cascade as u32,
+                        dst_array_element: 0,
+                        descriptors: vec![DescriptorInfo::Texture(view, None)],
+                    });
+                }
+                write_scratch.push(DescriptorWrite {
                     dst_set: descriptor_set.clone(),
-                    dst_binding: 2 + cascade as u32,
+                    dst_binding: 6,
                     dst_array_element: 0,
-                    descriptors: vec![DescriptorInfo::Texture(view, None)],
+                    descriptors: vec![DescriptorInfo::Sampler(shadow_sampler.clone())],
                 });
+                write_scratch.push(DescriptorWrite {
+                    dst_set: descriptor_set.clone(),
+                    dst_binding: 7,
+                    dst_array_element: 0,
+                    descriptors: vec![DescriptorInfo::Buffer(
+                        lights_buffer.clone(),
+                        0,
+                        lights_size,
+                    )],
+                });
+                write_scratch.push(DescriptorWrite {
+                    dst_set: descriptor_set.clone(),
+                    dst_binding: 8,
+                    dst_array_element: 0,
+                    descriptors: vec![DescriptorInfo::Buffer(
+                        cluster_indices_buffer.clone(),
+                        0,
+                        cluster_size,
+                    )],
+                });
+                if let Err(e) = device.write_descriptors(descriptor_set, &write_scratch) {
+                    crate::error!(
+                        "forward",
+                        "failed to write descriptors for item {}: {e}",
+                        item.name
+                    );
+                    any_write_failed = true;
+                    continue;
+                }
             }
-            writes.push(DescriptorWrite {
-                dst_set: descriptor_set.clone(),
-                dst_binding: 6,
-                dst_array_element: 0,
-                descriptors: vec![DescriptorInfo::Sampler(shadow_sampler.clone())],
-            });
-            writes.push(DescriptorWrite {
-                dst_set: descriptor_set.clone(),
-                dst_binding: 7,
-                dst_array_element: 0,
-                descriptors: vec![DescriptorInfo::Buffer(
-                    lights_buffer.clone(),
-                    0,
-                    lights_buffer.size(),
-                )],
-            });
-            writes.push(DescriptorWrite {
-                dst_set: descriptor_set.clone(),
-                dst_binding: 8,
-                dst_array_element: 0,
-                descriptors: vec![DescriptorInfo::Buffer(
-                    cluster_indices_buffer.clone(),
-                    0,
-                    cluster_indices_buffer.size(),
-                )],
-            });
-            let _ = device.write_descriptors(descriptor_set, &writes);
             commands.push(Command::BindDescriptorSets {
                 pipeline: state.pipeline.clone(),
                 first_set: 0,
@@ -897,13 +1186,25 @@ impl RenderPass for ForwardPass {
                 first_instance: 0,
             });
         }
+        state.write_scratch = write_scratch;
+        if write_descriptors && !any_write_failed {
+            state.descriptors_dirty = false;
+        }
 
         commands.push(Command::EndRenderPass);
-        for command in commands {
-            if !encoder.record(command) {
-                crate::error!("forward", "a command was rejected: the encoder is not recording");
-                return PassOutcome::skipped("the encoder rejected a command");
+        let mut record_failed = false;
+        for command in commands.drain(..) {
+            if !record_failed && !encoder.record(command) {
+                crate::error!(
+                    "forward",
+                    "a command was rejected: the encoder is not recording"
+                );
+                record_failed = true;
             }
+        }
+        state.command_scratch = commands;
+        if record_failed {
+            return PassOutcome::skipped("the encoder rejected a command");
         }
         // The depth now holds the opaque geometry's, and the transparent and
         // the water passes are tested against it.

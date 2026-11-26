@@ -27,10 +27,10 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use rfs_client::render::graph::node::{PassDependency, RenderPassNode};
 use rfs_client::render::graph::types::ResourceUsage;
 use rfs_client::render::meshes::Mesh;
+use rfs_client::render::particles::{ParticleEmitter, ParticleEmitterConfig, ParticleSystem};
 use rfs_client::render::passes::geometry::GeometryPass;
 use rfs_client::render::passes::particle_composite::ParticleCompositePass;
 use rfs_client::render::passes::particles::{ParticleConfig, ParticlePass};
-use rfs_client::render::particles::{ParticleEmitter, ParticleEmitterConfig, ParticleSystem};
 use rfs_client::render::scene::components::MeshComponent;
 use rfs_client::render::scene::entity::Entity;
 use rfs_client::render::scene::Scene;
@@ -38,12 +38,12 @@ use rfs_client::render::{EmitterShape, Renderer};
 use rhi::{RhiConfig, RhiError, RhiResult};
 use winit::raw_window_handle::HasWindowHandle;
 
-const GEOMETRY_SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/geometry.spv");
-const PARTICLE_SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/particle.spv");
+const GEOMETRY_SHADER: &[u8] = include_bytes!("../assets/shaders/geometry.spv");
+const PARTICLE_SHADER: &[u8] = include_bytes!("../assets/shaders/particle.spv");
 // The composite draws no shader of its own: it reuses the resolve program —
 // one oversized triangle from the vertex index, the source read with
 // `textureLoad`.
-const COMPOSITE_SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/composite.spv");
+const COMPOSITE_SHADER: &[u8] = include_bytes!("../assets/shaders/composite.spv");
 
 const DISTANCE: f32 = 9.0;
 const TURN_SECONDS: f32 = 24.0;
@@ -120,12 +120,7 @@ fn run() -> RhiResult<()> {
         },
     )?;
     let size = window.inner_size();
-    renderer.attach_presentation(
-        hinstance,
-        hwnd,
-        size.width.max(1),
-        size.height.max(1),
-    )?;
+    renderer.attach_presentation(hinstance, hwnd, size.width.max(1), size.height.max(1))?;
 
     // The swapchain chose the format, so the passes have to be built for it.
     let Some(format) = renderer.presentation_format() else {
@@ -142,9 +137,9 @@ fn run() -> RhiResult<()> {
     let mut scene = Scene::new("two ships with trails");
     for (name, x) in [("port", -2.5), ("starboard", 2.5)] {
         let mut entity = Entity::new(name);
-        entity.add_component(
-            rfs_client::render::scene::Transform::with_position(Vec3::new(x, 0.0, 0.0)),
-        );
+        entity.add_component(rfs_client::render::scene::Transform::with_position(
+            Vec3::new(x, 0.0, 0.0),
+        ));
         entity.add_component(MeshComponent::new(mesh.clone()));
         scene.add_entity(entity);
     }
@@ -167,12 +162,8 @@ fn run() -> RhiResult<()> {
         built.skipped.len()
     );
 
-    let (geometry_pass, geometry_state) = GeometryPass::create(
-        renderer.device(),
-        built.items,
-        format,
-        GEOMETRY_SHADER,
-    )?;
+    let (geometry_pass, geometry_state) =
+        GeometryPass::create(renderer.device(), built.items, format, GEOMETRY_SHADER)?;
 
     // The particle system, sized for both engines at full rate: two emitters
     // at 40/s over a 1.8 s worst-case lifetime is 144 live particles, and a
@@ -252,122 +243,109 @@ fn run() -> RhiResult<()> {
 
     // The event loop returns an error on some platforms; the cube example
     // ignores it too, and the frame limit is how a run is ended on purpose.
-    let _ = event_loop
-        .run(move |event, control_flow| {
-            control_flow.set_control_flow(winit::event_loop::ControlFlow::Poll);
+    let _ = event_loop.run(move |event, control_flow| {
+        control_flow.set_control_flow(winit::event_loop::ControlFlow::Poll);
 
-            match event {
-                winit::event::Event::WindowEvent { event, .. } => match event {
-                    winit::event::WindowEvent::CloseRequested => control_flow.exit(),
-                    winit::event::WindowEvent::KeyboardInput { event, .. }
-                        if event.logical_key
-                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
-                    {
-                        control_flow.exit()
-                    }
-                    winit::event::WindowEvent::Resized(size) => {
-                        renderer.resize(size.width.max(1), size.height.max(1));
-                    }
-                    winit::event::WindowEvent::ScaleFactorChanged { .. } => {
-                        let size = window.inner_size();
-                        renderer.resize(size.width.max(1), size.height.max(1));
-                    }
-                    _ => {}
-                },
-                winit::event::Event::AboutToWait => {
-                    let extent = renderer.presentation_extent();
-                    if extent.width != 0 && extent.height != 0 {
-                        // The delta this frame's emitters live on: the system
-                        // ages its particles by exactly this, and the trail's
-                        // length is the lifetime measured in it.
-                        let now = std::time::Instant::now();
-                        let delta = now.duration_since(last_frame);
-                        last_frame = now;
-
-                        // The ships sail, exactly as the scene example does.
-                        let elapsed = start.elapsed().as_secs_f32();
-                        let angle = (elapsed / TURN_SECONDS) * std::f32::consts::TAU;
-                        let sway = angle.sin() * 1.5;
-                        for (index, entity) in scene.entities_mut().iter_mut().enumerate() {
-                            let side = if index == 0 { -1.0 } else { 1.0 };
-                            if let Some(transform) = entity.transform_mut() {
-                                transform.set_position(Vec3::new(
-                                    side * 2.5,
-                                    sway * 0.3,
-                                    sway,
-                                ));
-                            }
-                        }
-                        let moved = GeometryPass::update_models(&geometry_state, &scene);
-                        debug_assert!(moved > 0, "the scene's transforms did not reach the pass");
-
-                        // The emitters follow their ships: the engine's
-                        // position is the ship's position, so the trail starts
-                        // where the hull is. Without this the trail stays
-                        // behind at the spawn-time positions and the picture
-                        // shows the two disconnected.
-                        {
-                            let mut system = system.lock().expect("particle system");
-                            for (index, emitter_index) in [(0usize, 0usize), (1usize, 1usize)] {
-                                let position = scene.entities()[index]
-                                    .transform()
-                                    .map(|t| t.position())
-                                    .unwrap_or(Vec3::ZERO);
-                                system
-                                    .get_emitter_mut(emitter_index)
-                                    .expect("emitter")
-                                    .set_position(position);
-                            }
-                            system.update(delta);
-                        }
-
-                        // One camera for both passes: the ships and their
-                        // trails are in one picture, which only holds if the
-                        // billboards project through the same matrices the
-                        // meshes do.
-                        let view = Mat4::look_at_rh(
-                            Vec3::new(
-                                DISTANCE * angle.sin(),
-                                3.0,
-                                DISTANCE * angle.cos(),
-                            ),
-                            Vec3::ZERO,
-                            Vec3::Y,
-                        );
-                        let aspect = extent.width as f32 / extent.height as f32;
-                        let projection = Mat4::perspective_rh(
-                            std::f32::consts::FRAC_PI_4,
-                            aspect,
-                            0.1,
-                            100.0,
-                        );
-                        let geometry_ready = GeometryPass::update_uniforms(
-                            &geometry_state,
-                            renderer.device(),
-                            view,
-                            projection,
-                        );
-                        let particles_ready = ParticlePass::update_uniforms(
-                            &particle_state,
-                            renderer.device(),
-                            view,
-                            projection,
-                        );
-                        if geometry_ready && particles_ready {
-                            renderer.render_frame(&mut scene);
-                        }
-                    }
-
-                    frames_done += 1;
-                    if let Some(limit) = frame_limit {
-                        if frames_done >= limit {
-                            control_flow.exit();
-                        }
-                    }
+        match event {
+            winit::event::Event::WindowEvent { event, .. } => match event {
+                winit::event::WindowEvent::CloseRequested => control_flow.exit(),
+                winit::event::WindowEvent::KeyboardInput { event, .. }
+                    if event.logical_key
+                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
+                {
+                    control_flow.exit()
+                }
+                winit::event::WindowEvent::Resized(size) => {
+                    renderer.resize(size.width.max(1), size.height.max(1));
+                }
+                winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                    let size = window.inner_size();
+                    renderer.resize(size.width.max(1), size.height.max(1));
                 }
                 _ => {}
+            },
+            winit::event::Event::AboutToWait => {
+                let extent = renderer.presentation_extent();
+                if extent.width != 0 && extent.height != 0 {
+                    // The delta this frame's emitters live on: the system
+                    // ages its particles by exactly this, and the trail's
+                    // length is the lifetime measured in it.
+                    let now = std::time::Instant::now();
+                    let delta = now.duration_since(last_frame);
+                    last_frame = now;
+
+                    // The ships sail, exactly as the scene example does.
+                    let elapsed = start.elapsed().as_secs_f32();
+                    let angle = (elapsed / TURN_SECONDS) * std::f32::consts::TAU;
+                    let sway = angle.sin() * 1.5;
+                    for (index, entity) in scene.entities_mut().iter_mut().enumerate() {
+                        let side = if index == 0 { -1.0 } else { 1.0 };
+                        if let Some(transform) = entity.transform_mut() {
+                            transform.set_position(Vec3::new(side * 2.5, sway * 0.3, sway));
+                        }
+                    }
+                    let moved = GeometryPass::update_models(&geometry_state, &scene);
+                    debug_assert!(moved > 0, "the scene's transforms did not reach the pass");
+
+                    // The emitters follow their ships: the engine's
+                    // position is the ship's position, so the trail starts
+                    // where the hull is. Without this the trail stays
+                    // behind at the spawn-time positions and the picture
+                    // shows the two disconnected.
+                    {
+                        let mut system = system.lock().expect("particle system");
+                        for (index, emitter_index) in [(0usize, 0usize), (1usize, 1usize)] {
+                            let position = scene.entities()[index]
+                                .transform()
+                                .map(|t| t.position())
+                                .unwrap_or(Vec3::ZERO);
+                            system
+                                .get_emitter_mut(emitter_index)
+                                .expect("emitter")
+                                .set_position(position);
+                        }
+                        system.update(delta);
+                    }
+
+                    // One camera for both passes: the ships and their
+                    // trails are in one picture, which only holds if the
+                    // billboards project through the same matrices the
+                    // meshes do.
+                    let view = Mat4::look_at_rh(
+                        Vec3::new(DISTANCE * angle.sin(), 3.0, DISTANCE * angle.cos()),
+                        Vec3::ZERO,
+                        Vec3::Y,
+                    );
+                    let aspect = extent.width as f32 / extent.height as f32;
+                    let projection =
+                        Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect, 0.1, 100.0);
+                    let geometry_ready = GeometryPass::update_uniforms(
+                        &geometry_state,
+                        renderer.device(),
+                        view,
+                        projection,
+                    );
+                    let particles_ready = ParticlePass::update_uniforms(
+                        &particle_state,
+                        renderer.device(),
+                        view,
+                        projection,
+                    );
+                    if geometry_ready && particles_ready {
+                        renderer.render_frame(&mut scene);
+                    }
+                }
+
+                frames_done += 1;
+                if let Some(limit) = frame_limit {
+                    if frames_done >= limit {
+                        control_flow.exit();
+                    }
+                }
             }
-        });
+            _ => {}
+        }
+    });
 
     Ok(())
 }

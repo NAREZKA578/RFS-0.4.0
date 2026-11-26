@@ -11,6 +11,7 @@ use crate::snapshot::{
 use parking_lot::{Mutex, RwLock};
 use rfs_core::packet::*;
 use rfs_core::time::{Tick, TICK_DURATION, TICK_RATE};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -44,7 +45,10 @@ const LAYER_REPORT_INTERVAL: Duration = Duration::from_millis(50);
 // Core cannot see this crate's LAYER_COUNT, so the width contract is pinned
 // here where the report is built; if the replication layer count ever
 // changes, this fails the build instead of the wire drifting from it.
-const _: () = assert!(LAYER_COUNT == 4, "LayerSyncPacket.applied is four layers wide");
+const _: () = assert!(
+    LAYER_COUNT == 4,
+    "LayerSyncPacket.applied is four layers wide"
+);
 
 /// Bug №30 (B): the send loop's per-tick fan-out, named so each match arm
 /// reads as dataflow rather than a four-line type annotation (clippy's
@@ -129,9 +133,10 @@ fn deserialize_capped<T: serde::de::DeserializeOwned>(
     cap: u64,
 ) -> Result<T, bincode::Error> {
     if payload.len() as u64 > cap {
-        return Err(bincode::Error::new(bincode::ErrorKind::Custom(
-            format!("payload of {} bytes exceeds the {cap}-byte parse cap", payload.len()),
-        )));
+        return Err(bincode::Error::new(bincode::ErrorKind::Custom(format!(
+            "payload of {} bytes exceeds the {cap}-byte parse cap",
+            payload.len()
+        ))));
     }
     postcard::from_bytes(payload).map_err(encoding_error)
 }
@@ -332,8 +337,15 @@ pub struct NetClient {
     outbox_rx: Mutex<Option<mpsc::Receiver<OutboxItem>>>,
     /// Bug №613: outbox entries dropped because the writer fell behind.
     dropped_outbox: Arc<AtomicU64>,
+    /// Bug №945: send attempts that failed or were not admitted (bandwidth/drop).
+    /// Exposed for diagnostics alongside server flush_send_failures.
+    flush_send_failures: Arc<AtomicU64>,
     input_sequence: Arc<Mutex<u32>>,
     pending_inputs: Arc<Mutex<HashMap<u32, InputPacket>>>,
+    /// Bug №783: time of the last explicit `send_input()` call; used to
+    /// suppress synthetic pump inputs while the app is actively sending,
+    /// while still preserving liveness when silent.
+    last_explicit_input_at: Arc<Mutex<Option<Instant>>>,
     last_acknowledged_tick: Arc<Mutex<u32>>,
     entity_states: Arc<RwLock<HashMap<EntityId, EntitySnapshot>>>,
     projectile_states: Arc<RwLock<HashMap<EntityId, ProjectileSnapshot>>>,
@@ -569,9 +581,35 @@ pub enum ClientEvent {
     },
 }
 
+fn bind_udp_socket(
+    addr: SocketAddr,
+    send_buffer_size: usize,
+    recv_buffer_size: usize,
+) -> Result<UdpSocket, std::io::Error> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    let _ = socket.set_send_buffer_size(send_buffer_size);
+    let _ = socket.set_recv_buffer_size(recv_buffer_size);
+    socket.set_nonblocking(true)?;
+    socket.bind(&SockAddr::from(addr))?;
+    let std_socket: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_socket)
+}
+
 impl NetClient {
     pub async fn new(config: ClientConfig) -> Result<Self, std::io::Error> {
-        let socket = Arc::new(UdpSocket::bind(config.bind_addr).await?);
+        let socket = Arc::new(bind_udp_socket(
+            config.bind_addr,
+            config.connection_config.send_buffer_size,
+            config.connection_config.receive_buffer_size,
+        )?);
         socket.connect(config.server_addr).await?;
         let (event_tx, event_receiver) = mpsc::channel(CLIENT_EVENT_QUEUE);
         let events_dropped = Arc::new(AtomicU64::new(0));
@@ -612,16 +650,24 @@ impl NetClient {
             outbox_handle: Mutex::new(None),
             outbox_rx: Mutex::new(Some(outbox_rx)),
             dropped_outbox: Arc::new(AtomicU64::new(0)),
+            flush_send_failures: Arc::new(AtomicU64::new(0)),
             input_sequence: Arc::new(Mutex::new(0)),
             pending_inputs: Arc::new(Mutex::new(HashMap::new())),
+            last_explicit_input_at: Arc::new(Mutex::new(None)),
             last_acknowledged_tick: Arc::new(Mutex::new(0)),
             entity_states: Arc::new(RwLock::new(HashMap::new())),
             projectile_states: Arc::new(RwLock::new(HashMap::new())),
             last_applied_layer: Arc::new(Mutex::new([0; LAYER_COUNT])),
             applied_delta_count: Arc::new(AtomicU64::new(0)),
-            applied_delta_count_by_layer: Arc::new(parking_lot::Mutex::new(vec![0u64; LAYER_COUNT])),
+            applied_delta_count_by_layer: Arc::new(parking_lot::Mutex::new(vec![
+                0u64;
+                LAYER_COUNT
+            ])),
             base_mismatch_drops: Arc::new(AtomicU64::new(0)),
-            base_mismatch_drops_by_layer: Arc::new(parking_lot::Mutex::new(vec![0u64; LAYER_COUNT])),
+            base_mismatch_drops_by_layer: Arc::new(parking_lot::Mutex::new(vec![
+                0u64;
+                LAYER_COUNT
+            ])),
             stall_logged: Arc::new(parking_lot::Mutex::new(vec![false; LAYER_COUNT])),
             stale_delta_drops: Arc::new(AtomicU64::new(0)),
             match_id: Arc::new(Mutex::new(None)),
@@ -674,8 +720,12 @@ impl NetClient {
         // it inline with `try_send` — no task to abort, no await needed. UDP
         // only fails this way if the socket buffer is full, and then the
         // outbox fallback still gets it out.
-        if self.connection.lock().take().is_some() {
-            let packet = DisconnectPacket { reason };
+        let session = {
+            let mut guard = self.connection.lock();
+            guard.take().map(|conn| conn.session())
+        };
+        if let Some(session) = session {
+            let packet = DisconnectPacket { reason, session };
             match rfs_core::packet::encode(&packet) {
                 Ok(payload) => {
                     let Ok(len) = u16::try_from(payload.len()) else {
@@ -767,11 +817,15 @@ impl NetClient {
         // sequence counter it drives.
         let auth_key = self.auth_key.clone();
         let wire_seq = self.wire_seq.clone();
+        let flush_send_failures = self.flush_send_failures.clone();
 
         let handle = tokio::spawn(async move {
             while let Some(OutboxItem { header, payload }) = rx.recv().await {
-                let out = OutgoingPacket { header, payload };
-                if let Err(e) = Self::send_raw(
+                let out = OutgoingPacket {
+                    header,
+                    payload: std::sync::Arc::new(payload),
+                };
+                match Self::send_raw(
                     &socket,
                     &bandwidth,
                     &limiter,
@@ -782,7 +836,15 @@ impl NetClient {
                 )
                 .await
                 {
-                    warn!("client outbox send failed: {e}");
+                    Ok(true) => {}
+                    Ok(false) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        debug!("client outbox send not admitted");
+                    }
+                    Err(e) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        warn!("client outbox send failed: {e}");
+                    }
                 }
             }
         });
@@ -820,6 +882,11 @@ impl NetClient {
         self.dropped_outbox.load(Ordering::Relaxed)
     }
 
+    /// Bug №945: send attempts that failed or were not admitted by bandwidth/limiter.
+    pub fn flush_send_failures(&self) -> u64 {
+        self.flush_send_failures.load(Ordering::Relaxed)
+    }
+
     fn send_connect_request(&self) {
         // One client_id per connect() call; the packet is re-sent until the
         // server answers (bug №74: a single lost Connect hung bots forever).
@@ -849,6 +916,7 @@ impl NetClient {
         // Bug №700: the Connect itself travels signed.
         let auth_key = self.auth_key.clone();
         let wire_seq = self.wire_seq.clone();
+        let flush_send_failures = self.flush_send_failures.clone();
         tokio::spawn(async move {
             let mut first = true;
             loop {
@@ -871,7 +939,7 @@ impl NetClient {
                         .await;
                     break;
                 }
-                let _ = Self::send_packet_static(
+                match Self::send_packet_static(
                     &socket,
                     &bandwidth,
                     &limiter,
@@ -881,7 +949,13 @@ impl NetClient {
                     &auth_key,
                     &wire_seq,
                 )
-                .await;
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         });
     }
@@ -906,7 +980,7 @@ impl NetClient {
         // dialect) and the counter whose next number this send consumes.
         auth_key: &Option<Vec<u8>>,
         wire_seq: &Arc<Mutex<u64>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         // Bug №81: a serialization failure must surface — not silently turn
         // into an empty payload the peer drops as invalid.
         let payload = rfs_core::packet::encode(packet)?;
@@ -937,7 +1011,7 @@ impl NetClient {
             };
             match decision {
                 Admission::Send => break,
-                Admission::Drop => return Ok(()),
+                Admission::Drop => return Ok(false),
                 Admission::Retry(wait) => {
                     if wait >= budget {
                         return Err(anyhow::anyhow!(
@@ -976,7 +1050,7 @@ impl NetClient {
 
         socket.send(&buffer).await?;
         bandwidth.record_sent(total_size);
-        Ok(())
+        Ok(true)
     }
 
     /// Send a pre-framed OutgoingPacket (used for packets built by the
@@ -991,7 +1065,7 @@ impl NetClient {
         // `send_packet_static`.
         auth_key: &Option<Vec<u8>>,
         wire_seq: &Arc<Mutex<u64>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         // Bug №700: the block rides on every datagram and both guards count it.
         let total_size = crate::auth::AUTH_WIRE_LEN + out.total_size();
         if total_size > MAX_PACKET_SIZE {
@@ -1011,7 +1085,7 @@ impl NetClient {
             };
             match decision {
                 Admission::Send => break,
-                Admission::Drop => return Ok(()),
+                Admission::Drop => return Ok(false),
                 Admission::Retry(wait) => {
                     if wait >= budget {
                         return Err(anyhow::anyhow!(
@@ -1048,7 +1122,7 @@ impl NetClient {
 
         socket.send(&buffer).await?;
         bandwidth.record_sent(total_size);
-        Ok(())
+        Ok(true)
     }
 
     fn start_receive_loop(&self) {
@@ -1104,6 +1178,7 @@ impl NetClient {
         // The HeartbeatAck answer and the resync request go back out through
         // the same helpers, so the counter travels here too.
         let wire_seq = self.wire_seq.clone();
+        let flush_send_failures = self.flush_send_failures.clone();
 
         let handle = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
@@ -1183,11 +1258,12 @@ impl NetClient {
                             // Bug №700: the auth state for the answers.
                             &auth_key,
                             &wire_seq,
+                            &flush_send_failures,
                             data,
                         )
                         .await
                         {
-                            warn!("Error handling packet: {}", e);
+                            debug!("Error handling packet: {}", e);
                             event_sender
                                 .send_critical(ClientEvent::Error {
                                     error: e.to_string(),
@@ -1221,8 +1297,8 @@ impl NetClient {
                             // flood of ERROR lines here would say nothing the
                             // events do not. Bug №785.
                             match e.raw_os_error() {
-                                Some(10054) | Some(10052) | Some(10060)
-                                | Some(10065) | Some(111) => {
+                                Some(10054) | Some(10052) | Some(10060) | Some(10065)
+                                | Some(111) => {
                                     debug!("Receive error (peer unreachable): {}", e);
                                 }
                                 _ => error!("Receive error: {}", e),
@@ -1289,6 +1365,7 @@ impl NetClient {
         // and the counter it consumes.
         auth_key: &Option<Vec<u8>>,
         wire_seq: &Arc<Mutex<u64>>,
+        flush_send_failures: &Arc<AtomicU64>,
         data: &[u8],
     ) -> Result<(), ConnectionError> {
         if data.len() < HEADER_SIZE {
@@ -1341,7 +1418,7 @@ impl NetClient {
                     0,
                     0,
                 );
-                let _ = Self::send_packet_static(
+                match Self::send_packet_static(
                     socket,
                     bandwidth,
                     limiter,
@@ -1351,7 +1428,18 @@ impl NetClient {
                     auth_key,
                     wire_seq,
                 )
-                .await;
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        debug!("ConnectConfirm send not admitted");
+                    }
+                    Err(e) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        debug!("ConnectConfirm send failed: {e}");
+                    }
+                }
             }
             PacketType::ConnectAccept => {
                 let accept: ConnectAcceptPacket = deserialize_limited(payload)?;
@@ -1381,24 +1469,11 @@ impl NetClient {
                     *conn_guard = Some(conn);
                 }
 
-                *server_tick.lock() = Tick(accept.server_tick);
-                *server_time.lock() = accept.server_time;
-                *connection_id.lock() = Some(accept.assigned_client_id);
-                *connect_attempt.lock() = None;
-                // Bug №82: a fresh session owns a fresh tick space — never keep
-                // stale pending inputs the new server cannot ack.
-                pending_inputs.lock().clear();
-                *last_ack_tick.lock() = 0;
-
-                // Bug №636: everything above is transport. The *world* this
-                // client holds is the previous session's: layer clocks pinned
-                // at the old server's last tick, mirrors full of its entities,
-                // a snapshot history the new server will never re-base on. From
-                // the packets alone a fresh session is indistinguishable from
-                // a very late packet of the old one — a full state at tick ~5
-                // loses to `incoming <= max_applied` and the client listens to
-                // a ghost world forever. The accept names a session; a change
-                // of session discards everything tied to it.
+                // Bug №636: the accept names a session; a change of session
+                // discards everything tied to the old world. Detect this before
+                // touching the world clock so a duplicate Accept for the same
+                // session cannot rewind it (№944), while a new session can set
+                // its own starting tick.
                 let session_changed = {
                     let mut slot = match_id.lock();
                     let changed = !matches!(slot.as_ref(), Some(prev) if prev == &accept.match_id);
@@ -1407,6 +1482,30 @@ impl NetClient {
                     }
                     changed
                 };
+
+                // Bug №944: a duplicate ConnectAccept for the same session must
+                // not rewind the world clock. On a new session the world is
+                // reset below, so taking the accept's tick/time is correct even
+                // if it is numerically lower than the previous session's clock.
+                if session_changed {
+                    *server_tick.lock() = Tick(accept.server_tick);
+                    *server_time.lock() = accept.server_time;
+                } else {
+                    let mut current_tick = server_tick.lock();
+                    let mut current_time = server_time.lock();
+                    advance_world_clock(
+                        &mut current_tick,
+                        &mut current_time,
+                        accept.server_tick,
+                        accept.server_time,
+                    );
+                }
+                *connection_id.lock() = Some(accept.assigned_client_id);
+                *connect_attempt.lock() = None;
+                // Bug №82: a fresh session owns a fresh tick space — never keep
+                // stale pending inputs the new server cannot ack.
+                pending_inputs.lock().clear();
+                *last_ack_tick.lock() = 0;
                 if session_changed {
                     *last_applied_layer.lock() = [0; LAYER_COUNT];
                     entity_states.write().clear();
@@ -1417,9 +1516,7 @@ impl NetClient {
                     // Per-session diagnostics reset with the world they
                     // measured, otherwise the next session starts with a
                     // "stalled" latch it never earned.
-                    stall_logged.lock()
-                        .iter_mut()
-                        .for_each(|f| *f = false);
+                    stall_logged.lock().iter_mut().for_each(|f| *f = false);
                     applied_delta_count.store(0, Ordering::Relaxed);
                     applied_delta_count_by_layer.lock().fill(0);
                     base_mismatch_drops.store(0, Ordering::Relaxed);
@@ -1456,7 +1553,17 @@ impl NetClient {
             }
             PacketType::Disconnect => {
                 let disconnect: DisconnectPacket = deserialize_limited(payload)?;
+                let session_matches = connection
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|conn| conn.session() == disconnect.session);
+                if !session_matches {
+                    return Ok(());
+                }
                 *running.lock() = false;
+                if let Some(conn) = connection.lock().as_ref() {
+                    conn.set_state(ConnectionState::Disconnected);
+                }
                 event_sender
                     .send_critical(ClientEvent::Disconnected {
                         reason: disconnect.reason,
@@ -1504,7 +1611,7 @@ impl NetClient {
                     // real answer from a spoofed one.
                     session,
                 };
-                let _ = Self::send_packet_static(
+                match Self::send_packet_static(
                     socket,
                     bandwidth,
                     limiter,
@@ -1515,7 +1622,13 @@ impl NetClient {
                     auth_key,
                     wire_seq,
                 )
-                .await;
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             PacketType::HeartbeatAck => {
                 // Bug №216: the ack carries the session the beat asked for; an
@@ -1620,6 +1733,13 @@ impl NetClient {
                             }
                         }
                         PacketType::CommandAck => {
+                            // Bug №943: same gate as the direct path (Bug №215) —
+                            // a retransmitted reliable fragment must not re-fire
+                            // the command result. The assembler dedups by msg_id,
+                            // but the arrival verdict is the authoritative gate.
+                            if reliable_arrival != Some(ReliableArrival::New) {
+                                return Ok(());
+                            }
                             if let Ok(ack) = deserialize_limited::<CommandAckPacket>(&bytes) {
                                 event_sender
                                     .send_critical(ClientEvent::CommandAck {
@@ -1713,7 +1833,15 @@ impl NetClient {
                 ack_bitfield,
                 0,
             );
-            let request = ResyncRequestPacket { layer: layer as u8 };
+            let session = connection
+                .lock()
+                .as_ref()
+                .map(|c| c.session())
+                .unwrap_or(SESSION_UNSET);
+            let request = ResyncRequestPacket {
+                layer: layer as u8,
+                session,
+            };
             match Self::send_packet_static(
                 socket,
                 bandwidth,
@@ -1727,13 +1855,16 @@ impl NetClient {
             )
             .await
             {
-                Ok(_) => {
+                Ok(true) => {
                     resync_requests_sent.fetch_add(1, Ordering::Relaxed);
                 }
+                Ok(false) => {
+                    flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                    debug!("resync request for layer {layer} not admitted");
+                }
                 Err(e) => {
-                    // A failed admission just re-arms on the next cooldown
-                    // pass; not worth an error report per attempt.
-                    debug!("resync request for layer {layer} not admitted: {e}");
+                    flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                    debug!("resync request for layer {layer} send failed: {e}");
                 }
             }
         }
@@ -1956,6 +2087,12 @@ impl NetClient {
                 // the untraced drop path. Count it so the two paths are
                 // distinguishable from outside.
                 stale_delta_drops.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    "stale delta drop: layer={} tick={} <= last_applied={}",
+                    layer,
+                    delta.server_tick,
+                    last_applied_layer.lock()[layer]
+                );
                 return Ok(());
             }
             // Bug №25: an incremental delta is only valid on top of the exact
@@ -2094,6 +2231,18 @@ impl NetClient {
                 .map(|p| p.entity_id)
                 .chain(delta.projectile_updated.iter().map(|u| u.entity_id))
                 .collect();
+            // Bug №810: build lookups once per applied delta to avoid O(n*m)
+            // linear scans over target snapshot contents.
+            let target_entities: HashMap<EntityId, &EntitySnapshot> = target_arc
+                .entities
+                .iter()
+                .map(|e| (e.entity_id, e))
+                .collect();
+            let target_projectiles: HashMap<EntityId, &ProjectileSnapshot> = target_arc
+                .projectiles
+                .iter()
+                .map(|p| (p.entity_id, p))
+                .collect();
 
             if delta.is_resync {
                 let dead: Vec<EntityId> = {
@@ -2102,7 +2251,7 @@ impl NetClient {
                         .iter()
                         .filter(|(id, ent)| {
                             entity_layer(ent.entity_type) as usize == layer
-                                && !target_arc.entities.iter().any(|e| &e.entity_id == *id)
+                                && !target_entities.contains_key(*id)
                         })
                         .map(|(id, _)| *id)
                         .collect()
@@ -2116,7 +2265,7 @@ impl NetClient {
             {
                 let mut states = entity_states.write();
                 for id in &changed {
-                    if let Some(entity) = target_arc.entities.iter().find(|e| e.entity_id == *id) {
+                    if let Some(entity) = target_entities.get(id).copied() {
                         states.insert(*id, entity.clone());
                         event_sender.send_delta(ClientEvent::EntityUpdate {
                             entity_id: *id,
@@ -2138,7 +2287,7 @@ impl NetClient {
                     let dead: Vec<EntityId> = states
                         .keys()
                         .copied()
-                        .filter(|id| !target_arc.projectiles.iter().any(|p| &p.entity_id == id))
+                        .filter(|id| !target_projectiles.contains_key(id))
                         .collect();
                     for id in dead {
                         states.remove(&id);
@@ -2147,7 +2296,7 @@ impl NetClient {
                     }
                 }
                 for id in &changed_projectiles {
-                    if let Some(proj) = target_arc.projectiles.iter().find(|p| p.entity_id == *id) {
+                    if let Some(proj) = target_projectiles.get(id).copied() {
                         states.insert(*id, proj.clone());
                         event_sender.send_delta(ClientEvent::ProjectileUpdate {
                             projectile_id: *id,
@@ -2163,7 +2312,9 @@ impl NetClient {
                 });
             }
 
-            *latest_state.lock() = Some(ClientEvent::StateUpdate { snapshot: target_arc });
+            *latest_state.lock() = Some(ClientEvent::StateUpdate {
+                snapshot: target_arc,
+            });
         }
         Ok(())
     }
@@ -2186,6 +2337,9 @@ impl NetClient {
         // Bug №30 (B): the applied report reads the same per-layer applied
         // clock the delta guard checks against — one fact, two consumers.
         let last_applied_layer = self.last_applied_layer.clone();
+        // Bug №783: suppress synthetic pump inputs while explicit input is active.
+        let last_explicit_input_at = self.last_explicit_input_at.clone();
+        let flush_send_failures = self.flush_send_failures.clone();
         // Bug №31: a degenerate tick_rate would panic on 1000/0 or busy-loop the
         // send task (interval 0 ms). Clamp to the sane 1..=1000 ticks/sec.
         let tick_rate = self.config.tick_rate.clamp(1, 1000);
@@ -2222,26 +2376,36 @@ impl NetClient {
                             // sequence we happened to see.
                             let (ack, ack_bitfield) = conn.ack_info();
 
-                            let input = Self::build_input_packet(tick, conn.session());
-                            let seq = {
-                                let mut iseq = input_sequence.lock();
-                                *iseq = iseq.wrapping_add(1);
-                                *iseq
+                            // Bug №783: suppress synthetic pump input while the app is
+                            // actively sending real inputs; preserve liveness when silent.
+                            let suppress_synthetic = last_explicit_input_at
+                                .lock()
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(200));
+                            let pending_input = if suppress_synthetic {
+                                None
+                            } else {
+                                let input = Self::build_input_packet(tick, conn.session());
+                                let seq = {
+                                    let mut iseq = input_sequence.lock();
+                                    *iseq = iseq.wrapping_add(1);
+                                    *iseq
+                                };
+
+                                // Bug №82: store under input.tick - the very value
+                                // the server echoes back in ack.tick (main.rs).
+                                // Bug №171: bounded, the ack may never arrive.
+                                Self::track_pending_input(&pending_inputs, &input);
+
+                                let header = PacketHeader::new(
+                                    PacketType::Input,
+                                    ChannelType::UnreliableSequenced,
+                                    seq,
+                                    ack,
+                                    ack_bitfield,
+                                    0,
+                                );
+                                Some((header, input))
                             };
-
-                            // Bug №82: store under input.tick — the very value
-                            // the server echoes back in ack.tick (main.rs).
-                            // Bug №171: bounded, the ack may never arrive.
-                            Self::track_pending_input(&pending_inputs, &input);
-
-                            let header = PacketHeader::new(
-                                PacketType::Input,
-                                ChannelType::UnreliableSequenced,
-                                seq,
-                                ack,
-                                ack_bitfield,
-                                0,
-                            );
 
                             // Bug №12: the client pings the server itself and
                             // stamps the moment here; the HeartbeatAck handler
@@ -2326,14 +2490,14 @@ impl NetClient {
                                 None
                             };
 
-                            (Some((header, input)), heartbeat, retransmits, layer_sync)
+                            (pending_input, heartbeat, retransmits, layer_sync)
                         }
                         _ => (None, None, Vec::new(), None),
                     }
                 };
 
                 if let Some((header, input)) = pending {
-                    let _ = Self::send_packet_static(
+                    match Self::send_packet_static(
                         &socket,
                         &bandwidth_tracker,
                         &limiter,
@@ -2343,10 +2507,78 @@ impl NetClient {
                         &auth_key,
                         &wire_seq,
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => {
+                            flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                // Bug №922: resend a few recent unacked inputs to reduce loss impact.
+                // Keep small cap to avoid flooding.
+                {
+                    let resend: Vec<InputPacket> = {
+                        let pending_map = pending_inputs.lock();
+                        let mut ticks: Vec<u32> = pending_map.keys().copied().collect();
+                        ticks.sort_unstable();
+                        ticks
+                            .into_iter()
+                            .rev()
+                            .take(3)
+                            .filter_map(|t| pending_map.get(&t).copied())
+                            .collect()
+                    };
+                    if !resend.is_empty() {
+                        let (ack, ack_bitfield, session) = {
+                            let cg = connection.lock();
+                            match cg.as_ref() {
+                                Some(c) if c.state() == ConnectionState::Connected => {
+                                    let (a, b) = c.ack_info();
+                                    (a, b, c.session())
+                                }
+                                _ => (0, 0, SESSION_UNSET),
+                            }
+                        };
+                        if session != SESSION_UNSET {
+                            for mut inp in resend {
+                                inp.session = session;
+                                let seq = {
+                                    let mut iseq = input_sequence.lock();
+                                    *iseq = iseq.wrapping_add(1);
+                                    *iseq
+                                };
+                                let h = PacketHeader::new(
+                                    PacketType::Input,
+                                    ChannelType::UnreliableSequenced,
+                                    seq,
+                                    ack,
+                                    ack_bitfield,
+                                    0,
+                                );
+                                match Self::send_packet_static(
+                                    &socket,
+                                    &bandwidth_tracker,
+                                    &limiter,
+                                    limit_enabled,
+                                    &h,
+                                    &inp,
+                                    &auth_key,
+                                    &wire_seq,
+                                )
+                                .await
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) | Err(_) => {
+                                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(hb) = heartbeat {
-                    let _ = Self::send_raw(
+                    match Self::send_raw(
                         &socket,
                         &bandwidth_tracker,
                         &limiter,
@@ -2355,7 +2587,13 @@ impl NetClient {
                         &auth_key,
                         &wire_seq,
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => {
+                            flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
                 if let Some((ls_header, report)) = layer_sync {
                     // Bug №30 (B): a dropped or limiter-refused report costs one
@@ -2375,9 +2613,14 @@ impl NetClient {
                     )
                     .await
                     {
-                        Ok(_) => {}
+                        Ok(true) => {}
+                        Ok(false) => {
+                            flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                            debug!("layer sync report not admitted");
+                        }
                         Err(e) => {
-                            debug!("layer sync report not admitted: {e}");
+                            flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                            debug!("layer sync report send failed: {e}");
                         }
                     }
                     last_reported = report.applied;
@@ -2387,7 +2630,7 @@ impl NetClient {
                 // ledger entry already exists, so no registration on this
                 // side; `collect_retransmits` stamped the send itself.
                 for packet in &retransmits {
-                    let _ = Self::send_raw(
+                    match Self::send_raw(
                         &socket,
                         &bandwidth_tracker,
                         &limiter,
@@ -2396,7 +2639,13 @@ impl NetClient {
                         &auth_key,
                         &wire_seq,
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => {
+                            flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         });
@@ -2486,8 +2735,13 @@ impl NetClient {
         );
 
         // Bug №172: queue instead of spawning a task per input.
+        // Bug №783: record explicit input activity so the send loop can
+        // suppress its synthetic pump input while the app is active.
         match rfs_core::packet::encode(&input) {
-            Ok(payload) => self.enqueue(header, payload),
+            Ok(payload) => {
+                self.enqueue(header, payload);
+                *self.last_explicit_input_at.lock() = Some(Instant::now());
+            }
             Err(e) => warn!("send_input: serialize failed: {e}"),
         }
     }
@@ -2533,14 +2787,6 @@ impl NetClient {
 
     pub fn get_interpolated_snapshot(&self, target_time: f64) -> Option<Snapshot> {
         self.snapshot_interpolator.lock().interpolate(target_time)
-    }
-
-    pub fn get_entity_state(&self, entity_id: EntityId) -> Option<EntitySnapshot> {
-        self.entity_states.read().get(&entity_id).cloned()
-    }
-
-    pub fn get_projectile_state(&self, entity_id: EntityId) -> Option<ProjectileSnapshot> {
-        self.projectile_states.read().get(&entity_id).cloned()
     }
 
     pub fn current_tick(&self) -> Tick {
@@ -3464,6 +3710,78 @@ mod event_delivery_tests {
         );
     }
 
+    /// Bug №944: a duplicate ConnectAccept for the same session must not
+    /// rewind the world clock. The accept is retransmitted legitimately, but
+    /// an older tick/time in it must not move `server_tick`/`server_time`
+    /// backwards; a new session still resets the world and takes its own clock.
+    #[tokio::test]
+    async fn a_duplicate_connect_accept_for_the_same_session_does_not_rewind_the_clock() {
+        let (client, server, mut rx, client_addr) = crafted_session().await;
+        let seq = Arc::new(AtomicU64::new(2));
+        let next_seq = |seq: &AtomicU64| seq.fetch_add(1, Ordering::Relaxed) as u32;
+
+        let m1 = Uuid::new_v4();
+        let accept = ConnectAcceptPacket {
+            server_tick: 500,
+            server_time: 16.0,
+            assigned_client_id: 9,
+            match_id: m1,
+            tick_rate: 30,
+            session: 11,
+        };
+        send_to(
+            &server,
+            client_addr,
+            &craft(
+                PacketType::ConnectAccept,
+                ChannelType::ReliableOrdered,
+                next_seq(&seq),
+                &accept,
+            ),
+        )
+        .await;
+        wait_for(&mut rx, &client, "Connected", is_connected).await;
+        assert_eq!(client.server_tick(), Tick(500));
+        assert_eq!(client.server_time(), 16.0);
+
+        let duplicate = ConnectAcceptPacket {
+            server_tick: 100,
+            server_time: 3.0,
+            assigned_client_id: 9,
+            match_id: m1,
+            tick_rate: 30,
+            session: 11,
+        };
+        send_to(
+            &server,
+            client_addr,
+            &craft(
+                PacketType::ConnectAccept,
+                ChannelType::ReliableOrdered,
+                next_seq(&seq),
+                &duplicate,
+            ),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        assert_eq!(
+            client.server_tick(),
+            Tick(500),
+            "duplicate Accept for the same session must not rewind server_tick"
+        );
+        assert_eq!(
+            client.server_time(),
+            16.0,
+            "duplicate Accept for the same session must not rewind server_time"
+        );
+        assert_eq!(
+            client.get_session_resets(),
+            1,
+            "a duplicate Accept for the same session must not count as a reset"
+        );
+    }
+
     /// Bug №34 residual, closed by №269's `advance_world_clock`: an older
     /// tick from a slower layer arriving after a newer one must not rewind
     /// the shared clock — neither the tick nor the derived time.
@@ -3694,11 +4012,7 @@ mod layer_report_tests {
             "progress, not the clock, still owns firing"
         );
         assert!(
-            !NetClient::layer_report_due(
-                &last_reported,
-                &progressed,
-                Duration::from_millis(30)
-            ),
+            !NetClient::layer_report_due(&last_reported, &progressed, Duration::from_millis(30)),
             "below the floor nothing goes out, progress or not"
         );
     }

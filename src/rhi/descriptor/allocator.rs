@@ -4,6 +4,7 @@
 
 use super::layout::{DescriptorSetLayout, DescriptorType};
 use super::set::DescriptorSet;
+use std::collections::HashMap;
 
 /// Descriptor pool description
 #[derive(Debug, Clone, Default)]
@@ -31,6 +32,7 @@ pub struct DescriptorPool {
     desc: DescriptorPoolDesc,
     allocated_sets: u32,
     allocated_descriptors: u32,
+    allocated_by_type: HashMap<DescriptorType, u32>,
 }
 
 impl DescriptorPool {
@@ -39,6 +41,7 @@ impl DescriptorPool {
             desc,
             allocated_sets: 0,
             allocated_descriptors: 0,
+            allocated_by_type: HashMap::new(),
         }
     }
 
@@ -51,18 +54,57 @@ impl DescriptorPool {
         self.allocated_sets
     }
 
+    fn layout_type_counts(layout: &DescriptorSetLayout) -> HashMap<DescriptorType, u32> {
+        let mut counts: HashMap<DescriptorType, u32> = HashMap::new();
+        for binding in layout.bindings() {
+            let count = binding.count.max(1);
+            *counts.entry(binding.ty).or_insert(0) += count;
+        }
+        counts
+    }
+
+    /// Returns `true` if the pool has room for the given layout, including
+    /// per-type pool sizing (Bug #991).
+    pub fn can_allocate_layout(&self, layout: &DescriptorSetLayout) -> bool {
+        if self.allocated_sets >= self.desc.max_sets {
+            return false;
+        }
+        let needed_total = layout.total_descriptors();
+        if self.allocated_descriptors + needed_total > self.desc.total_descriptors() {
+            return false;
+        }
+        for (ty, needed) in Self::layout_type_counts(layout) {
+            let capacity = self
+                .desc
+                .pool_sizes
+                .iter()
+                .filter(|p| p.ty == ty)
+                .map(|p| p.count)
+                .sum::<u32>();
+            let used = self.allocated_by_type.get(&ty).copied().unwrap_or(0);
+            if used + needed > capacity {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Returns `true` if the pool has room for the given amount of descriptors.
+    /// Note: this is a coarse total-count check; prefer `can_allocate_layout`.
     pub fn can_allocate(&self, descriptors: u32) -> bool {
         self.allocated_sets < self.desc.max_sets
             && self.allocated_descriptors + descriptors <= self.desc.total_descriptors()
     }
 
     /// Allocates a descriptor set for the given layout, or `None` when the
-    /// pool is exhausted.
+    /// pool is exhausted or type capacity is insufficient.
     pub fn allocate(&mut self, layout: &DescriptorSetLayout) -> Option<DescriptorSet> {
-        let needed = layout.total_descriptors();
-        if !self.can_allocate(needed) {
+        if !self.can_allocate_layout(layout) {
             return None;
+        }
+        let needed = layout.total_descriptors();
+        for (ty, count) in Self::layout_type_counts(layout) {
+            *self.allocated_by_type.entry(ty).or_insert(0) += count;
         }
         self.allocated_sets += 1;
         self.allocated_descriptors += needed;
@@ -73,6 +115,7 @@ impl DescriptorPool {
     pub fn reset(&mut self) {
         self.allocated_sets = 0;
         self.allocated_descriptors = 0;
+        self.allocated_by_type.clear();
     }
 }
 
@@ -96,8 +139,29 @@ impl DescriptorAllocator {
         self.pools.push(pool);
     }
 
-    /// Allocates a descriptor set, creating a default pool when no existing
-    /// pool has room.
+    fn pool_desc_for_layout(layout: &DescriptorSetLayout) -> DescriptorPoolDesc {
+        let mut counts: HashMap<DescriptorType, u32> = HashMap::new();
+        for binding in layout.bindings() {
+            let count = binding.count.max(1);
+            *counts.entry(binding.ty).or_insert(0) += count;
+        }
+        if counts.is_empty() {
+            // Empty layout: keep a minimal valid pool so allocation is tracked.
+            counts.insert(DescriptorType::UniformBuffer, 1);
+        }
+        let pool_sizes = counts
+            .into_iter()
+            .map(|(ty, count)| DescriptorPoolSize { ty, count })
+            .collect();
+        DescriptorPoolDesc {
+            max_sets: 1,
+            pool_sizes,
+        }
+    }
+
+    /// Allocates a descriptor set, creating a layout-sized pool when no existing
+    /// pool has room. Bug #991: fallback pool must be sized for the layout and
+    /// allocation must remain pool-accounted.
     pub fn allocate(&mut self, layout: &DescriptorSetLayout) -> DescriptorSet {
         for pool in &mut self.pools {
             if let Some(set) = pool.allocate(layout) {
@@ -105,14 +169,17 @@ impl DescriptorAllocator {
             }
         }
 
-        let mut pool = DescriptorPool::new(DescriptorPoolDesc {
-            max_sets: 64,
-            pool_sizes: vec![DescriptorPoolSize {
-                ty: DescriptorType::UniformBuffer,
-                count: 1024,
-            }],
+        let mut pool = DescriptorPool::new(Self::pool_desc_for_layout(layout));
+        let set = pool.allocate(layout).unwrap_or_else(|| {
+            // Should not happen for a layout-sized pool; keep accounting honest by
+            // creating an emergency pool that can hold the exact layout.
+            let mut emergency = DescriptorPool::new(Self::pool_desc_for_layout(layout));
+            let s = emergency
+                .allocate(layout)
+                .expect("layout-sized emergency pool must allocate");
+            self.pools.push(emergency);
+            s
         });
-        let set = pool.allocate(layout).unwrap_or_else(|| DescriptorSet::new(layout.clone()));
         self.pools.push(pool);
         set
     }
@@ -128,5 +195,51 @@ impl DescriptorAllocator {
 impl Default for DescriptorAllocator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::layout::DescriptorBinding;
+    use crate::shader::ShaderStage;
+
+    fn layout_sampler() -> DescriptorSetLayout {
+        DescriptorSetLayout::new(crate::descriptor::layout::DescriptorSetLayoutDesc {
+            bindings: vec![DescriptorBinding {
+                binding: 0,
+                ty: DescriptorType::Sampler,
+                count: 1,
+                stages: ShaderStage::FRAGMENT,
+                immutable_samplers: None,
+            }],
+        })
+    }
+
+    #[test]
+    fn fallback_pool_is_sized_for_layout_types() {
+        let mut alloc = DescriptorAllocator::new();
+        let layout = layout_sampler();
+        let _set = alloc.allocate(&layout);
+        assert_eq!(alloc.pool_count(), 1);
+        let pool = &alloc.pools[0];
+        assert!(pool
+            .desc()
+            .pool_sizes
+            .iter()
+            .any(|p| p.ty == DescriptorType::Sampler && p.count >= 1));
+    }
+
+    #[test]
+    fn per_type_capacity_is_enforced() {
+        let mut pool = DescriptorPool::new(DescriptorPoolDesc {
+            max_sets: 2,
+            pool_sizes: vec![DescriptorPoolSize {
+                ty: DescriptorType::UniformBuffer,
+                count: 2,
+            }],
+        });
+        let layout = layout_sampler();
+        assert!(pool.allocate(&layout).is_none());
     }
 }

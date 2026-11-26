@@ -139,6 +139,22 @@ impl Channel {
                 || (ack_bitfield & (1 << (entry.sequence.wrapping_sub(ack) & 31))) != 0;
             !covered
         });
+        // Bug №900: fast retransmit. If 3+ higher SACKed entries exist above a
+        // remaining gap in the SACK window, mark gap for immediate retransmit.
+        let now = Instant::now();
+        for entry in ledger.iter_mut() {
+            let delta = entry.sequence.wrapping_sub(ack) & 31;
+            // only consider entries in SACK window above ack
+            if seq_is_newer(entry.sequence, ack) && delta > 0 && delta <= 31 {
+                let higher_acked = (delta + 1..=31)
+                    .filter(|d| (ack_bitfield & (1u32 << d)) != 0)
+                    .count();
+                if higher_acked >= 3 {
+                    // mark as timed out so next collect_retransmits picks it up
+                    entry.sent_at = now - Duration::from_secs(1);
+                }
+            }
+        }
     }
 
     /// Bug №215: retransmit pass. Entries untouched for longer than `timeout`

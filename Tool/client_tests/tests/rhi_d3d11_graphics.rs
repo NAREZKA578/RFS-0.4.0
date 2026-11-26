@@ -14,14 +14,14 @@ use rhi::backend::d3d11::D3D11Backend;
 use rhi::config::RhiConfig;
 use rhi::core::device::{Device, DeviceDesc};
 use rhi::pipeline::graphics::PrimitiveTopology;
-use rhi::shader::module::{ShaderModule, ShaderModuleDesc, ShaderFormat};
+use rhi::shader::module::{ShaderFormat, ShaderModule, ShaderModuleDesc};
 use rhi::types::{ClearValue, Format, ShaderStage};
 use rhi::{
-    AttachmentDescription, AttachmentReference, Backend, ColorBlendAttachment, ColorBlendState,
-    ColorComponentFlags, ColorTargetDesc, DepthStencilState, FramebufferAttachment,
-    FramebufferDesc, GraphicsPipelineDesc, IndexType, InputAssemblyState, LoadOp,
-    MultisampleState, PipelineBindPoint, PipelineShaderStage, RasterizerState, RenderPassDesc,
-    SampleCount, StoreOp, SubpassDescription, TextureLayout, TextureUsage, BufferUsage,
+    AttachmentDescription, AttachmentReference, Backend, BufferUsage, ColorBlendAttachment,
+    ColorBlendState, ColorComponentFlags, ColorTargetDesc, DepthStencilState,
+    FramebufferAttachment, FramebufferDesc, GraphicsPipelineDesc, IndexType, InputAssemblyState,
+    LoadOp, MultisampleState, PipelineBindPoint, PipelineShaderStage, RasterizerState,
+    RenderPassDesc, SampleCount, StoreOp, SubpassDescription, TextureLayout, TextureUsage,
 };
 
 const VS_SRC: &[u8] = b"struct VsOut {\
@@ -56,10 +56,12 @@ const PS_SRC: &[u8] = b"struct PsIn {\
       return i.color;\
     }";
 
-fn open_d3d11_device() -> Device {
-    let backend = D3D11Backend::new(&RhiConfig::default()).unwrap();
-    let devices = backend.enumerate_physical_devices().unwrap();
-    backend.create_device(&devices[0], &DeviceDesc::default()).unwrap()
+fn open_d3d11_device() -> Option<Device> {
+    let backend = D3D11Backend::new(&RhiConfig::default()).ok()?;
+    let devices = backend.enumerate_physical_devices().ok()?;
+    backend
+        .create_device(devices.first()?, &DeviceDesc::default())
+        .ok()
 }
 
 /// Compiles HLSL source with the runtime compiler and hands the finished
@@ -87,7 +89,10 @@ fn all_channels() -> ColorComponentFlags {
 
 #[test]
 fn d3d11_offscreen_indexed_depth_roundtrip() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
 
     const EXTENT: u32 = 64;
     let color = device
@@ -253,13 +258,18 @@ fn d3d11_offscreen_indexed_depth_roundtrip() {
             Some((&index_buffer, 0)),
             IndexType::U16,
             8,
+            1,
+            0,
             0,
             12,
             0,
             0,
             &[
                 ClearValue::color(0.0, 0.0, 1.0, 1.0),
-                ClearValue::DepthStencil { depth: 1.0, stencil: 0 },
+                ClearValue::DepthStencil {
+                    depth: 1.0,
+                    stencil: 0,
+                },
             ],
         )
         .expect("indexed draw framebuffer");

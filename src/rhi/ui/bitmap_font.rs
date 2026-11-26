@@ -55,7 +55,7 @@ const BLANK: Cell8 = [0; CELL as usize];
 
 /// 8×8 bitmaps for `0x20`..=`0x7E`.
 const BITMAPS: [Cell8; (LAST_CHAR - FIRST_CHAR + 1) as usize] = [
-    BLANK,                                     // 0x20 ' '
+    BLANK,                                            // 0x20 ' '
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00], // !
     [0x00, 0x66, 0x66, 0x24, 0x00, 0x00, 0x00, 0x00], // "
     [0x00, 0x6c, 0x6c, 0xfe, 0x6c, 0x6c, 0xfe, 0x00], // #
@@ -176,7 +176,7 @@ impl UiBitmapFont {
     ///
     /// # Panics
     ///
-    /// If the bitmap table is not exactly [`ATLAS_SIZE`] entries. That is a
+    /// If the bitmap table is not exactly `ATLAS_SIZE` entries. That is a
     /// compile-time invariant of the table above, and a mismatch means a
     /// codepoint row is missing or duplicated, which would otherwise surface as
     /// one character silently drawing the wrong glyph.
@@ -227,7 +227,9 @@ impl UiBitmapFont {
 
     fn index_of(ch: char) -> Option<usize> {
         let cp = ch as u32;
-        (FIRST_CHAR..=LAST_CHAR).contains(&cp).then(|| (cp - FIRST_CHAR) as usize)
+        (FIRST_CHAR..=LAST_CHAR)
+            .contains(&cp)
+            .then(|| (cp - FIRST_CHAR) as usize)
     }
 }
 

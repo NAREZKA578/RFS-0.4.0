@@ -4,12 +4,12 @@
 // CameraBuilder, CameraType, CameraController, CameraKey.
 
 use glam::{Mat4, Vec3};
-use std::time::Duration;
 use rfs_client::render::camera::{
     camera::{CameraBuilder, CameraType},
     controller::CameraKey,
     Camera, CameraController, OrthographicCamera, PerspectiveCamera,
 };
+use std::time::Duration;
 
 const EPSILON: f32 = 1e-4;
 
@@ -60,7 +60,11 @@ fn perspective_projection_maps_near_and_far_to_ndc() {
     let far_world = cam.position() + cam.forward() * cam.far_plane();
     let near_ndc = ndc(&vp, near_world);
     let far_ndc = ndc(&vp, far_world);
-    assert!((near_ndc.z - (-1.0)).abs() < 0.01, "near NDC z = {}", near_ndc.z);
+    assert!(
+        (near_ndc.z - (-1.0)).abs() < 0.01,
+        "near NDC z = {}",
+        near_ndc.z
+    );
     assert!((far_ndc.z - 1.0).abs() < 0.01, "far NDC z = {}", far_ndc.z);
 }
 

@@ -26,5 +26,13 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @builtin(frag_depth) f32 {
-    return input.clip_position.z / input.clip_position.w;
+    // The framebuffer depth, as it is.
+    //
+    // In the fragment stage `@builtin(position)` is the framebuffer
+    // coordinate: `z` is the depth in [0, 1] and `w` is the *reciprocal* of
+    // the clip-space w. Dividing `z` by `w` therefore multiplies the depth by
+    // the clip w, and for anything nearer than the far plane that product is
+    // larger than 1 - a depth the depth test rejects, so the shadow map stays
+    // empty and the pass reports that it drew.
+    return input.clip_position.z;
 }

@@ -4,12 +4,9 @@
 //! untouched.
 
 use anyhow::{Context, Result};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use rfs_core::entity::{EntityId, PlayerEntity, ProjectileEntity};
 use rfs_core::math::{Quatf, Transform, Vec3f};
-use rfs_core::packet::{
-    DisconnectReason, GameEvent, InputAckPacket, PlayerPosture, ServerCommand,
-};
+use rfs_core::packet::{DisconnectReason, GameEvent, InputAckPacket, PlayerPosture, ServerCommand};
 use rfs_core::time::TICK_DURATION_MS;
 use rfs_damage::damage::DamageSystem;
 use rfs_net::*;
@@ -18,7 +15,8 @@ use rfs_server::control::TickCadence;
 use rfs_server::match_::{
     arg_value, broadcast_player_deaths, despawn_player, handle_respawn, load_ship_classes,
     load_world, resolve_input_target, resolve_ship_count, spawn_is_blocked, spawn_player,
-    PlayerMeta, TrackedShip, DEFAULT_SHIP_CLASS_ID, SHIP_ID, SHIP_ID_STRIDE, SHIP_SPACING,
+    summarize_spawn_placement, PlayerMeta, SpawnPlacementIssue, TrackedShip, DEFAULT_SHIP_CLASS_ID,
+    SHIP_ID, SHIP_ID_STRIDE, SHIP_SPACING,
 };
 use rfs_server::net::handle_command;
 use rfs_server::tick::{apply_input, core_game_event, resolve_deferred_shots, DeferredShot};
@@ -29,23 +27,24 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+use parking_lot::RwLock;
+use rfs_server::control::banlist::BanList;
 use rfs_server::control::commands::RedactedConfig;
 use rfs_server::control::journal::ActionJournal;
 use rfs_server::control::server::{
-    ControlDoor, ControlOrder, ControlSettings, ControlEnv, EventHub, QUEUE_CAP,
+    ControlDoor, ControlEnv, ControlOrder, ControlSettings, EventHub, QUEUE_CAP,
 };
-use rfs_server::control::banlist::BanList;
 use rfs_server::control::status::{
     EntitiesStatus, NetStatus, PerfStatus, PlayerStatus, ServerStatus, StatusHandle,
 };
-use parking_lot::RwLock;
 
-/// План H5 («Считать память сервера» / TODO: «Track server memory»): память
-/// сервера берётся у ОС, а не оценивается. Рабочее множество читается раз
-/// за отчётное окно и едет в той же `perf:` строке, что и фазы тика —
-/// рост памяти сравним с ходом тиков того же окна.
+/// План H5 («Считать память сервера»): память сервера берётся у ОС, а не
+/// оценивается. Рабочее множество читается раз за отчётное окно и едет в той
+/// же `perf:` строке, что и фазы тика — рост памяти сравним с ходом тиков
+/// того же окна.
 #[cfg(windows)]
 fn working_set_mb() -> f64 {
     use windows_sys::Win32::System::ProcessStatus::{
@@ -182,28 +181,27 @@ fn net_status_snapshot(net: &NetServer) -> NetStatus {
 /// name is the one the bookkeeping holds today (the placeholder until the
 /// entrance packet's name is threaded through — plan risk item 1; fixing
 /// that is stage 3's work, and the row stays honest about it).
-fn player_list_snapshot(
-    net: &NetServer,
-    players: &HashMap<u32, PlayerMeta>,
-) -> Vec<PlayerStatus> {
+fn player_list_snapshot(net: &NetServer, players: &HashMap<u32, PlayerMeta>) -> Vec<PlayerStatus> {
     players
         .iter()
-        .map(|(connection_id, meta)| match net.get_connection(*connection_id) {
-            Some(connection) => PlayerStatus {
-                connection_id: *connection_id,
-                name: meta.name.clone(),
-                addr: connection.addr.to_string(),
-                ship_id: meta.ship_id.0,
-                ping_ms: connection.rtt.lock().as_secs_f64() * 1000.0,
-                age_s: connection.age_connected().as_secs(),
+        .map(
+            |(connection_id, meta)| match net.get_connection(*connection_id) {
+                Some(connection) => PlayerStatus {
+                    connection_id: *connection_id,
+                    name: meta.name.clone(),
+                    addr: connection.addr.to_string(),
+                    ship_id: meta.ship_id.0,
+                    ping_ms: connection.rtt.lock().as_secs_f64() * 1000.0,
+                    age_s: connection.age_connected().as_secs(),
+                },
+                None => PlayerStatus {
+                    connection_id: *connection_id,
+                    name: meta.name.clone(),
+                    ship_id: meta.ship_id.0,
+                    ..PlayerStatus::default()
+                },
             },
-            None => PlayerStatus {
-                connection_id: *connection_id,
-                name: meta.name.clone(),
-                ship_id: meta.ship_id.0,
-                ..PlayerStatus::default()
-            },
-        })
+        )
         .collect()
 }
 
@@ -219,10 +217,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
         .with(ring_layer)
-        .with(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("info".parse()?),
-        )
+        .with(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
 
     let args: Vec<String> = std::env::args().collect();
@@ -272,13 +267,16 @@ async fn main() -> Result<()> {
     // server's config — the control door's `config` answer only ever says
     // whether a secret is set, never what it was.
     let wire_token_set = wire_token.is_some();
-    let net = Arc::new(NetServer::new(ServerConfig {
-        // Cloned, not moved: the door's reload diff compares the running
-        // key against the file's candidate (stage 2), so main keeps the
-        // value after the net config took its copy.
-        auth_token: wire_token.clone(),
-        ..ServerConfig::default()
-    }).await?);
+    let net = Arc::new(
+        NetServer::new(ServerConfig {
+            // Cloned, not moved: the door's reload diff compares the running
+            // key against the file's candidate (stage 2), so main keeps the
+            // value after the net config took its copy.
+            auth_token: wire_token.clone(),
+            ..ServerConfig::default()
+        })
+        .await?,
+    );
     let mut events = net.get_event_receiver().expect("server event receiver");
     let interest = net.interest_manager();
 
@@ -307,6 +305,7 @@ async fn main() -> Result<()> {
     // one door from a class to a ship, with the JSON path live.
     let classes = load_ship_classes(config_path.parent()).context("ship classes")?;
     let mut ships: Vec<ShipEntry> = Vec::with_capacity(ship_count);
+    let mut spawn_placement_issues: Vec<SpawnPlacementIssue> = Vec::new();
     // Plan §19.1: several ships so bots spread across crews instead of one point.
     for i in 0..ship_count {
         let ship_id = EntityId::new(SHIP_ID + i as u64 * SHIP_ID_STRIDE);
@@ -324,17 +323,25 @@ async fn main() -> Result<()> {
         // says whether that happened instead of letting the tick's boundary
         // clamp hide it a few frames later.
         let (spawn, moved) = world.clamp_point(wanted);
+        let inside_obstacle = spawn_is_blocked(&world, spawn);
         if moved {
-            warn!(
+            debug!(
                 "ship {:?} wanted to spawn at {:?}, outside the world; clamped to {:?}",
                 ship_id, wanted, spawn
             );
         }
-        if let Some(blocking) = spawn_is_blocked(&world, spawn) {
-            warn!(
+        if let Some(blocking) = inside_obstacle {
+            debug!(
                 "ship {:?} spawns inside obstacle {} at {:?}",
                 ship_id, blocking, spawn
             );
+        }
+        if moved || inside_obstacle.is_some() {
+            spawn_placement_issues.push(SpawnPlacementIssue {
+                ship_id,
+                clamped: moved,
+                inside_obstacle,
+            });
         }
         initial_state.transform = Transform::new(spawn, Quatf::IDENTITY, Vec3f::ONE);
         ship.apply_state(initial_state);
@@ -357,6 +364,9 @@ async fn main() -> Result<()> {
         });
     }
 
+    if let Some(summary) = summarize_spawn_placement(&spawn_placement_issues) {
+        warn!("{summary}");
+    }
     net.start();
     info!(
         "server listening on {} (match {}), ships={}",
@@ -375,15 +385,16 @@ async fn main() -> Result<()> {
     // writes, the action journal) are built here too, whether or not the
     // door exists — the reader side must exist for a drained queue even on
     // a doorless run.
-    let local_addr = net.local_addr().context("reading the game listener's address")?;
+    let local_addr = net
+        .local_addr()
+        .context("reading the game listener's address")?;
     let status_handle = StatusHandle::new(ServerStatus::starting(
         net.match_id().to_string(),
         local_addr.to_string(),
         local_addr.port(),
     ));
     let hub = EventHub::new();
-    let (control_tx, mut control_rx) =
-        tokio::sync::mpsc::channel::<ControlOrder>(QUEUE_CAP);
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<ControlOrder>(QUEUE_CAP);
     let loop_redacted = Arc::new(RwLock::new(RedactedConfig {
         auth_token_set: wire_token_set,
         allow_unsigned: match_config.allow_unsigned,
@@ -418,15 +429,19 @@ async fn main() -> Result<()> {
 
     let control_door: Option<ControlDoor> = if match_config.control.enabled {
         let token_path = resolve_token_path(&config_path, &match_config.control);
-        let token = rfs_server::control::token::ensure_token_file(&token_path)
-            .with_context(|| format!("preparing the control token file {}", token_path.display()))?;
+        let token =
+            rfs_server::control::token::ensure_token_file(&token_path).with_context(|| {
+                format!("preparing the control token file {}", token_path.display())
+            })?;
         let env = ControlEnv {
             status: status_handle.clone(),
             ring: control_ring.clone(),
             config: loop_redacted.clone(),
             auth_token: wire_token.clone(),
             queue: control_tx,
-            actions: actions.clone().expect("the journal exists when the door does"),
+            actions: actions
+                .clone()
+                .expect("the journal exists when the door does"),
             config_path: config_path.clone(),
             ban_list: loop_ban_list.clone(),
             ban_path,
@@ -482,6 +497,9 @@ async fn main() -> Result<()> {
     let tick_period = Duration::from_millis(TICK_DURATION_MS);
 
     let mut players: HashMap<u32, PlayerMeta> = HashMap::new();
+    // Bug №783: watermark по input.tick per player/connection — устаревшие
+    // входы отбрасываются (ack при отказе всё равно отдаётся).
+    let mut input_watermark: HashMap<u32, u32> = HashMap::new();
     // Bug №783: the two throttle trackers for the flap hunt. `published_throttle`
     // watches the value the interest grid is handed (what ship_data.throttle on
     // the wire is built from); `input_reject` watches the accepted→rejected
@@ -593,23 +611,18 @@ async fn main() -> Result<()> {
                 // A stop is already running: the door refuses new changes,
                 // a snapshot-raced duplicate lands here and is ignored —
                 // visible in the journal, not silently lost.
-                stop_records(
-                    &actions,
-                    &order_line,
-                    "ignored: a stop is already running",
-                );
+                stop_records(&actions, &order_line, "ignored: a stop is already running");
                 continue;
             }
             match order {
                 ControlOrder::Say { text } => {
                     net.broadcast_event(GameEvent::Announcement { text });
-                    stop_records(
-                        &actions,
-                        &order_line,
-                        "announced to every connected player",
-                    );
+                    stop_records(&actions, &order_line, "announced to every connected player");
                 }
-                ControlOrder::Kick { connection_id, reason } => {
+                ControlOrder::Kick {
+                    connection_id,
+                    reason,
+                } => {
                     // The reason rides first, then the boot: both leave this
                     // socket in enqueue order. Delivery is best effort (the
                     // event path is unreliable by №272), so the outcome says
@@ -665,14 +678,30 @@ async fn main() -> Result<()> {
                             &order_line,
                             "waiting with announcements at 60/30/10 s",
                         );
-                        stopping = Some(StopState {
-                            delay_s,
-                            deadline: Instant::now() + Duration::from_secs(delay_s),
-                            fired: 0,
-                        });
+                        let now = Instant::now();
+                        let deadline = now.checked_add(Duration::from_secs(delay_s));
+                        if let Some(deadline) = deadline {
+                            stopping = Some(StopState {
+                                delay_s,
+                                deadline,
+                                fired: 0,
+                            });
+                        } else {
+                            // Never panic on `Instant + Duration` overflow.
+                            // `parse_stop` caps user input; this guards platform `Instant`
+                            // range anyway. Record honestly and stop rather than schedule.
+                            stop_records(
+                                &actions,
+                                &order_line,
+                                "stop deadline overflow; stopping immediately",
+                            );
+                            stop_at_once = true;
+                        }
                     }
                 }
-                ControlOrder::ReloadVoteKick { vote_kick: reloaded } => {
+                ControlOrder::ReloadVoteKick {
+                    vote_kick: reloaded,
+                } => {
                     // The only live-applyable section (А.2 item 5): the open
                     // vote keeps its tally, the next ballot counts under the
                     // new strength, and the door's `config` answer reads the
@@ -685,7 +714,10 @@ async fn main() -> Result<()> {
                         "applied live; an open vote keeps its tally",
                     );
                 }
-                ControlOrder::Ban { target, reason } => {
+                ControlOrder::Ban {
+                    target: _target,
+                    reason: _reason,
+                } => {
                     // Stage 3: the ban list file was already written by the
                     // door. A reconnect from this address is refused by the
                     // ClientConnected check above; a live disconnect of an
@@ -699,7 +731,7 @@ async fn main() -> Result<()> {
                         "queued; ban list file updated, reconnect refused at connect",
                     );
                 }
-                ControlOrder::Unban { target } => {
+                ControlOrder::Unban { target: _target } => {
                     // Stage 3: the list file was already updated by the door.
                     // Nothing live to do — a reconnect is now allowed.
                     stop_records(
@@ -723,11 +755,7 @@ async fn main() -> Result<()> {
                     net.broadcast_event(GameEvent::Announcement {
                         text: "Матч завершается.".into(),
                     });
-                    stop_records(
-                        &actions,
-                        &order_line,
-                        "queued; match ending announced",
-                    );
+                    stop_records(&actions, &order_line, "queued; match ending announced");
                 }
                 ControlOrder::StartMatch => {
                     status_handle.set_match_state("in_progress");
@@ -736,11 +764,7 @@ async fn main() -> Result<()> {
                         "state": "in_progress",
                         "text": "the match is in progress",
                     }));
-                    stop_records(
-                        &actions,
-                        &order_line,
-                        "queued; match is now in progress",
-                    );
+                    stop_records(&actions, &order_line, "queued; match is now in progress");
                 }
                 ControlOrder::RestartMatch => {
                     status_handle.set_match_state("waiting");
@@ -749,11 +773,7 @@ async fn main() -> Result<()> {
                         "state": "waiting",
                         "text": "the match is waiting for players",
                     }));
-                    stop_records(
-                        &actions,
-                        &order_line,
-                        "queued; match reset to waiting",
-                    );
+                    stop_records(&actions, &order_line, "queued; match reset to waiting");
                 }
             }
         }
@@ -761,7 +781,10 @@ async fn main() -> Result<()> {
             break;
         }
         if let Some(wait) = &mut stopping {
-            let remaining = wait.deadline.saturating_duration_since(Instant::now()).as_secs();
+            let remaining = wait
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs();
             // The thresholds announce on their crossings. `stop 60` says
             // "через 60 с" on the first check (the wait just crossed into
             // that bracket); `stop 30` never claims a minute.
@@ -825,9 +848,7 @@ async fn main() -> Result<()> {
                     // admitted — the ban survives restarts, so a reconnect
                     // after a ban is still refused.
                     if loop_ban_list.read().is_banned(&addr.to_string()) {
-                        warn!(
-                            "client {connection_id} from {addr} is banned; connection refused"
-                        );
+                        warn!("client {connection_id} from {addr} is banned; connection refused");
                         net.disconnect_client(connection_id, DisconnectReason::Banned);
                         continue;
                     }
@@ -859,11 +880,9 @@ async fn main() -> Result<()> {
                     // honest answer is a disconnect with a reason, never a
                     // silent skip.
                     let roster: Vec<EntityId> = ships.iter().map(|e| e.id).collect();
-                    let target = target_ship_for_connection(
-                        &roster,
-                        connection_id,
-                        |id| sim.get_ship(id).is_some(),
-                    );
+                    let target = target_ship_for_connection(&roster, connection_id, |id| {
+                        sim.get_ship(id).is_some()
+                    });
                     match target {
                         Some(entity_id) => {
                             let ship = sim
@@ -894,6 +913,8 @@ async fn main() -> Result<()> {
                         "id": connection_id,
                         "reason": format!("{reason:?}"),
                     }));
+                    input_watermark.remove(&connection_id);
+                    input_reject.remove(&connection_id);
                     despawn_player(&sim, &net, connection_id, &mut players);
                 }
                 ServerEvent::ClientTimeout { connection_id } => {
@@ -903,6 +924,8 @@ async fn main() -> Result<()> {
                         "what": "timeout",
                         "id": connection_id,
                     }));
+                    input_watermark.remove(&connection_id);
+                    input_reject.remove(&connection_id);
                     despawn_player(&sim, &net, connection_id, &mut players);
                 }
                 ServerEvent::ClientInput {
@@ -911,24 +934,41 @@ async fn main() -> Result<()> {
                 } => {
                     // Bug №82/#71: echo back the client's own input.tick so its
                     // pending map can be keyed by the same value, and always
-                    // answer — reject with a negative ack when the client is
-                    // unknown, so its pending inputs cannot grow forever.
-                    let accepted = match resolve_input_target(&players, &sim, connection_id) {
-                        Some((player_id, ship)) => {
-                            apply_input(&sim, &ship, player_id, &input);
-                            true
+                    // answer - reject with a negative ack when the client is
+                    // unknown or the input is stale, so pending inputs cannot grow forever.
+                    // Bug №783: watermark по input.tick per player/connection —
+                    // устаревшие/дублирующие входы отбрасываются, ack при отказе отдаётся.
+                    let stale = input_watermark
+                        .get(&connection_id)
+                        .is_some_and(|&last| input.tick <= last);
+                    let accepted = if stale {
+                        false
+                    } else {
+                        match resolve_input_target(&players, &sim, connection_id) {
+                            Some((player_id, ship)) => {
+                                apply_input(&sim, &ship, player_id, &input);
+                                input_watermark.insert(connection_id, input.tick);
+                                true
+                            }
+                            None => false,
                         }
-                        None => false,
                     };
                     if input_reject.get(&connection_id).copied() != Some(accepted) {
                         input_reject.insert(connection_id, accepted);
                         if !accepted {
-                            info!(
-                                "input rejected: connection {connection_id} has no resolvable \
-                                 target (input tick {}); the ack still flows, so the client's \
-                                 counter cannot see this",
-                                input.tick
-                            );
+                            if stale {
+                                info!(
+                                    "input rejected (stale): connection {connection_id} tick {} <= watermark; ack still flows",
+                                    input.tick
+                                );
+                            } else {
+                                info!(
+                                    "input rejected: connection {connection_id} has no resolvable \\
+                                     target (input tick {}); the ack still flows, so the client's \\
+                                     counter cannot see this",
+                                    input.tick
+                                );
+                            }
                         }
                     }
                     net.send_input_ack(
@@ -1068,10 +1108,7 @@ async fn main() -> Result<()> {
             if previous.map_or(true, |p| (p - state.throttle).abs() > f32::EPSILON) {
                 info!(
                     "throttle published: ship {:?} {:?} -> {:+.3} (tick {})",
-                    entry.id.0,
-                    previous,
-                    state.throttle,
-                    result.tick.0
+                    entry.id.0, previous, state.throttle, result.tick.0
                 );
             }
             let ship_entity = entry.tracked.ship_entity(&state);

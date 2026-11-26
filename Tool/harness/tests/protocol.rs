@@ -119,8 +119,7 @@ fn layer_sync_report_roundtrips_through_the_payload_codec() {
         session: 0x0102_0304_0506_0708_1122_3344_5566_7788,
     };
     let bytes = <LayerSyncPacket as Serializable>::serialize(&report).unwrap();
-    let back: LayerSyncPacket =
-        <LayerSyncPacket as Serializable>::deserialize(&bytes).unwrap();
+    let back: LayerSyncPacket = <LayerSyncPacket as Serializable>::deserialize(&bytes).unwrap();
     assert_eq!(
         back, report,
         "the report must survive one encode/decode cycle unchanged"
@@ -128,7 +127,10 @@ fn layer_sync_report_roundtrips_through_the_payload_codec() {
     // And the codec is deterministic: the same value serializes to the same
     // bytes, so a cache/table keyed by payload bytes cannot drift.
     let again = <LayerSyncPacket as Serializable>::serialize(&report).unwrap();
-    assert_eq!(bytes, again, "serializing the same report twice must not drift");
+    assert_eq!(
+        bytes, again,
+        "serializing the same report twice must not drift"
+    );
 }
 
 // Bug №746: the transform rides the wire in its own compact form,
@@ -182,8 +184,8 @@ fn the_no746_wire_transform_pins_the_one_scale_case_under_the_no746_budget() {
         Quatf::from_euler(0.3, -1.7, 2.9),
         Vec3f::ONE,
     );
-    let bytes = <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t))
-        .unwrap();
+    let bytes =
+        <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t)).unwrap();
     assert!(
         bytes.len() <= 23,
         "ONE-scale WireTransform exceeded the №746 budget: {} > 23",
@@ -203,8 +205,8 @@ fn the_no746_wire_transform_encodes_an_identity_exactly_seventeen_bytes() {
     // encodes. A drift here means the field order or the varint behaviour
     // moved: PROTOCOL_VERSION bump with a note about who depends on it.
     let t = Transform::new(Vec3f::new(7.5, -2.0, 88.0), Quatf::IDENTITY, Vec3f::ONE);
-    let bytes = <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t))
-        .unwrap();
+    let bytes =
+        <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t)).unwrap();
     assert_eq!(
         bytes.len(),
         17,
@@ -214,7 +216,11 @@ fn the_no746_wire_transform_encodes_an_identity_exactly_seventeen_bytes() {
         .unwrap()
         .into_transform();
     assert_eq!(back.scale, Vec3f::ONE);
-    assert_eq!(back.rotation, Quatf::IDENTITY, "identity must round-trip exact");
+    assert_eq!(
+        back.rotation,
+        Quatf::IDENTITY,
+        "identity must round-trip exact"
+    );
 }
 
 #[test]
@@ -228,8 +234,8 @@ fn the_no746_wire_transform_carries_a_non_one_scale_losslessly() {
         Quatf::from_euler(0.0, 0.0, 90.0_f32.to_radians()),
         Vec3f::new(2.0, 3.0, 4.0),
     );
-    let wire = <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t))
-        .unwrap();
+    let wire =
+        <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t)).unwrap();
     assert!(
         wire.len() <= 36,
         "non-ONE-scale WireTransform exceeded the №746 budget: {} > 36",
@@ -258,10 +264,11 @@ fn the_no746_wire_transform_rotation_round_trips_within_the_replication_epsilon(
     ];
     for q in cases {
         let t = Transform::new(Vec3f::new(5.0, -6.0, 7.0), q, Vec3f::ONE);
-        let wire = <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t))
-            .unwrap();
-        let back =
-            <WireTransform as Serializable>::deserialize(&wire).unwrap().into_transform();
+        let wire =
+            <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t)).unwrap();
+        let back = <WireTransform as Serializable>::deserialize(&wire)
+            .unwrap()
+            .into_transform();
         assert_eq!(back.position, t.position, "position must round-trip exact");
         assert_eq!(back.scale, t.scale, "scale must round-trip exact");
         assert_rotation_wire_close(back.rotation, t.rotation);
@@ -275,15 +282,21 @@ fn the_no746_wire_transform_encodes_canonical_bytes_for_one_rotation() {
     // bytes), and the same value must serialize twice to the same bytes.
     let q = Quatf::from_euler(1.1, -0.6, 2.2);
     let t = Transform::new(Vec3f::new(1.0, 2.0, 3.0), q, Vec3f::ONE);
-    let flipped = Transform::new(Vec3f::new(1.0, 2.0, 3.0), Quatf::new(-q.x, -q.y, -q.z, -q.w), Vec3f::ONE);
+    let flipped = Transform::new(
+        Vec3f::new(1.0, 2.0, 3.0),
+        Quatf::new(-q.x, -q.y, -q.z, -q.w),
+        Vec3f::ONE,
+    );
     let a = <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t)).unwrap();
-    let b =
-        <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&flipped))
-            .unwrap();
+    let b = <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&flipped))
+        .unwrap();
     let a_again =
         <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t)).unwrap();
     assert_eq!(a, a_again, "encoding one value twice must not drift");
-    assert_eq!(a, b, "q and −q are one rotation: the canonical bytes must agree");
+    assert_eq!(
+        a, b,
+        "q and −q are one rotation: the canonical bytes must agree"
+    );
 }
 
 #[test]

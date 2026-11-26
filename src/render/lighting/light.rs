@@ -5,8 +5,7 @@
 use glam::Vec3;
 
 /// Light type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LightType {
     #[default]
     Directional,
@@ -14,7 +13,6 @@ pub enum LightType {
     Spot,
     Area,
 }
-
 
 /// Base light struct
 #[derive(Debug, Clone)]
@@ -130,6 +128,42 @@ impl Light {
 impl Default for Light {
     fn default() -> Self {
         Self::new("default", LightType::Directional)
+    }
+}
+
+impl Light {
+    /// Convert this canonical light to the forward-pass light representation.
+    ///
+    /// Bug #129 migration aid: this is a lossy mapping, not unified wiring. The
+    /// forward pass currently uses its own light representation; this conversion
+    /// only preserves `position`, `color`, `intensity`, and `radius`. It drops
+    /// light type, name, enabled/shadow flags, shadow resolution, direction,
+    /// range, and attenuation semantics.
+    pub fn to_forward_light(&self, position: Vec3) -> crate::render::passes::forward::ForwardLight {
+        crate::render::passes::forward::ForwardLight {
+            position,
+            color: self.color,
+            intensity: self.intensity,
+            radius: self.radius,
+        }
+    }
+}
+
+// Bug #129 migration aid: lossy conversion from pass-local ForwardLight.
+// It cannot recover light type/name/enabled/shadow metadata; it defaults to a
+// point light named "forward_light" with shadows disabled.
+impl From<crate::render::passes::forward::ForwardLight> for Light {
+    fn from(value: crate::render::passes::forward::ForwardLight) -> Self {
+        Self {
+            name: "forward_light".to_string(),
+            light_type: LightType::Point,
+            color: value.color,
+            intensity: value.intensity,
+            enabled: true,
+            casts_shadows: false,
+            shadow_resolution: 1024,
+            radius: value.radius,
+        }
     }
 }
 
@@ -366,20 +400,35 @@ impl LightBuilder {
     }
 
     pub fn build_directional(self, direction: Vec3) -> DirectionalLight {
-        DirectionalLight::new(&self.light.name, direction)
+        let mut l = DirectionalLight::new(&self.light.name, direction)
             .with_color(self.light.color)
-            .with_intensity(self.light.intensity)
+            .with_intensity(self.light.intensity);
+        l.base.enabled = self.light.enabled;
+        l.base.casts_shadows = self.light.casts_shadows;
+        l.base.shadow_resolution = self.light.shadow_resolution;
+        l.base.radius = self.light.radius;
+        l
     }
 
     pub fn build_point(self, position: Vec3) -> PointLight {
-        PointLight::new(&self.light.name, position)
+        let mut l = PointLight::new(&self.light.name, position)
             .with_color(self.light.color)
-            .with_intensity(self.light.intensity)
+            .with_intensity(self.light.intensity);
+        l.base.enabled = self.light.enabled;
+        l.base.casts_shadows = self.light.casts_shadows;
+        l.base.shadow_resolution = self.light.shadow_resolution;
+        l.base.radius = self.light.radius;
+        l
     }
 
     pub fn build_spot(self, position: Vec3, direction: Vec3) -> SpotLight {
-        SpotLight::new(&self.light.name, position, direction)
+        let mut l = SpotLight::new(&self.light.name, position, direction)
             .with_color(self.light.color)
-            .with_intensity(self.light.intensity)
+            .with_intensity(self.light.intensity);
+        l.base.enabled = self.light.enabled;
+        l.base.casts_shadows = self.light.casts_shadows;
+        l.base.shadow_resolution = self.light.shadow_resolution;
+        l.base.radius = self.light.radius;
+        l
     }
 }

@@ -4,7 +4,7 @@
 //! HUDAlignment, Minimap, MinimapElement.
 
 use glam::{Vec2, Vec3, Vec4};
-use rfs_client::render::ui::hud::{HUD, HUDAlignment, HUDElement};
+use rfs_client::render::ui::hud::{HUDAlignment, HUDElement, HUD};
 use rfs_client::render::ui::menu::{Menu, MenuItem, MenuItemType, MenuType};
 use rfs_client::render::ui::minimap::{Minimap, MinimapElement, MinimapElementType};
 use std::time::Duration;
@@ -200,7 +200,11 @@ fn minimap_world_origin_maps_to_the_rect_centre_and_scales() {
 
     // +X world moves +x on screen.
     let east = minimap.world_to_minimap(Vec3::new(25.0, 0.0, 0.0));
-    assert!((east.x - (centre.x + 50.0)).abs() < 0.5, "east.x = {}", east.x);
+    assert!(
+        (east.x - (centre.x + 50.0)).abs() < 0.5,
+        "east.x = {}",
+        east.x
+    );
     assert!((east.y - centre.y).abs() < 0.5, "east.y = {}", east.y);
 }
 

@@ -43,12 +43,10 @@ fn deserialize_limited<T: serde::de::DeserializeOwned>(
     payload: &[u8],
 ) -> Result<T, bincode::Error> {
     if payload.len() as u64 > WIRE_LIMIT {
-        return Err(bincode::Error::new(bincode::ErrorKind::Custom(
-            format!(
-                "payload of {} bytes exceeds the {WIRE_LIMIT}-byte parse cap",
-                payload.len()
-            ),
-        )));
+        return Err(bincode::Error::new(bincode::ErrorKind::Custom(format!(
+            "payload of {} bytes exceeds the {WIRE_LIMIT}-byte parse cap",
+            payload.len()
+        ))));
     }
     postcard::from_bytes(payload).map_err(encoding_error)
 }
@@ -71,6 +69,10 @@ pub struct NetServer {
     /// simply not sent on this tick.
     snapshot_rounds: Arc<AtomicU64>,
     snapshot_packets: Arc<AtomicU64>,
+    /// Bug #818: delta payload cache observability.
+    delta_cache_hits: Arc<AtomicU64>,
+    delta_cache_misses: Arc<AtomicU64>,
+    flush_send_failures: Arc<AtomicU64>,
     /// Bug №710: first-full builds admitted out of the join queue so far. The
     /// storm-side counterpart of the client's resync counter: ~4 per round
     /// during a flood draining to ~0 is the queue working; a value stuck at
@@ -123,10 +125,14 @@ pub struct NetServer {
     /// spawn one task each, so the executor queue grew without bound and the
     /// UDP order between concurrently spawned tasks was never guaranteed.
     /// Everything now queues here and a single writer task drains it in order.
+    /// Bug №901: critical control packets get a dedicated queue drained first so
+    /// CommandAck/Heartbeat traffic is not delayed behind event bursts.
     outbox: mpsc::Sender<OutboxItem>,
+    outbox_critical: mpsc::Sender<OutboxItem>,
     outbox_handle: Mutex<Option<JoinHandle<()>>>,
     /// Held until the server starts, then moved into the writer task.
     outbox_rx: Mutex<Option<mpsc::Receiver<OutboxItem>>>,
+    outbox_critical_rx: Mutex<Option<mpsc::Receiver<OutboxItem>>>,
     /// Events dropped because the consumer fell behind (Bug №613).
     dropped_events: Arc<AtomicU64>,
     /// Outbox entries dropped for the same reason (Bug №613).
@@ -155,14 +161,14 @@ pub struct NetServer {
 /// Bug №700: the shared key and its outbound sequence table live in ONE
 /// struct, so no send path re-implements "empty means unsigned" on its own.
 struct WireAuth {
-    key: Arc<RwLock<Option<Vec<u8>>>>,
+    mac: Arc<RwLock<Option<Arc<crate::auth::KeyedMac>>>>,
     out_seq: Arc<Mutex<HashMap<SocketAddr, (Instant, u64)>>>,
 }
 
 impl WireAuth {
     fn new() -> Self {
         Self {
-            key: Arc::new(RwLock::new(None)),
+            mac: Arc::new(RwLock::new(None)),
             out_seq: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -171,14 +177,14 @@ impl WireAuth {
     /// blank token means the unsigned dialect — the caller says so in the
     /// log; here only the wire is concerned.
     fn set_token(&self, token: Option<String>) {
-        *self.key.write() = token
+        *self.mac.write() = token
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
-            .map(String::into_bytes);
+            .map(|t| Arc::new(crate::auth::key_mac(t.as_bytes())));
     }
 
-    fn key(&self) -> Option<Vec<u8>> {
-        self.key.read().clone()
+    fn mac(&self) -> Option<Arc<crate::auth::KeyedMac>> {
+        self.mac.read().clone()
     }
 }
 
@@ -207,10 +213,10 @@ async fn send_reject(
     bandwidth: &BandwidthTracker,
 ) -> anyhow::Result<()> {
     let seq = next_out_seq(&auth.out_seq, addr);
-    let key = auth.key();
+    let mac = auth.mac();
     let mut wire = Vec::with_capacity(crate::auth::AUTH_WIRE_LEN + packet_data.len());
-    crate::auth::seal(
-        key.as_deref(),
+    crate::auth::seal_mac(
+        mac.as_deref(),
         crate::auth::Direction::ServerToClient,
         seq,
         packet_data,
@@ -225,6 +231,16 @@ async fn send_reject(
 struct OutboxItem {
     conn: Arc<Connection>,
     packet: OutgoingPacket,
+}
+
+fn is_critical_control_packet(packet_type: u8) -> bool {
+    matches!(
+        PacketType::from_u8(packet_type),
+        Some(PacketType::CommandAck)
+            | Some(PacketType::Heartbeat)
+            | Some(PacketType::HeartbeatAck)
+            | Some(PacketType::ConnectAccept)
+    )
 }
 
 /// Bug №613: the event queue is bounded, so "the channel is full" is a real
@@ -274,6 +290,9 @@ fn layer_needs_resync(
 fn apply_resync_request(conn: &Connection, payload: &[u8]) -> bool {
     match deserialize_limited::<ResyncRequestPacket>(payload) {
         Ok(request) => {
+            if request.session != conn.session() {
+                return false;
+            }
             if (request.layer as usize) < LAYER_COUNT {
                 conn.request_resync(request.layer);
                 true
@@ -403,6 +422,7 @@ fn install_confirmed_base(
 /// stamp and one read lock: every row's lag is measured against the SAME
 /// server tick, so the rows stay comparable to each other — per-connection
 /// stamps would sample different NOWs and turn the table into noise.
+#[cfg(test)]
 fn applied_lag_rows(
     server_tick: u64,
     connections: &RwLock<HashMap<u32, Arc<Connection>>>,
@@ -472,7 +492,8 @@ fn apply_layer_sync_report(
 /// Token bucket for inbound Connects from one source address (bug №27).
 /// Burst 4, refill 4/sec: a legitimate client (1 Connect + 250 ms retries
 /// while the Accept is in flight) never notices; a sprayer is capped.
-const CONNECT_BURST: f64 = 4.0;const CONNECT_REFILL_PER_SEC: f64 = 4.0;
+const CONNECT_BURST: f64 = 4.0;
+const CONNECT_REFILL_PER_SEC: f64 = 4.0;
 /// Upper bound for the limiter table itself; oldest entries are evicted past it.
 const CONNECT_TABLE_CAP: usize = 4096;
 /// Bug №700: the same shape for the per-peer auth tables — a window entry
@@ -483,7 +504,6 @@ const PEER_TABLE_TTL: Duration = Duration::from_secs(60);
 /// the send path gives up and returns an error instead of silently discarding
 /// a message that has no retransmit behind it. Bounded so one slow client
 /// cannot stall the whole send loop.
-const RELIABLE_ADMIT_BUDGET: Duration = Duration::from_millis(250);
 
 /// Bug №710: how many clients get their FIRST full state built per publish
 /// round. The first full is per client expensive work — `compute_interest`,
@@ -511,10 +531,14 @@ const PENDING_CHALLENGE_CAP: usize = 1024;
 // untouched — a flood is dropped, never buffered into OOM.
 pub(crate) const EVENT_QUEUE_LIMIT: usize = 16384;
 pub(crate) const OUTBOX_QUEUE_LIMIT: usize = 32768;
+/// Bug №901: small dedicated queue for critical control packets (acks/heartbeats
+/// /accept). Keeps them from waiting behind large event/disconnect bursts in the
+/// normal outbox while preserving FIFO within each priority class.
+pub(crate) const CRITICAL_OUTBOX_QUEUE_LIMIT: usize = 4096;
 /// Bug №216: how long a pending challenge is honored. An honest handshake
 /// completes in three datagrams (Challenge, Confirm, Accept) — well under a
 /// second on anything the game targets.
-const CHALLENGE_TTL: Duration = Duration::from_secs(8);
+const CHALLENGE_TTL: Duration = Duration::from_secs(15);
 /// Bug №216: a Connect signed with a session it does not know — the spoof
 /// shape. Counted, not chatty: one line per 1024 rejections keeps the flood
 /// visible without turning the log into the attack's amplifier.
@@ -655,11 +679,15 @@ fn admit_first_fulls(
 
         // Exactly the work the old in-line first-full path performed.
         interest_manager.compute_interest(id);
+        let tick = snapshot.tick.value();
+        if client_layers.read().contains_key(&id) {
+            continue;
+        }
         let filtered = NetServer::filter_snapshot(snapshot, interest_manager, id);
-        let tick = filtered.tick.value();
-        let already = client_layers.read().contains_key(&id);
+        let mut inserted = false;
         let mut layers = client_layers.write();
         layers.entry(id).or_insert_with(|| {
+            inserted = true;
             // First contact: full state now, layer bases start from it.
             // Under bug №30 (B) the write itself stays trusted: the full
             // carries `tick`, the client applies it and its first report
@@ -668,9 +696,11 @@ fn admit_first_fulls(
             for packet in conn.send_state(filtered.to_state_packet()) {
                 out.push((conn.clone(), packet));
             }
-            NetServer::split_layers(&filtered, tick)
+            // Bug #869: move filtered content into layer bases; to_state_packet()
+            // above only borrowed it.
+            NetServer::split_layers(filtered, tick)
         });
-        if !already {
+        if inserted {
             first_fulls_built.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -787,7 +817,9 @@ impl NetServer {
         let (event_sender, event_receiver) = mpsc::channel(EVENT_QUEUE_LIMIT);
         // Bug №172: the outbox and the channel holding its receiving end. The
         // receiver is moved into the writer task when the server starts.
+        // Bug №901: critical control queue is drained before normal outbox traffic.
         let (outbox, outbox_rx) = mpsc::channel(OUTBOX_QUEUE_LIMIT);
+        let (outbox_critical, outbox_critical_rx) = mpsc::channel(CRITICAL_OUTBOX_QUEUE_LIMIT);
         let match_id = Uuid::new_v4();
 
         let server = Self {
@@ -801,6 +833,9 @@ impl NetServer {
             snapshot_buffer: Arc::new(SnapshotBuffer::new(config.snapshot_history)),
             snapshot_rounds: Arc::new(AtomicU64::new(0)),
             snapshot_packets: Arc::new(AtomicU64::new(0)),
+            delta_cache_hits: Arc::new(AtomicU64::new(0)),
+            delta_cache_misses: Arc::new(AtomicU64::new(0)),
+            flush_send_failures: Arc::new(AtomicU64::new(0)),
             first_fulls_built: Arc::new(AtomicU64::new(0)),
             first_full_queue: Arc::new(Mutex::new(FirstFullQueue::default())),
             // Bug №175: per-layer send counter, see the field.
@@ -823,8 +858,10 @@ impl NetServer {
             match_id,
             connect_limits: Arc::new(Mutex::new(HashMap::with_capacity(CONNECT_TABLE_CAP))),
             outbox,
+            outbox_critical,
             outbox_handle: Mutex::new(None),
             outbox_rx: Mutex::new(Some(outbox_rx)),
+            outbox_critical_rx: Mutex::new(Some(outbox_critical_rx)),
             dropped_events: Arc::new(AtomicU64::new(0)),
             dropped_outbox: Arc::new(AtomicU64::new(0)),
             world_description: Arc::new(RwLock::new(None)),
@@ -837,7 +874,9 @@ impl NetServer {
                 auth.set_token(config.auth_token.clone());
                 auth
             }),
-            pending_challenges: Arc::new(RwLock::new(HashMap::with_capacity(PENDING_CHALLENGE_CAP))),
+            pending_challenges: Arc::new(RwLock::new(HashMap::with_capacity(
+                PENDING_CHALLENGE_CAP,
+            ))),
             session_rejects: Arc::new(AtomicU64::new(0)),
         };
 
@@ -920,14 +959,6 @@ impl NetServer {
         self.connections.read().get(&connection_id).cloned()
     }
 
-    pub fn get_connection_by_addr(&self, addr: SocketAddr) -> Option<Arc<Connection>> {
-        // Bug №79: never hold the addr map and the connection map at once.
-        // remove_connection takes them in the opposite order — nested locks
-        // here are an ABBA deadlock (parking_lot is not reentrant).
-        let id = self.connection_by_addr.read().get(&addr).copied()?;
-        self.connections.read().get(&id).cloned()
-    }
-
     pub fn start(&self) {
         *self.running.lock() = true;
         self.start_outbox_writer();
@@ -984,20 +1015,78 @@ impl NetServer {
     /// and datagrams leave in the order they were queued — which the old
     /// racing tasks did not guarantee.
     fn start_outbox_writer(&self) {
-        let Some(mut rx) = self.outbox_rx.lock().take() else {
+        let Some(mut normal_rx) = self.outbox_rx.lock().take() else {
+            return;
+        };
+        let Some(mut critical_rx) = self.outbox_critical_rx.lock().take() else {
             return;
         };
         let socket = self.socket.clone();
         let bandwidth = self.bandwidth_tracker.clone();
         let limit_enabled = self.config.enable_bandwidth_limit;
         let auth = self.wire_auth.clone();
+        let event_sender = self.event_sender.clone();
+        let dropped_events = self.dropped_events.clone();
 
         let handle = tokio::spawn(async move {
-            while let Some(item) = rx.recv().await {
-                let OutboxItem { conn, packet } = item;
-                if let Err(e) =
-                    Self::send_packet(&socket, &conn, &packet, &bandwidth, limit_enabled, &auth)
-                        .await
+            // Bug №901: critical-first drain prevents control latency, but a
+            // constant critical flood must not starve normal traffic forever.
+            // After a bounded critical streak, yield one normal slot if present.
+            let mut critical_streak: u32 = 0;
+            const CRITICAL_FAIRNESS_STREAK: u32 = 64;
+            loop {
+                let force_normal = critical_streak >= CRITICAL_FAIRNESS_STREAK;
+                let item = if force_normal {
+                    tokio::select! {
+                        biased;
+                        maybe = normal_rx.recv() => match maybe {
+                            Some(item) => {
+                                critical_streak = 0;
+                                Some(item)
+                            }
+                            None => critical_rx.recv().await,
+                        },
+                        maybe = critical_rx.recv() => match maybe {
+                            Some(item) => {
+                                critical_streak = critical_streak.saturating_add(1);
+                                Some(item)
+                            }
+                            None => None,
+                        },
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        maybe = critical_rx.recv() => match maybe {
+                            Some(item) => {
+                                critical_streak = critical_streak.saturating_add(1);
+                                Some(item)
+                            }
+                            None => normal_rx.recv().await,
+                        },
+                        maybe = normal_rx.recv() => match maybe {
+                            Some(item) => {
+                                critical_streak = 0;
+                                Some(item)
+                            }
+                            None => critical_rx.recv().await,
+                        },
+                    }
+                };
+                let Some(OutboxItem { conn, packet }) = item else {
+                    break;
+                };
+                if let Err(e) = Self::send_packet(
+                    &socket,
+                    &conn,
+                    &packet,
+                    &bandwidth,
+                    limit_enabled,
+                    &auth,
+                    &event_sender,
+                    &dropped_events,
+                )
+                .await
                 {
                     // An oversize or unadmittable packet is a per-packet
                     // problem; the connection keeps running.
@@ -1017,14 +1106,24 @@ impl NetServer {
     /// that looks like a network problem for an hour.
     fn enqueue(&self, conn: Arc<Connection>, packets: Vec<OutgoingPacket>) {
         for packet in packets {
-            match self.outbox.try_send(OutboxItem {
+            let critical = is_critical_control_packet(packet.header.packet_type);
+            let queue = if critical {
+                &self.outbox_critical
+            } else {
+                &self.outbox
+            };
+            match queue.try_send(OutboxItem {
                 conn: conn.clone(),
                 packet,
             }) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     self.dropped_outbox.fetch_add(1, Ordering::Relaxed);
-                    warn!("outbox full; dropping a packet for connection {}", conn.id);
+                    warn!(
+                        "outbox {} full; dropping a packet for connection {}",
+                        if critical { "critical" } else { "normal" },
+                        conn.id
+                    );
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     warn!("outbox closed; dropping packet for connection {}", conn.id);
@@ -1082,9 +1181,9 @@ impl NetServer {
                         // anything else. WITHOUT a key the datagram must still
                         // carry the 24-byte block — the framing of the wire
                         // has one shape now, instead of "raw when unsigned".
-                        let key = auth.key();
-                        let (seq, data) = match crate::auth::unseal(
-                            key.as_deref(),
+                        let mac = auth.mac();
+                        let (seq, data) = match crate::auth::unseal_mac(
+                            mac.as_deref(),
                             crate::auth::Direction::ClientToServer,
                             datagram,
                         ) {
@@ -1100,18 +1199,37 @@ impl NetServer {
 
                         // Replay freshness only means anything when a key is
                         // in play: an unsigned peer emits no sequence.
-                        if key.is_some() {
+                        if mac.is_some() {
+                            let known = connection_by_addr.read().contains_key(&addr)
+                                || pending_challenges.read().contains_key(&addr);
                             let mut windows = peer_replay.lock();
-                            let entry = windows.entry(addr).or_insert_with(|| {
-                                (Instant::now(), crate::auth::ReplayWindow::default())
-                            });
-                            if !entry.1.accept(seq) {
-                                warn!(
-                                    "replayed datagram from {addr}: sequence {seq} is stale for its peer window"
-                                );
-                                continue;
+                            if known {
+                                let entry = windows.entry(addr).or_insert_with(|| {
+                                    (Instant::now(), crate::auth::ReplayWindow::default())
+                                });
+                                if !entry.1.accept(seq) {
+                                    warn!(
+                                        "replayed datagram from {addr}: sequence {seq} is stale for its peer window"
+                                    );
+                                    continue;
+                                }
+                                entry.0 = Instant::now();
+                            } else if let Some(entry) = windows.get_mut(&addr) {
+                                if !entry.1.accept(seq) {
+                                    warn!(
+                                        "replayed datagram from {addr}: sequence {seq} is stale for its peer window"
+                                    );
+                                    continue;
+                                }
+                                entry.0 = Instant::now();
                             }
-                            entry.0 = Instant::now();
+                            // Bug №942: do not create a replay window for an
+                            // unknown, un-challenged address before
+                            // handle_received_packet validates it. Spoofed
+                            // sealed datagrams must not allocate peer_replay
+                            // entries; legitimate unknown Connect/Confirm
+                            // packets still pass through connect/challenge
+                            // gating and rate limits.
                             if windows.len() > CONNECT_TABLE_CAP {
                                 windows.retain(|_, (last, _)| last.elapsed() < PEER_TABLE_TTL);
                             }
@@ -1172,8 +1290,8 @@ impl NetServer {
                             // shipped INFO level); every other error keeps
                             // its level. Bug №785.
                             match e.raw_os_error() {
-                                Some(10054) | Some(10052) | Some(10060)
-                                | Some(10065) | Some(111) => {
+                                Some(10054) | Some(10052) | Some(10060) | Some(10065)
+                                | Some(111) => {
                                     debug!("Receive error (peer unreachable): {}", e);
                                 }
                                 _ => error!("Receive error: {}", e),
@@ -1316,49 +1434,110 @@ impl NetServer {
                     return Ok(());
                 }
 
-                // Bug №216: a Confirm without a pending challenge, with the
-                // wrong nonce, or long after the challenge left, is refused —
+                // Bug �216: a Confirm without a pending challenge, with the
+                // wrong nonce, or long after the challenge left, is refused �
                 // the address proves nothing on its own.
+                // Bug �902: only consume the pending entry on a successful
+                // match. A stale/wrong-nonce Confirm must not destroy a valid
+                // pending challenge, otherwise a lost or reordered Confirm
+                // forces the client to restart the handshake from Connect.
                 if PacketType::from_u8(header.packet_type) == Some(PacketType::ConnectConfirm) {
                     match deserialize_limited::<ConnectConfirmPacket>(payload) {
                         Ok(confirm) => {
-                            let pending = pending_challenges.write().remove(&addr);
-                            match pending {
-                                Some(pending)
-                                    if pending.nonce == confirm.nonce
-                                        && pending.since.elapsed() <= CHALLENGE_TTL =>
-                                {
-                                    Self::admit_connection(
-                                        socket,
-                                        connections,
-                                        connection_by_addr,
-                                        next_id,
-                                        config,
-                                        bandwidth,
-                                        limit_enabled,
-                                        auth,
-                                        event_sender,
-                                        dropped_events,
-                                        current_tick,
-                                        server_time,
-                                        match_id,
-                                        world_description,
-                                        pending_confirms,
-                                        client_layers,
-                                        pending.connect,
-                                        addr,
-                                    )
-                                    .await?;
-                                    return Ok(());
+                            let (matched, no_pending) = {
+                                let mut pending_map = pending_challenges.write();
+                                match pending_map.get(&addr) {
+                                    Some(pending)
+                                        if pending.nonce == confirm.nonce
+                                            && pending.since.elapsed() <= CHALLENGE_TTL =>
+                                    {
+                                        (pending_map.remove(&addr), false)
+                                    }
+                                    Some(pending) if pending.since.elapsed() > CHALLENGE_TTL => {
+                                        pending_map.remove(&addr);
+                                        debug!(
+                                            "ignoring ConnectConfirm from {addr}: pending challenge expired; client should retry Connect"
+                                        );
+                                        (None, false)
+                                    }
+                                    Some(_) => {
+                                        debug!(
+                                            "ignoring ConnectConfirm with wrong nonce from {addr}; keeping pending challenge"
+                                        );
+                                        (None, false)
+                                    }
+                                    None => (None, true),
                                 }
-                                _ => {
-                                    // The confirm is forged, stale or ours got
-                                    // replaced by a newer claim. Nothing was
-                                    // ever registered, so leak nothing: drop
-                                    // without a reply.
-                                    return Ok(());
+                            };
+                            if let Some(pending) = matched {
+                                Self::admit_connection(
+                                    socket,
+                                    connections,
+                                    connection_by_addr,
+                                    next_id,
+                                    config,
+                                    bandwidth,
+                                    limit_enabled,
+                                    auth,
+                                    event_sender,
+                                    dropped_events,
+                                    current_tick,
+                                    server_time,
+                                    match_id,
+                                    world_description,
+                                    pending_confirms,
+                                    client_layers,
+                                    pending.connect,
+                                    addr,
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            // Bug #902: a duplicate/retried Confirm after admission
+                            // usually means the client missed ConnectAccept. Resend
+                            // Accept for an already-connected address instead of
+                            // silently dropping, keeping the handshake idempotent.
+                            if no_pending {
+                                let existing_conn = {
+                                    let by_addr = connection_by_addr.read();
+                                    let id = by_addr.get(&addr).copied();
+                                    drop(by_addr);
+                                    id.and_then(|id| connections.read().get(&id).cloned())
+                                };
+                                if let Some(conn) = existing_conn {
+                                    if conn.state() == ConnectionState::Connected {
+                                        let (tick, time) =
+                                            { (current_tick.lock().value(), *server_time.lock()) };
+                                        if let Some(accept) =
+                                            conn.send_connect_accept(tick, time, match_id)
+                                        {
+                                            debug!(
+                                                "resending ConnectAccept to {addr} for duplicate ConnectConfirm without pending challenge"
+                                            );
+                                            let _ = Self::send_packet(
+                                                socket,
+                                                &conn,
+                                                &accept,
+                                                bandwidth,
+                                                limit_enabled,
+                                                auth,
+                                                event_sender,
+                                                dropped_events,
+                                            )
+                                            .await;
+                                        }
+                                    } else {
+                                        debug!(
+                                            "ignoring ConnectConfirm from {addr}: no pending challenge and connection not in Connected state"
+                                        );
+                                    }
+                                } else {
+                                    debug!(
+                                        "ignoring ConnectConfirm from {addr}: no pending challenge and no known connection; client should retry Connect"
+                                    );
                                 }
                             }
+                            return Ok(());
                         }
                         Err(e) => {
                             warn!("malformed ConnectConfirm from {addr}: {e}");
@@ -1410,39 +1589,83 @@ impl NetServer {
                 // Bug №216: ...challenge... (the serialized challenge leaves
                 // the lock scope BEFORE the socket write: a parking_lot guard
                 // is not Send, and this whole arm must stay a Send future.)
-                let packet_data = {
+                let challenge_or_reject = {
                     let mut pending = pending_challenges.write();
                     if pending.len() >= PENDING_CHALLENGE_CAP {
+                        pending.retain(|_, p| p.since.elapsed() <= CHALLENGE_TTL);
+                    }
+                    // Bug #902: if the same address retries Connect while its
+                    // challenge is still pending, resend the same nonce instead of
+                    // minting a new one. This makes Connect idempotent under UDP
+                    // loss and avoids invalidating an in-flight Confirm.
+                    let nonce = if let Some(existing) = pending.get_mut(&addr) {
+                        if existing.since.elapsed() <= CHALLENGE_TTL {
+                            existing.connect = connect.clone();
+                            existing.since = Instant::now();
+                            debug!("resending existing ConnectChallenge for {addr}; Connect is idempotent while challenge pending");
+                            Some(existing.nonce)
+                        } else {
+                            pending.remove(&addr);
+                            let nonce = Uuid::new_v4().as_u128();
+                            pending.insert(
+                                addr,
+                                PendingChallenge {
+                                    nonce,
+                                    connect: connect.clone(),
+                                    since: Instant::now(),
+                                },
+                            );
+                            Some(nonce)
+                        }
+                    } else if pending.len() >= PENDING_CHALLENGE_CAP {
                         warn!(
-                            "challenge table full ({}), dropping Connect from {addr}",
+                            "challenge table full after TTL sweep ({}), rejecting Connect from {addr}",
                             pending.len()
                         );
-                        return Ok(());
-                    }
-                    let nonce = Uuid::new_v4().as_u128();
-                    let entry = PendingChallenge {
-                        nonce,
-                        connect: connect.clone(),
-                        since: Instant::now(),
+                        None
+                    } else {
+                        let nonce = Uuid::new_v4().as_u128();
+                        pending.insert(
+                            addr,
+                            PendingChallenge {
+                                nonce,
+                                connect: connect.clone(),
+                                since: Instant::now(),
+                            },
+                        );
+                        Some(nonce)
                     };
-                    // A second Connect from the same address replaces the
-                    // pending claim: the latest Connect speaks for whoever now
-                    // claims it (the honest case is a client whose challenge
-                    // reply was lost and who retries).
-                    pending.insert(addr, entry);
 
-                    let challenge = ConnectChallengePacket { nonce };
-                    let header = PacketHeader::new(
-                        PacketType::ConnectChallenge,
-                        ChannelType::ReliableOrdered,
-                        0,
-                        0,
-                        0,
-                        0,
-                    );
-                    serialize_packet(&challenge, header)?
+                    match nonce {
+                        Some(nonce) => {
+                            let challenge = ConnectChallengePacket { nonce };
+                            let header = PacketHeader::new(
+                                PacketType::ConnectChallenge,
+                                ChannelType::ReliableOrdered,
+                                0,
+                                0,
+                                0,
+                                0,
+                            );
+                            serialize_packet(&challenge, header)?
+                        }
+                        None => {
+                            let reject = ConnectRejectPacket {
+                                reason: ConnectRejectReason::ServerFull,
+                            };
+                            let header = PacketHeader::new(
+                                PacketType::ConnectReject,
+                                ChannelType::ReliableOrdered,
+                                0,
+                                0,
+                                0,
+                                0,
+                            );
+                            serialize_packet(&reject, header)?
+                        }
+                    }
                 };
-                send_reject(socket, addr, &packet_data, auth, bandwidth).await?;
+                send_reject(socket, addr, &challenge_or_reject, auth, bandwidth).await?;
                 return Ok(());
             }
         };
@@ -1468,14 +1691,34 @@ impl NetServer {
                 return Ok(());
             }
 
+            if let Some(packet_type) = PacketType::from_u8(header.packet_type) {
+                emit_event(
+                    event_sender,
+                    dropped_events,
+                    ServerEvent::PacketReceived {
+                        connection_id,
+                        packet_type,
+                    },
+                );
+            }
+
             // Bug №215: the outcome carries both the reply packets and the
             // reliable-arrival verdict the dispatch below needs.
             let outcome = conn.handle_packet(header, payload)?;
 
             for packet in outcome.outgoing {
-                Self::send_packet(socket, &conn, &packet, bandwidth, limit_enabled, auth)
-                    .await
-                    .map(|_| ())?;
+                Self::send_packet(
+                    socket,
+                    &conn,
+                    &packet,
+                    bandwidth,
+                    limit_enabled,
+                    auth,
+                    event_sender,
+                    dropped_events,
+                )
+                .await
+                .map(|_| ())?;
             }
 
             match PacketType::from_u8(header.packet_type) {
@@ -1542,9 +1785,18 @@ impl NetServer {
                         conn.send_connect_accept(tick, time, match_id)
                     };
                     if let Some(accept) = accept {
-                        Self::send_packet(socket, &conn, &accept, bandwidth, limit_enabled, auth)
-                            .await
-                            .map(|_| ())?;
+                        Self::send_packet(
+                            socket,
+                            &conn,
+                            &accept,
+                            bandwidth,
+                            limit_enabled,
+                            auth,
+                            event_sender,
+                            dropped_events,
+                        )
+                        .await
+                        .map(|_| ())?;
                     }
                     // Bug №698: the world, right after the accept and before
                     // any snapshot. The client cannot draw a world it was
@@ -1562,6 +1814,8 @@ impl NetServer {
                                 bandwidth,
                                 limit_enabled,
                                 auth,
+                                event_sender,
+                                dropped_events,
                             )
                             .await
                             .map(|_| ())?;
@@ -1666,7 +1920,8 @@ impl NetServer {
     /// connection its source address is bound to. Types a spoofed source
     /// could act through (Heartbeat, HeartbeatAck, Input, Command, and — bug
     /// №30 (B) — LayerSync, whose numbers become the server's confirmed diff
-    /// bases) must echo the session the server minted and delivered over the
+    /// bases) plus session-changing controls (Disconnect, ResyncRequest)
+    /// must echo the session the server minted and delivered over the
     /// accept; every other type is ungated. A payload of a gated type that
     /// fails to deserialize is refused too — an unverifiable claim of
     /// identity is not an identity.
@@ -1674,17 +1929,30 @@ impl NetServer {
         let expected = conn.session();
         match PacketType::from_u8(packet_type) {
             Some(PacketType::Heartbeat | PacketType::HeartbeatAck) => {
-                deserialize_limited::<HeartbeatPacket>(payload)
-                    .is_ok_and(|p| p.session == expected)
+                deserialize_limited::<HeartbeatPacket>(payload).is_ok_and(|p| p.session == expected)
             }
-            Some(PacketType::Input) => deserialize_limited::<InputPacket>(payload)
-                .is_ok_and(|p| p.session == expected),
-            Some(PacketType::Command) => deserialize_limited::<CommandPacket>(payload)
-                .is_ok_and(|p| p.session == expected),
+            Some(PacketType::Input) => {
+                deserialize_limited::<InputPacket>(payload).is_ok_and(|p| p.session == expected)
+            }
+            Some(PacketType::Command) => {
+                deserialize_limited::<CommandPacket>(payload).is_ok_and(|p| p.session == expected)
+            }
             // Bug №30 (B): the applied report turns into the confirmed base
             // of every layer — it gates exactly like the rest of the set.
-            Some(PacketType::LayerSync) => deserialize_limited::<LayerSyncPacket>(payload)
-                .is_ok_and(|p| p.session == expected),
+            Some(PacketType::LayerSync) => {
+                deserialize_limited::<LayerSyncPacket>(payload).is_ok_and(|p| p.session == expected)
+            }
+            // Session-changing controls must not be spoofable by source address.
+            Some(PacketType::Disconnect) => {
+                expected != crate::connection::SESSION_UNSET
+                    && deserialize_limited::<DisconnectPacket>(payload)
+                        .is_ok_and(|p| p.session == expected)
+            }
+            Some(PacketType::ResyncRequest) => {
+                expected != crate::connection::SESSION_UNSET
+                    && deserialize_limited::<ResyncRequestPacket>(payload)
+                        .is_ok_and(|p| p.session == expected)
+            }
             _ => true,
         }
     }
@@ -1813,9 +2081,18 @@ impl NetServer {
         );
 
         if let Some(accept) = accept {
-            Self::send_packet(socket, &conn_arc, &accept, bandwidth, limit_enabled, auth)
-                .await
-                .map(|_| ())?;
+            Self::send_packet(
+                socket,
+                &conn_arc,
+                &accept,
+                bandwidth,
+                limit_enabled,
+                auth,
+                event_sender,
+                dropped_events,
+            )
+            .await
+            .map(|_| ())?;
         }
 
         // Bug №698: the world, right after the accept and before any
@@ -1826,9 +2103,18 @@ impl NetServer {
         if let Some(description) = description {
             let packets = conn_arc.send_map_description(&description);
             for packet in packets {
-                Self::send_packet(socket, &conn_arc, &packet, bandwidth, limit_enabled, auth)
-                    .await
-                    .map(|_| ())?;
+                Self::send_packet(
+                    socket,
+                    &conn_arc,
+                    &packet,
+                    bandwidth,
+                    limit_enabled,
+                    auth,
+                    event_sender,
+                    dropped_events,
+                )
+                .await
+                .map(|_| ())?;
             }
         }
 
@@ -1842,6 +2128,8 @@ impl NetServer {
         bandwidth: &BandwidthTracker,
         limit_enabled: bool,
         auth: &Arc<WireAuth>,
+        event_sender: &mpsc::Sender<ServerEvent>,
+        dropped_events: &AtomicU64,
     ) -> anyhow::Result<bool> {
         // Bug №700: the wire now also carries the auth block on EVERY
         // datagram, so the MTU guard and the limiter both count it.
@@ -1856,29 +2144,27 @@ impl NetServer {
                 max
             ));
         }
-        // Bug №39: the limiter gates the wire.
-        // Bug №171: dropping is only acceptable for unreliable traffic, whose
-        // next update supersedes it. A reliable packet with no retransmit
-        // queue behind it (the Channel layer is still unwired) would be lost
-        // permanently, so it waits for tokens up to a bounded budget and
-        // reports an error if even that is not enough.
+        // Bug �39: the limiter gates the wire.
+        // Bug �917: do not sleep inside send loop on Admission::Retry; that
+        // stalls heartbeats/retransmits/other connections. Return Ok(false)
+        // (not sent now). Ledger-tracked reliable packets are retried by the
+        // retransmit pass; unreliable traffic is superseded by newer updates.
+        // Bug �901: critical control packets (acks/heartbeats/accept) bypass
+        // bandwidth admission so snapshot bursts cannot starve connection
+        // liveness and command completion.
         if limit_enabled {
-            let reliable = is_reliable_channel(packet.header.channel);
-            let mut budget = RELIABLE_ADMIT_BUDGET;
-            loop {
-                match conn.bandwidth_limiter().admit(total_size, reliable) {
-                    Admission::Send => break,
-                    Admission::Drop => return Ok(false),
-                    Admission::Retry(wait) => {
-                        if wait >= budget {
-                            return Err(anyhow::anyhow!(
-                                "limiter: reliable {} packet ({total_size} B) not admitted \
-                                 within {RELIABLE_ADMIT_BUDGET:?}",
-                                packet.header.channel
-                            ));
-                        }
-                        tokio::time::sleep(wait).await;
-                        budget -= wait;
+            match conn
+                .bandwidth_limiter()
+                .admit(total_size, is_reliable_channel(packet.header.channel))
+            {
+                Admission::Send => {}
+                Admission::Drop | Admission::Retry(_) => {
+                    if !is_critical_control_packet(packet.header.packet_type) {
+                        debug!(
+                            "bandwidth admit refused for conn {} channel {} ({} B)",
+                            conn.id, packet.header.channel, total_size
+                        );
+                        return Ok(false);
                     }
                 }
             }
@@ -1902,9 +2188,9 @@ impl NetServer {
             }
             *seq
         };
-        let key = auth.key();
-        crate::auth::seal(
-            key.as_deref(),
+        let mac = auth.mac();
+        crate::auth::seal_mac(
+            mac.as_deref(),
             crate::auth::Direction::ServerToClient,
             seq,
             &packet_bytes,
@@ -1913,6 +2199,17 @@ impl NetServer {
 
         socket.send_to(&buffer, conn.addr).await?;
         bandwidth.record_sent(total_size);
+        if let Some(packet_type) = PacketType::from_u8(packet.header.packet_type) {
+            emit_event(
+                event_sender,
+                dropped_events,
+                ServerEvent::PacketSent {
+                    connection_id: conn.id,
+                    packet_type,
+                    bytes: total_size,
+                },
+            );
+        }
         Ok(true)
     }
 
@@ -1928,6 +2225,9 @@ impl NetServer {
         // Bug №266: counted so the publication rate is measurable, not assumed.
         let snapshot_rounds = self.snapshot_rounds.clone();
         let snapshot_packets = self.snapshot_packets.clone();
+        let delta_cache_hits = self.delta_cache_hits.clone();
+        let delta_cache_misses = self.delta_cache_misses.clone();
+        let flush_send_failures = self.flush_send_failures.clone();
         // Bug №175: shared per-layer send counter.
         let sent_deltas_by_layer = self.sent_deltas_by_layer.clone();
         let delta_compressor = self.delta_compressor.clone();
@@ -1984,6 +2284,12 @@ impl NetServer {
             // handling / interest / event drain, not network serialization.
             // Queue: make Connect admission and the first-full per client cheap
             // and staggered so 200 joins do not dominate the tick budget.
+            //
+            // Bug #903: tick pacing remains Burst here by product/perf decision;
+            // changing MissedTickBehavior needs measured evidence that it does
+            // not regress healthy-client apply rate. Resync pacing is bounded by
+            // LAYER_RESYNC_TICKS, the confirm self-shield, and lag-forced resync
+            // (2x resync threshold) — any tighter pacing is a product decision.
             let mut last_published: Option<Tick> = None;
             // Timeout reaping is wall-clock work, not simulation work: it must
             // keep running at ~1 Hz even when the simulation is far behind.
@@ -2018,35 +2324,7 @@ impl NetServer {
                     );
                 }
 
-                let tick = *current_tick.lock();
-                if last_published != Some(tick) {
-                    last_published = Some(tick);
-                    let time = *server_time.lock();
-
-                    let snapshot = Self::build_snapshot(tick, time, &interest_manager);
-                    snapshot_buffer.write_snapshot(snapshot.clone());
-                    snapshot_rounds.fetch_add(1, Ordering::Relaxed);
-
-                    Self::send_snapshots(
-                        &socket,
-                        &connections,
-                        &client_layers,
-                        &pending_confirms,
-                        &snapshot_buffer,
-                        &delta_compressor,
-                        &interest_manager,
-                        &bandwidth_tracker,
-                        limit_enabled,
-                        tick,
-                        &snapshot_packets,
-                        &sent_deltas_by_layer,
-                        &auth,
-                        &first_full_queue,
-                        &first_fulls_built,
-                    )
-                    .await;
-                }
-
+                // Bug №905: send urgent control traffic before heavy snapshot flush.
                 // Heartbeats are liveness, not state. Bug №268: this used to
                 // sit behind the snapshot work, so skipping a round also
                 // skipped the heartbeat — and since the timeout sweep runs
@@ -2060,6 +2338,9 @@ impl NetServer {
                     &bandwidth_tracker,
                     limit_enabled,
                     &auth,
+                    &flush_send_failures,
+                    &event_sender,
+                    &dropped_events,
                 )
                 .await;
 
@@ -2072,8 +2353,47 @@ impl NetServer {
                     &bandwidth_tracker,
                     limit_enabled,
                     &auth,
+                    &flush_send_failures,
+                    &event_sender,
+                    &dropped_events,
                 )
                 .await;
+
+                let tick = *current_tick.lock();
+                if last_published != Some(tick) {
+                    last_published = Some(tick);
+                    let time = *server_time.lock();
+
+                    let snapshot = Arc::new(Self::build_snapshot(tick, time, &interest_manager));
+                    // Bug #868: write the shared snapshot into the ring and pass the
+                    // same Arc to the send path, avoiding an extra ring read-back.
+                    snapshot_buffer.write_arc(snapshot.clone());
+                    snapshot_rounds.fetch_add(1, Ordering::Relaxed);
+
+                    Self::send_snapshots(
+                        &socket,
+                        &connections,
+                        &client_layers,
+                        &pending_confirms,
+                        snapshot,
+                        &delta_compressor,
+                        &interest_manager,
+                        &bandwidth_tracker,
+                        limit_enabled,
+                        tick,
+                        &snapshot_packets,
+                        &delta_cache_hits,
+                        &delta_cache_misses,
+                        &flush_send_failures,
+                        &sent_deltas_by_layer,
+                        &auth,
+                        &first_full_queue,
+                        &first_fulls_built,
+                        &event_sender,
+                        &dropped_events,
+                    )
+                    .await;
+                }
             }
         });
 
@@ -2254,7 +2574,15 @@ impl NetServer {
         addr: SocketAddr,
     ) -> bool {
         let removed = connections.write().remove(&connection_id);
-        connection_by_addr.write().remove(&addr);
+        // Bug №929: only remove addr mapping if it still belongs to this
+        // connection. A reconnect/admit may have claimed the same addr for a
+        // new connection id; unconditional remove would ghost the new session.
+        {
+            let mut by_addr = connection_by_addr.write();
+            if by_addr.get(&addr) == Some(&connection_id) {
+                by_addr.remove(&addr);
+            }
+        }
         pending_confirms.lock().remove(&connection_id);
         client_layers.write().remove(&connection_id);
         removed.is_some()
@@ -2288,30 +2616,39 @@ impl NetServer {
         emit_event(
             event_sender,
             dropped_events,
-            ServerEvent::ClientTimeout { connection_id: old_id },
+            ServerEvent::ClientTimeout {
+                connection_id: old_id,
+            },
         );
         Some(old_id)
     }
 
     fn build_snapshot(tick: Tick, time: f64, interest_manager: &Arc<InterestManager>) -> Snapshot {
-        let mut entities = Vec::new();
-        let mut projectiles = Vec::new();
+        // Bug #868: build snapshot records directly from grid refs under read
+        // locks, avoiding intermediate Vec<Entity> clones from get_* methods.
+        // The snapshot content is still rebuilt every tick; this removes the
+        // extra domain-entity clone+allocation pass per entity type.
+        let (ship_count, station_count, player_count, compartment_count, projectile_count) =
+            interest_manager.snapshot_entity_counts();
+        let mut entities =
+            Vec::with_capacity(ship_count + station_count + player_count + compartment_count);
+        let mut projectiles = Vec::with_capacity(projectile_count);
 
-        for ship in interest_manager.get_ships() {
-            entities.push(EntitySnapshot::from(&ship));
-        }
-        for station in interest_manager.get_stations() {
-            entities.push(EntitySnapshot::from(&station));
-        }
-        for player in interest_manager.get_players() {
-            entities.push(EntitySnapshot::from(&player));
-        }
-        for compartment in interest_manager.get_compartments() {
-            entities.push(EntitySnapshot::from(&compartment));
-        }
-        for projectile in interest_manager.get_projectiles() {
-            projectiles.push(ProjectileSnapshot::from(&projectile));
-        }
+        interest_manager.for_each_ship(|ship| {
+            entities.push(EntitySnapshot::from(ship));
+        });
+        interest_manager.for_each_station(|station| {
+            entities.push(EntitySnapshot::from(station));
+        });
+        interest_manager.for_each_player(|player| {
+            entities.push(EntitySnapshot::from(player));
+        });
+        interest_manager.for_each_compartment(|compartment| {
+            entities.push(EntitySnapshot::from(compartment));
+        });
+        interest_manager.for_each_projectile(|projectile| {
+            projectiles.push(ProjectileSnapshot::from(projectile));
+        });
 
         Snapshot {
             tick,
@@ -2320,6 +2657,142 @@ impl NetServer {
             projectiles,
             events: Vec::new(),
         }
+    }
+
+    // Bug #818: strong content fingerprint for per-round delta cache key.
+    // Hashes fields that affect delta serialization; avoids storing/comparing snapshot vecs.
+    fn hash_delta_content(
+        base_entities: &[EntitySnapshot],
+        base_projectiles: &[ProjectileSnapshot],
+        cur_entities: &[EntitySnapshot],
+        cur_projectiles: &[ProjectileSnapshot],
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        fn hash_vec3(h: &mut impl Hasher, v: &rfs_core::math::Vec3f) {
+            v.x.to_bits().hash(h);
+            v.y.to_bits().hash(h);
+            v.z.to_bits().hash(h);
+        }
+        fn hash_transform(h: &mut impl Hasher, t: &rfs_core::math::Transform) {
+            hash_vec3(h, &t.position);
+            t.rotation.x.to_bits().hash(h);
+            t.rotation.y.to_bits().hash(h);
+            t.rotation.z.to_bits().hash(h);
+            t.rotation.w.to_bits().hash(h);
+            hash_vec3(h, &t.scale);
+        }
+        fn hash_entity(h: &mut impl Hasher, e: &EntitySnapshot) {
+            e.entity_id.hash(h);
+            std::mem::discriminant(&e.entity_type).hash(h);
+            hash_transform(h, &e.transform);
+            hash_vec3(h, &e.velocity);
+            hash_vec3(h, &e.angular_velocity);
+            e.health.to_bits().hash(h);
+            e.max_health.to_bits().hash(h);
+            e.flags.bits().hash(h);
+            if let Some(s) = &e.ship_data {
+                1u8.hash(h);
+                s.ship_class_id.hash(h);
+                s.compartments.len().hash(h);
+                for c in &s.compartments {
+                    c.compartment_id.hash(h);
+                    c.water_level.to_bits().hash(h);
+                    c.max_water_level.to_bits().hash(h);
+                    c.is_sealed.hash(h);
+                    c.is_breached.hash(h);
+                    c.fire_intensity.to_bits().hash(h);
+                    c.pump_active.hash(h);
+                    c.connected_compartments.len().hash(h);
+                    for id in c.connected_compartments.iter() {
+                        id.hash(h);
+                    }
+                }
+                s.stations.len().hash(h);
+                for id in &s.stations {
+                    id.hash(h);
+                }
+                s.fuel.to_bits().hash(h);
+                s.max_fuel.to_bits().hash(h);
+                s.speed.to_bits().hash(h);
+                s.max_speed.to_bits().hash(h);
+                s.heading.to_bits().hash(h);
+                s.rudder_angle.to_bits().hash(h);
+                s.throttle.to_bits().hash(h);
+                if let Some(hit) = &s.last_hit {
+                    1u8.hash(h);
+                    hit.hit_tick.hash(h);
+                    hash_vec3(h, &hit.position);
+                    hash_vec3(h, &hit.normal);
+                    hit.compartment.hash(h);
+                    hit.damage.to_bits().hash(h);
+                } else {
+                    0u8.hash(h);
+                }
+            } else {
+                0u8.hash(h);
+            }
+            if let Some(s) = &e.station_data {
+                1u8.hash(h);
+                std::mem::discriminant(&s.station_type).hash(h);
+                s.occupant.hash(h);
+                s.yaw.to_bits().hash(h);
+                s.pitch.to_bits().hash(h);
+                s.reload_progress.to_bits().hash(h);
+                s.ammo_type.hash(h);
+                s.ammo_count.hash(h);
+                s.max_ammo.hash(h);
+                s.health.to_bits().hash(h);
+                s.max_health.to_bits().hash(h);
+                s.cooldown.to_bits().hash(h);
+                s.max_cooldown.to_bits().hash(h);
+                s.is_operational.hash(h);
+            } else {
+                0u8.hash(h);
+            }
+            if let Some(p) = &e.player_data {
+                1u8.hash(h);
+                p.player_id.hash(h);
+                p.name.hash(h);
+                p.team.hash(h);
+                p.current_station.hash(h);
+                p.current_ship.hash(h);
+                std::mem::discriminant(&p.posture).hash(h);
+                p.health.to_bits().hash(h);
+                p.stamina.to_bits().hash(h);
+            } else {
+                0u8.hash(h);
+            }
+        }
+        fn hash_projectile(h: &mut impl Hasher, p: &ProjectileSnapshot) {
+            p.entity_id.hash(h);
+            std::mem::discriminant(&p.projectile_type).hash(h);
+            hash_vec3(h, &p.position);
+            hash_vec3(h, &p.velocity);
+            p.spawn_tick.hash(h);
+            p.lifetime.to_bits().hash(h);
+            p.owner.hash(h);
+            p.damage.to_bits().hash(h);
+            p.penetration.to_bits().hash(h);
+        }
+
+        base_entities.len().hash(&mut h);
+        for e in base_entities {
+            hash_entity(&mut h, e);
+        }
+        base_projectiles.len().hash(&mut h);
+        for p in base_projectiles {
+            hash_projectile(&mut h, p);
+        }
+        cur_entities.len().hash(&mut h);
+        for e in cur_entities {
+            hash_entity(&mut h, e);
+        }
+        cur_projectiles.len().hash(&mut h);
+        for p in cur_projectiles {
+            hash_projectile(&mut h, p);
+        }
+        h.finish()
     }
 
     // The per-connection shared state is passed explicitly rather than
@@ -2333,13 +2806,16 @@ impl NetServer {
         // Bug №30 (B): the rings the pass queues into and reads the live diff
         // anchor (the newest queued send) from, plus the self-shield clocks.
         pending_confirms: &Arc<Mutex<HashMap<u32, ClientLayerTrack>>>,
-        snapshot_buffer: &Arc<SnapshotBuffer>,
+        snapshot: Arc<Snapshot>,
         delta_compressor: &Arc<DeltaCompressor>,
         interest_manager: &Arc<InterestManager>,
         bandwidth: &BandwidthTracker,
         limit_enabled: bool,
         current_tick: Tick,
         snapshot_packets: &Arc<AtomicU64>,
+        delta_cache_hits: &Arc<AtomicU64>,
+        delta_cache_misses: &Arc<AtomicU64>,
+        flush_send_failures: &Arc<AtomicU64>,
         // Bug №175: passed so the send path can record what it actually put on
         // the wire, per layer.
         sent_deltas_by_layer: &Arc<[AtomicU64; LAYER_COUNT]>,
@@ -2351,19 +2827,12 @@ impl NetServer {
         // (at most `FIRST_FULL_BUDGET_PER_ROUND` builds per round).
         first_full_queue: &Arc<Mutex<FirstFullQueue>>,
         first_fulls_built: &Arc<AtomicU64>,
+        event_sender: &mpsc::Sender<ServerEvent>,
+        dropped_events: &AtomicU64,
     ) {
-        // Bug №745: `get_latest` hands out the ring's shared allocation; the
-        // empty fallback (nothing written yet) is one extra allocation for
-        // the whole publish pass to read through `&Snapshot`.
-        let snapshot: Arc<Snapshot> = snapshot_buffer.get_latest().unwrap_or_else(|| {
-            Arc::new(Snapshot {
-                tick: current_tick,
-                time: current_tick.value() as f64 * TICK_DURATION.as_secs_f64(),
-                entities: Vec::new(),
-                projectiles: Vec::new(),
-                events: Vec::new(),
-            })
-        });
+        // Bug #868: snapshot is already built/written to the ring by the caller;
+        // pass the same Arc through to avoid a buffer read-back/clone per tick.
+        let _ = current_tick;
 
         // Bug #267: at 50+ clients the per-client filter+diff+serialize inside
         // the tick budget is the wall (applied rate collapsed to 0.86 Hz at 200
@@ -2378,16 +2847,11 @@ impl NetServer {
         // Optimization: cache serialized payloads by content hash, not by
         // client ID. Clients on the same ship see identical layer content, so
         // this allows payload reuse across clients. The cache key is now
-        // (layer, resync, base_tick, target_tick, content_hash) where
-        // content_hash is computed from the actual entity/projectile data.
+        // Bug #818: (layer, resync, base_tick, target_tick, content_hash). Value is only
+        // payload bytes; content_hash is a strong fingerprint of base+current content so
+        // we avoid cloning/comparing 4 snapshot vectors on cache hit/miss. Cache is per-round.
         type DeltaCacheKey = (u8, bool, u64, u64, u64);
-        type DeltaCacheValue = (
-            Vec<EntitySnapshot>,
-            Vec<ProjectileSnapshot>,
-            Vec<EntitySnapshot>,
-            Vec<ProjectileSnapshot>,
-            Vec<u8>,
-        );
+        type DeltaCacheValue = Arc<Vec<u8>>;
         // Bug №714: parking_lot — a poisoned std lock (a panic in another
         // handler) used to surface as a panicking unwrap on the snapshot
         // path; parking_lot reports the plain state instead.
@@ -2418,7 +2882,8 @@ impl NetServer {
         let parallel_batches: Vec<Vec<(Arc<Connection>, OutgoingPacket)>> = clients
             .par_iter()
             .map(|(client_id, conn)| {
-                let mut out: Vec<(Arc<Connection>, OutgoingPacket)> = Vec::new();
+                // Bug #869/#938: small initial capacity; most rounds send few packets per client.
+                let mut out: Vec<(Arc<Connection>, OutgoingPacket)> = Vec::with_capacity(4);
                 if conn.state() != ConnectionState::Connected {
                     return out;
                 }
@@ -2445,8 +2910,28 @@ impl NetServer {
                     return out;
                 }
 
-                let filtered = Self::filter_snapshot(&snapshot, interest_manager, *client_id);
-                let tick = filtered.tick.value();
+                let tick = snapshot.tick.value();
+                let filtered_time = snapshot.time;
+                let filtered_tick = snapshot.tick;
+                // Bug #869: filter+partition in one pass per client to avoid an
+                // intermediate filtered Snapshot and extra entity Vec allocations.
+                let mut layer_entities: [Vec<EntitySnapshot>; LAYER_COUNT] = Default::default();
+                for entity in &snapshot.entities {
+                    if interest_manager.should_replicate_entity(*client_id, entity.entity_id) {
+                        let l = entity_layer(entity.entity_type) as usize;
+                        if l < LAYER_COUNT {
+                            layer_entities[l].push(entity.clone());
+                        }
+                    }
+                }
+                let mut layer_projectiles: [Vec<ProjectileSnapshot>; LAYER_COUNT] =
+                    Default::default();
+                for proj in &snapshot.projectiles {
+                    if interest_manager.should_replicate_entity(*client_id, proj.entity_id) {
+                        layer_projectiles[crate::snapshot::LAYER_PROJECTILE as usize]
+                            .push(proj.clone());
+                    }
+                }
 
                 for layer in 0..LAYER_COUNT {
                     let layer_u8 = layer as u8;
@@ -2461,40 +2946,30 @@ impl NetServer {
                     // entry, content and tick. `base_empty` (the cadence's
                     // "does the client hold anything to heal") stays pinned
                     // to the confirmed copy.
-                    let (base_entities, base_projectiles, base_tick, base_empty) = {
+                    // Bug #868: read only tick/empty from client_layers first; defer
+                    // cloning entity/projectile Vecs until we know the layer will send.
+                    // Bug #869/#938: ship/compartment layers are often skipped (cadence,
+                    // no-change on_change), so cloning base anchors before the send
+                    // decision wasted two Vec<EntitySnapshot/ProjectileSnapshot> clones
+                    // per skipped client-layer.
+                    let (base_tick, base_empty) = {
                         let layers = client_layers.read();
                         match layers.get(client_id) {
-                            Some(entry) => (
-                                entry[layer].entities.clone(),
-                                entry[layer].projectiles.clone(),
-                                entry[layer].base_tick,
-                                entry[layer].is_empty(),
-                            ),
+                            Some(entry) => (entry[layer].base_tick, entry[layer].is_empty()),
                             None => continue,
                         }
                     };
                     // Second map read on its own — `client_layers` and
                     // `pending_confirms` are never held in one hand (№79).
-                    // While the ring is unconfirmed, its newest entry REPLACES
-                    // the confirmed copy as the diff source (same chain the
-                    // old per-queue write built, now kept visibly apart from
-                    // the confirmed base). When the ring is DRY, the anchor is
-                    // the confirmed copy `ClientLayerTrack.confirmed` —
-                    // advanced in the same lock window that drained the ring
-                    // (bug №757) — and only for a client whose first report
-                    // has not landed yet does the anchor fall back to the
-                    // first-contact row above. `shield` is (oldest unconfirmed
-                    // age, ticks since the shield last fired) — None when the
-                    // ring is dry: nothing awaits confirmation, nothing stalls.
-                    let (base_entities, base_projectiles, last_sent_tick, shield) = {
+                    // Capture anchor metadata without cloning content: last_sent_tick,
+                    // shield, and whether we must fall back to client_layers.confirmed.
+                    let (last_sent_tick, shield, needs_client_base, has_confirmed_anchor) = {
                         let confirms = pending_confirms.lock();
                         match confirms.get(client_id) {
                             Some(track) => {
                                 let ring = &track.pending[layer];
                                 match ring.back() {
                                     Some(sent) => (
-                                        sent.entities.clone(),
-                                        sent.projectiles.clone(),
                                         sent.base_tick,
                                         Some((
                                             tick.saturating_sub(
@@ -2503,36 +2978,25 @@ impl NetServer {
                                             ),
                                             tick.saturating_sub(track.last_self_resync[layer]),
                                         )),
+                                        false,
+                                        false,
                                     ),
                                     None => match track.confirmed.get(layer) {
-                                        Some(Some(confirmed)) => (
-                                            confirmed.entities.clone(),
-                                            confirmed.projectiles.clone(),
-                                            confirmed.base_tick,
-                                            None,
-                                        ),
-                                        _ => (base_entities, base_projectiles, base_tick, None),
+                                        Some(Some(confirmed)) => {
+                                            (confirmed.base_tick, None, false, true)
+                                        }
+                                        _ => (base_tick, None, true, false),
                                     },
                                 }
                             }
-                            None => (base_entities, base_projectiles, base_tick, None),
+                            None => (base_tick, None, true, false),
                         }
                     };
                     let since = tick.saturating_sub(last_sent_tick);
 
-                    // Current content of this layer.
-                    let cur_entities: Vec<EntitySnapshot> = filtered
-                        .entities
-                        .iter()
-                        .filter(|e| entity_layer(e.entity_type) == layer_u8)
-                        .cloned()
-                        .collect();
-                    let cur_projectiles: Vec<ProjectileSnapshot> =
-                        if layer_u8 == crate::snapshot::LAYER_PROJECTILE {
-                            filtered.projectiles.clone()
-                        } else {
-                            Vec::new()
-                        };
+                    // Current content of this layer (pre-partitioned, Bug #869).
+                    let mut cur_entities = std::mem::take(&mut layer_entities[layer]);
+                    let mut cur_projectiles = std::mem::take(&mut layer_projectiles[layer]);
                     let content_empty = cur_entities.is_empty() && cur_projectiles.is_empty();
 
                     // Layer 1 has no fixed rate: it goes out on change, plus resync.
@@ -2572,6 +3036,14 @@ impl NetServer {
                             }
                         }
                     }
+                    // Bug №915: lag-driven forced resync. If client reports applied
+                    // ticks far behind current server tick, force resync instead of
+                    // waiting for normal cadence. Threshold: 2x LAYER_RESYNC_TICKS.
+                    if let Some(lag) = conn.applied_lag(tick) {
+                        if lag[layer] >= LAYER_RESYNC_TICKS[layer].saturating_mul(2) {
+                            conn.request_resync(layer_u8);
+                        }
+                    }
                     let requested = conn.take_resync_request(layer);
                     let resync =
                         layer_needs_resync(layer, since, content_empty, base_empty, requested);
@@ -2580,46 +3052,88 @@ impl NetServer {
                         continue;
                     }
 
-                    // Compute content hash for cache key. This allows payload reuse
-                    // across clients on the same ship with identical layer content.
-                    let content_hash = {
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        use std::hash::{Hash, Hasher};
-                        for e in &cur_entities {
-                            e.entity_id.hash(&mut hasher);
-                            e.transform.position.x.to_bits().hash(&mut hasher);
-                            e.transform.position.y.to_bits().hash(&mut hasher);
-                            e.transform.position.z.to_bits().hash(&mut hasher);
+                    // Clone base content only for layers we actually send (Bug #869/#938).
+                    // Capture the actual anchor tick with the content to keep delta base_tick
+                    // consistent if a concurrent confirmation/report changed anchors.
+                    let (base_entities, base_projectiles, last_sent_tick) = if needs_client_base {
+                        let layers = client_layers.read();
+                        match layers.get(client_id) {
+                            Some(entry) => (
+                                entry[layer].entities.clone(),
+                                entry[layer].projectiles.clone(),
+                                entry[layer].base_tick,
+                            ),
+                            None => continue,
                         }
-                        for p in &cur_projectiles {
-                            p.entity_id.hash(&mut hasher);
-                            p.position.x.to_bits().hash(&mut hasher);
-                            p.position.y.to_bits().hash(&mut hasher);
-                            p.position.z.to_bits().hash(&mut hasher);
-                        }
-                        for e in &base_entities {
-                            e.entity_id.hash(&mut hasher);
-                        }
-                        for p in &base_projectiles {
-                            p.entity_id.hash(&mut hasher);
-                        }
-                        hasher.finish()
-                    };
-                    let key = (layer_u8, resync, last_sent_tick, tick, content_hash);
-                    let cached = delta_cache.lock().get(&key).and_then(
-                        |(b_e, b_p, c_e, c_p, bytes)| {
-                            if *b_e == base_entities
-                                && *b_p == base_projectiles
-                                && *c_e == cur_entities
-                                && *c_p == cur_projectiles
-                            {
-                                Some(bytes.clone())
-                            } else {
-                                None
+                    } else if has_confirmed_anchor {
+                        let confirms = pending_confirms.lock();
+                        match confirms.get(client_id).and_then(|t| t.confirmed.get(layer)) {
+                            Some(Some(confirmed)) => (
+                                confirmed.entities.clone(),
+                                confirmed.projectiles.clone(),
+                                confirmed.base_tick,
+                            ),
+                            _ => {
+                                drop(confirms);
+                                let layers = client_layers.read();
+                                match layers.get(client_id) {
+                                    Some(entry) => (
+                                        entry[layer].entities.clone(),
+                                        entry[layer].projectiles.clone(),
+                                        entry[layer].base_tick,
+                                    ),
+                                    None => continue,
+                                }
                             }
-                        },
+                        }
+                    } else {
+                        let confirms = pending_confirms.lock();
+                        match confirms
+                            .get(client_id)
+                            .and_then(|t| t.pending[layer].back())
+                        {
+                            Some(sent) => (
+                                sent.entities.clone(),
+                                sent.projectiles.clone(),
+                                sent.base_tick,
+                            ),
+                            None => {
+                                match confirms.get(client_id).and_then(|t| t.confirmed.get(layer)) {
+                                    Some(Some(confirmed)) => (
+                                        confirmed.entities.clone(),
+                                        confirmed.projectiles.clone(),
+                                        confirmed.base_tick,
+                                    ),
+                                    _ => {
+                                        drop(confirms);
+                                        let layers = client_layers.read();
+                                        match layers.get(client_id) {
+                                            Some(entry) => (
+                                                entry[layer].entities.clone(),
+                                                entry[layer].projectiles.clone(),
+                                                entry[layer].base_tick,
+                                            ),
+                                            None => continue,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    // Bug #818: strong fingerprint keys the per-round payload cache; value is
+                    // only Arc<Vec<u8>>, avoiding 4 snapshot-vector clones/compares per lookup.
+                    let content_hash = Self::hash_delta_content(
+                        &base_entities,
+                        &base_projectiles,
+                        &cur_entities,
+                        &cur_projectiles,
                     );
+                    let key = (layer_u8, resync, last_sent_tick, tick, content_hash);
+                    let cached = delta_cache.lock().get(&key).map(Arc::clone);
                     if let Some(bytes) = cached {
+                        delta_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        // Bug #818: send shared payload Arc; no content clone on hit.
                         for packet in conn.send_state_delta_bytes(bytes) {
                             out.push((conn.clone(), packet));
                         }
@@ -2641,20 +3155,19 @@ impl NetServer {
                         // branches are covered by construction.
                         sent_deltas_by_layer[layer_u8 as usize].fetch_add(1, Ordering::Relaxed);
                     } else {
-                        let cached_base_entities = base_entities.clone();
-                        let cached_base_projectiles = base_projectiles.clone();
+                        delta_cache_misses.fetch_add(1, Ordering::Relaxed);
                         let base_snapshot = Snapshot {
                             tick: Tick(last_sent_tick),
-                            time: filtered.time,
+                            time: filtered_time,
                             entities: if resync { Vec::new() } else { base_entities },
                             projectiles: if resync { Vec::new() } else { base_projectiles },
                             events: Vec::new(),
                         };
                         let target_snapshot = Snapshot {
-                            tick: filtered.tick,
-                            time: filtered.time,
-                            entities: cur_entities.clone(),
-                            projectiles: cur_projectiles.clone(),
+                            tick: filtered_tick,
+                            time: filtered_time,
+                            entities: cur_entities,
+                            projectiles: cur_projectiles,
                             events: Vec::new(),
                         };
                         let delta = delta_compressor.create_delta(
@@ -2663,6 +3176,10 @@ impl NetServer {
                             &base_snapshot,
                             &target_snapshot,
                         );
+                        // Bug #869: recover content moved into target_snapshot for the
+                        // pending-confirm ring; create_delta only borrows snapshots.
+                        cur_entities = target_snapshot.entities;
+                        cur_projectiles = target_snapshot.projectiles;
                         // Bug №30 (B): nothing on the wire buys nothing in the
                         // ring — the client's base stays exactly where it is.
                         if delta.is_empty() {
@@ -2677,17 +3194,11 @@ impl NetServer {
                             Some(b) => b,
                             None => continue,
                         };
-                        delta_cache.lock().insert(
-                            key,
-                            (
-                                cached_base_entities,
-                                cached_base_projectiles,
-                                cur_entities.clone(),
-                                cur_projectiles.clone(),
-                                bytes.clone(),
-                            ),
-                        );
-                        for packet in conn.send_state_delta_bytes(bytes) {
+                        // Bug #818: cache only payload bytes; key fingerprint guards correctness.
+                        // Share Arc to avoid cloning content on insert+send.
+                        let shared = Arc::new(bytes);
+                        delta_cache.lock().insert(key, Arc::clone(&shared));
+                        for packet in conn.send_state_delta_bytes(shared) {
                             out.push((conn.clone(), packet));
                         }
                         // Bug №175: count deltas actually put on the wire, per
@@ -2726,35 +3237,56 @@ impl NetServer {
                 out
             })
             .collect();
-        let mut pending_batches = vec![admitted_batch];
-        pending_batches.extend(parallel_batches);
-
         // Bug №266: packets actually put on the wire for this round. Counted
         // before the sends so a round that emits nothing is still visible — an
         // empty round and a missing round look identical from the client side,
         // which is exactly the ambiguity this counter removes.
-        snapshot_packets.fetch_add(
-            pending_batches.iter().map(|b| b.len() as u64).sum(),
-            Ordering::Relaxed,
-        );
-        for batch in pending_batches {
-            for (conn, packet) in batch {
-                let _ =
-                    Self::send_packet(socket, &conn, &packet, bandwidth, limit_enabled, auth).await;
+        let admitted_len = admitted_batch.len() as u64;
+        let parallel_len: u64 = parallel_batches.iter().map(|b| b.len() as u64).sum();
+        snapshot_packets.fetch_add(admitted_len + parallel_len, Ordering::Relaxed);
+        for batch in std::iter::once(admitted_batch).chain(parallel_batches) {
+            // Bug #901: flush critical control packets before snapshot/delta traffic
+            // in the same round to reduce control latency under snapshot bursts.
+            let (critical, rest): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .partition(|(_, p)| is_critical_control_packet(p.header.packet_type));
+            for (conn, packet) in critical.into_iter().chain(rest) {
+                match Self::send_packet(
+                    socket,
+                    &conn,
+                    &packet,
+                    bandwidth,
+                    limit_enabled,
+                    auth,
+                    event_sender,
+                    dropped_events,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        debug!("flush send not admitted for conn {}", conn.id);
+                    }
+                    Err(e) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        debug!("flush send failed for conn {}: {e}", conn.id);
+                    }
+                }
             }
         }
     }
 
     /// Split a filtered snapshot into per-layer base content.
-    fn split_layers(filtered: &Snapshot, tick: u64) -> [LayerBase; LAYER_COUNT] {
+    fn split_layers(filtered: Snapshot, tick: u64) -> [LayerBase; LAYER_COUNT] {
         let mut out: [LayerBase; LAYER_COUNT] = Default::default();
-        for entity in &filtered.entities {
+        for entity in filtered.entities {
             let layer = entity_layer(entity.entity_type) as usize;
             if layer < LAYER_COUNT {
-                out[layer].entities.push(entity.clone());
+                out[layer].entities.push(entity);
             }
         }
-        out[crate::snapshot::LAYER_PROJECTILE as usize].projectiles = filtered.projectiles.clone();
+        out[crate::snapshot::LAYER_PROJECTILE as usize].projectiles = filtered.projectiles;
         for base in out.iter_mut() {
             // Bug №30 (B): the tick names the state the client holds once it
             // applies THIS full — its first report re-confirms it.
@@ -2768,22 +3300,31 @@ impl NetServer {
         interest_manager: &InterestManager,
         player_id: u32,
     ) -> Snapshot {
-        Snapshot {
-            tick: snapshot.tick,
-            time: snapshot.time,
-            entities: snapshot
+        // Bug #868: events are not consumed by replication/filter paths;
+        // cloning them per client per tick is wasted allocation.
+        // Bug #869/#938: reserve upper bound to avoid collect/filter reallocations.
+        let mut entities = Vec::with_capacity(snapshot.entities.len());
+        entities.extend(
+            snapshot
                 .entities
                 .iter()
                 .filter(|e| interest_manager.should_replicate_entity(player_id, e.entity_id))
-                .cloned()
-                .collect(),
-            projectiles: snapshot
+                .cloned(),
+        );
+        let mut projectiles = Vec::with_capacity(snapshot.projectiles.len());
+        projectiles.extend(
+            snapshot
                 .projectiles
                 .iter()
                 .filter(|p| interest_manager.should_replicate_entity(player_id, p.entity_id))
-                .cloned()
-                .collect(),
-            events: snapshot.events.clone(),
+                .cloned(),
+        );
+        Snapshot {
+            tick: snapshot.tick,
+            time: snapshot.time,
+            entities,
+            projectiles,
+            events: Vec::new(),
         }
     }
 
@@ -2793,6 +3334,9 @@ impl NetServer {
         bandwidth: &BandwidthTracker,
         limit_enabled: bool,
         auth: &Arc<WireAuth>,
+        flush_send_failures: &Arc<AtomicU64>,
+        event_sender: &mpsc::Sender<ServerEvent>,
+        dropped_events: &AtomicU64,
     ) {
         let mut pending_heartbeats: Vec<(Arc<Connection>, OutgoingPacket)> = Vec::new();
 
@@ -2813,7 +3357,28 @@ impl NetServer {
         }
 
         for (conn, packet) in pending_heartbeats {
-            let _ = Self::send_packet(socket, &conn, &packet, bandwidth, limit_enabled, auth).await;
+            match Self::send_packet(
+                socket,
+                &conn,
+                &packet,
+                bandwidth,
+                limit_enabled,
+                auth,
+                event_sender,
+                dropped_events,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                    debug!("heartbeat send not admitted for conn {}", conn.id);
+                }
+                Err(e) => {
+                    flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                    debug!("heartbeat send failed for conn {}: {e}", conn.id);
+                }
+            }
         }
     }
 
@@ -2829,6 +3394,9 @@ impl NetServer {
         bandwidth: &BandwidthTracker,
         limit_enabled: bool,
         auth: &Arc<WireAuth>,
+        flush_send_failures: &Arc<AtomicU64>,
+        event_sender: &mpsc::Sender<ServerEvent>,
+        dropped_events: &AtomicU64,
     ) {
         let mut pending: Vec<(Arc<Connection>, Vec<OutgoingPacket>)> = Vec::new();
 
@@ -2848,8 +3416,28 @@ impl NetServer {
 
         for (conn, packets) in pending {
             for packet in &packets {
-                let _ =
-                    Self::send_packet(socket, &conn, packet, bandwidth, limit_enabled, auth).await;
+                match Self::send_packet(
+                    socket,
+                    &conn,
+                    packet,
+                    bandwidth,
+                    limit_enabled,
+                    auth,
+                    event_sender,
+                    dropped_events,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        debug!("retransmit send not admitted for conn {}", conn.id);
+                    }
+                    Err(e) => {
+                        flush_send_failures.fetch_add(1, Ordering::Relaxed);
+                        debug!("retransmit send failed for conn {}: {e}", conn.id);
+                    }
+                }
             }
         }
     }
@@ -3111,7 +3699,13 @@ impl NetServer {
             0,
             0,
         );
-        if let Some(out) = OutgoingPacket::new(header, DisconnectPacket { reason }) {
+        if let Some(out) = OutgoingPacket::new(
+            header,
+            DisconnectPacket {
+                reason,
+                session: conn.session(),
+            },
+        ) {
             self.enqueue(conn.clone(), vec![out]);
         }
 
@@ -3202,6 +3796,21 @@ impl NetServer {
         )
     }
 
+    /// Bug №927: flush/send failures (oversize/unadmitted/send errors).
+    pub fn flush_send_failures(&self) -> u64 {
+        self.flush_send_failures.load(Ordering::Relaxed)
+    }
+
+    /// Bug #818: delta cache observability counters (hits/misses).
+    pub fn delta_cache_hits(&self) -> u64 {
+        self.delta_cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Bug #818: delta cache observability counters (hits/misses).
+    pub fn delta_cache_misses(&self) -> u64 {
+        self.delta_cache_misses.load(Ordering::Relaxed)
+    }
+
     /// Bug №175: deltas actually sent, per layer. Read together with the
     /// client's `applied_delta_count_by_layer`: sent-vs-applied separates "the
     /// server had nothing new to send" from "the client dropped it".
@@ -3216,15 +3825,6 @@ impl NetServer {
     ///
     /// `tick - reported_applied[layer]` — how far behind the server's clock
     /// each client's last-mounted state actually is, in ticks, summed over
-    /// the wire both ways and the client's apply pipeline. This is №30's
-    /// confirmation chain turned into an instrument: before it, the only
-    /// latency numbers were the heartbeat RTT samples (one per second, no
-    /// per-layer picture). A `None` row means the client has not reported
-    /// yet — silence is not zero lag.
-    pub fn apply_lag_stats(&self) -> Vec<(u32, Option<[u64; LAYER_COUNT]>)> {
-        let now = self.current_tick.lock().value();
-        applied_lag_rows(now, &self.connections)
-    }
 
     pub fn interest_manager(&self) -> Arc<InterestManager> {
         self.interest_manager.clone()
@@ -3232,10 +3832,6 @@ impl NetServer {
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.socket.local_addr()
-    }
-
-    pub fn interest_stats(&self) -> crate::interest::InterestStats {
-        self.interest_manager.stats()
     }
 }
 
@@ -3411,10 +4007,55 @@ mod resync_request_tests {
     #[test]
     fn an_incoming_request_arms_the_asked_layer() {
         let conn = conn();
-        let payload = rfs_core::packet::encode(&ResyncRequestPacket { layer: 2 }).unwrap();
+        let payload = rfs_core::packet::encode(&ResyncRequestPacket {
+            layer: 2,
+            session: conn.session(),
+        })
+        .unwrap();
         assert!(apply_resync_request(&conn, &payload));
         assert!(conn.take_resync_request(2), "layer 2 must be armed");
         assert!(!conn.take_resync_request(0), "no other layer may be armed");
+    }
+
+    #[test]
+    fn a_forged_session_cannot_arm_resync() {
+        let conn = conn();
+        conn.set_session(1);
+        let payload = rfs_core::packet::encode(&ResyncRequestPacket {
+            layer: 2,
+            session: 2,
+        })
+        .unwrap();
+        assert!(!apply_resync_request(&conn, &payload));
+        for layer in 0..LAYER_COUNT {
+            assert!(!conn.take_resync_request(layer));
+        }
+    }
+
+    #[test]
+    fn spoofed_disconnect_and_resync_without_matching_session_are_refused() {
+        let conn = conn();
+        conn.set_session(1);
+        let disconnect = rfs_core::packet::encode(&DisconnectPacket {
+            reason: DisconnectReason::ClientQuit,
+            session: 999,
+        })
+        .unwrap();
+        assert!(!NetServer::session_gate(
+            &conn,
+            PacketType::Disconnect as u8,
+            &disconnect
+        ));
+        let resync = rfs_core::packet::encode(&ResyncRequestPacket {
+            layer: 0,
+            session: 999,
+        })
+        .unwrap();
+        assert!(!NetServer::session_gate(
+            &conn,
+            PacketType::ResyncRequest as u8,
+            &resync
+        ));
     }
 
     #[test]
@@ -3422,6 +4063,7 @@ mod resync_request_tests {
         let conn = conn();
         let payload = rfs_core::packet::encode(&ResyncRequestPacket {
             layer: LAYER_COUNT as u8,
+            session: conn.session(),
         })
         .unwrap();
         assert!(
@@ -3509,13 +4151,21 @@ mod layer_confirm_tests {
         let layers = layers_map();
         let session = conn.session();
         assert!(apply_layer_sync_report(
-            &conn, &pending, &layers, 1, &report([7, 3, 0, 0], session)
+            &conn,
+            &pending,
+            &layers,
+            1,
+            &report([7, 3, 0, 0], session)
         ));
         assert_eq!(conn.reported_applied(0), 7);
         assert_eq!(conn.reported_applied(1), 3);
         // A duplicate or a reordered stale report is ignored, never rewound.
         assert!(apply_layer_sync_report(
-            &conn, &pending, &layers, 1, &report([2, 0, 9, 0], session)
+            &conn,
+            &pending,
+            &layers,
+            1,
+            &report([2, 0, 9, 0], session)
         ));
         assert_eq!(conn.reported_applied(0), 7, "merge is max");
         assert_eq!(conn.reported_applied(1), 3, "merge is max");
@@ -3627,7 +4277,11 @@ mod layer_confirm_tests {
     #[test]
     fn the_self_shield_arms_one_span_at_a_time() {
         // Due: a stale unconfirmed send and a cold shield.
-        assert!(layer_confirm_self_resync_due(1, LAYER_CONFIRM_RESYNC_TICKS[1], u64::MAX));
+        assert!(layer_confirm_self_resync_due(
+            1,
+            LAYER_CONFIRM_RESYNC_TICKS[1],
+            u64::MAX
+        ));
         // Cooldown hot: wait for the span.
         assert!(!layer_confirm_self_resync_due(
             1,
@@ -3654,8 +4308,7 @@ mod layer_confirm_tests {
             }
         }
         let ticks: Vec<u64> = ring.iter().map(|e| e.base_tick).collect();
-        let expected: Vec<u64> =
-            ((total + 1 - MAX_PENDING_CONFIRMS as u64)..=total).collect();
+        let expected: Vec<u64> = ((total + 1 - MAX_PENDING_CONFIRMS as u64)..=total).collect();
         assert_eq!(ticks, expected, "the oldest give way to the newest");
     }
 
@@ -4473,7 +5126,9 @@ mod address_reconnect_tests {
             client_layers: Arc::new(RwLock::new(HashMap::new())),
             auth: Arc::new(WireAuth::new()),
             world: Arc::new(RwLock::new(None)),
-            pending_challenges: Arc::new(RwLock::new(HashMap::with_capacity(PENDING_CHALLENGE_CAP))),
+            pending_challenges: Arc::new(RwLock::new(HashMap::with_capacity(
+                PENDING_CHALLENGE_CAP,
+            ))),
             session_rejects: Arc::new(AtomicU64::new(0)),
             match_id: Uuid::new_v4(),
         }
@@ -4524,7 +5179,9 @@ mod address_reconnect_tests {
         let by_addr = Arc::new(RwLock::new(HashMap::from([(addr, 5)])));
         let pending_confirms: Arc<Mutex<HashMap<u32, ClientLayerTrack>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        pending_confirms.lock().insert(5, ClientLayerTrack::default());
+        pending_confirms
+            .lock()
+            .insert(5, ClientLayerTrack::default());
         let client_layers = Arc::new(RwLock::new(HashMap::new()));
         client_layers.write().insert(5, Default::default());
         let (tx, mut rx) = mpsc::channel(8);
@@ -4549,7 +5206,10 @@ mod address_reconnect_tests {
         assert_eq!(*by_addr.read().get(&addr).unwrap(), 9);
         assert!(!client_layers.read().contains_key(&5));
         assert!(
-            matches!(rx.try_recv(), Ok(ServerEvent::ClientTimeout { connection_id: 5 })),
+            matches!(
+                rx.try_recv(),
+                Ok(ServerEvent::ClientTimeout { connection_id: 5 })
+            ),
             "the leftover's despawn rides the same event the sweep would raise"
         );
         assert!(rx.try_recv().is_err(), "exactly one event, not a storm");
@@ -4569,25 +5229,40 @@ mod address_reconnect_tests {
             challenge.nonce
         };
         f.handle(addr_a, &confirm_bytes(nonce, &mut counter)).await;
-        assert!(f.connections.read().contains_key(&1), "the honest handshake admitted a connection");
-        assert_eq!(*f.by_addr.read().get(&addr_a).unwrap(), 1, "the address claimed");
+        assert!(
+            f.connections.read().contains_key(&1),
+            "the honest handshake admitted a connection"
+        );
+        assert_eq!(
+            *f.by_addr.read().get(&addr_a).unwrap(),
+            1,
+            "the address claimed"
+        );
 
         // Phase one reports itself: exactly one ClientConnected, the game
         // layer spawning quite an ordinary first join. Clearing it here makes
         // the drain below read only what the №749 replacement produced.
         // The first guard is scoped: a held lock must not ride the awaits
-        // between the two drains below.
+        // between the two drains below. PacketReceived/PacketSent are
+        // diagnostic observability events (BUG #945) and may interleave.
         {
             let mut events = f.event_rx.lock().expect("the event lock is sane");
-            let first = events.try_recv().expect("the first admit reported the connect");
-            assert!(
-                matches!(first, ServerEvent::ClientConnected { connection_id: 1, .. }),
-                "the honest handshake's game event: {first:?}"
-            );
-            assert!(
-                events.try_recv().is_err(),
-                "an honest first handshake emits exactly one game event"
-            );
+            let mut saw_connected = false;
+            while let Ok(ev) = events.try_recv() {
+                match ev {
+                    ServerEvent::ClientConnected {
+                        connection_id: 1, ..
+                    } => {
+                        assert!(!saw_connected, "duplicate ClientConnected");
+                        saw_connected = true;
+                    }
+                    ServerEvent::PacketReceived { .. } | ServerEvent::PacketSent { .. } => {}
+                    other => {
+                        panic!("unexpected game event during honest first handshake: {other:?}")
+                    }
+                }
+            }
+            assert!(saw_connected, "the first admit reported the connect");
         }
 
         // №749: a FRESH Connect from the same address — the port was re-used
@@ -4603,10 +5278,17 @@ mod address_reconnect_tests {
         // (despawn rides the timeout), the newcomer's spawn rides Connected.
         let new_nonce = {
             let pending = f.pending_challenges.read();
-            pending.get(&addr_a).expect("the re-connect was challenged").nonce
+            pending
+                .get(&addr_a)
+                .expect("the re-connect was challenged")
+                .nonce
         };
-        assert_ne!(new_nonce, nonce, "the address's latest claim owns the nonce");
-        f.handle(addr_a, &confirm_bytes(new_nonce, &mut counter)).await;
+        assert_ne!(
+            new_nonce, nonce,
+            "the address's latest claim owns the nonce"
+        );
+        f.handle(addr_a, &confirm_bytes(new_nonce, &mut counter))
+            .await;
 
         let conns = f.connections.read();
         assert!(
@@ -4635,7 +5317,10 @@ mod address_reconnect_tests {
         while let Ok(event) = events.try_recv() {
             match event {
                 ServerEvent::ClientTimeout { connection_id: 1 } => saw_timeout = true,
-                ServerEvent::ClientConnected { connection_id: 2, .. } => saw_connected = true,
+                ServerEvent::ClientConnected {
+                    connection_id: 2, ..
+                } => saw_connected = true,
+                ServerEvent::PacketReceived { .. } | ServerEvent::PacketSent { .. } => {}
                 other => panic!("unexpected event on the re-handshake: {other:?}"),
             }
         }
@@ -4666,6 +5351,7 @@ mod buffer_expansion_tests {
         assert_eq!(ServerConfig::default().snapshot_history, 512);
         assert_eq!(EVENT_QUEUE_LIMIT, 16384);
         assert_eq!(OUTBOX_QUEUE_LIMIT, 32768);
+        assert_eq!(CRITICAL_OUTBOX_QUEUE_LIMIT, 4096);
         assert_eq!(MAX_PENDING_CONFIRMS, 16);
     }
 }

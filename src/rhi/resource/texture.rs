@@ -33,19 +33,111 @@ impl TextureDesc {
         32 - max_dim.leading_zeros()
     }
 
-    /// Returns `true` when every mip level reduces the dimensions to at
-    /// least 1x1.
+    /// Returns `true` when the descriptor satisfies the core structural
+    /// constraints required to create a texture.
     pub fn is_valid(&self) -> bool {
-        self.width > 0
-            && self.height > 0
-            && self.depth > 0
-            && self.array_layers > 0
-            && self.mip_levels > 0
-            && self.usage != TextureUsage::empty()
-            && match self.sharing_mode {
-                SharingMode::Exclusive => true,
-                SharingMode::Concurrent => !self.queue_family_indices.is_empty(),
+        self.validate().is_ok()
+    }
+
+    /// Cheap structural validation for texture creation paths.
+    ///
+    /// Bug №229: creation paths should reject obviously invalid descriptors
+    /// before they reach backend allocation or command recording.
+    pub fn validate(&self) -> crate::error::RhiResult<()> {
+        use crate::error::RhiError;
+
+        if self.width == 0 || self.height == 0 || self.depth == 0 {
+            return Err(RhiError::ValidationError(format!(
+                "texture dimensions must be > 0 (got {}x{}x{})",
+                self.width, self.height, self.depth
+            )));
+        }
+        if self.array_layers == 0 {
+            return Err(RhiError::ValidationError(
+                "texture array_layers must be > 0".into(),
+            ));
+        }
+        if self.mip_levels == 0 {
+            return Err(RhiError::ValidationError(
+                "texture mip_levels must be > 0".into(),
+            ));
+        }
+        let max_dim = match self.dimensions {
+            TextureDimensions::D3 => self.width.max(self.height).max(self.depth),
+            _ => self.width.max(self.height),
+        };
+        let max_mips = 32 - max_dim.leading_zeros();
+        if self.mip_levels > max_mips {
+            return Err(RhiError::ValidationError(format!(
+                "texture mip_levels {} exceeds maximum {} for dimensions {}x{}x{}",
+                self.mip_levels, max_mips, self.width, self.height, self.depth
+            )));
+        }
+        if self.usage == TextureUsage::empty() {
+            return Err(RhiError::ValidationError(
+                "texture usage must not be empty".into(),
+            ));
+        }
+        match self.dimensions {
+            TextureDimensions::Cube => {
+                if self.width != self.height {
+                    return Err(RhiError::ValidationError(format!(
+                        "cube texture width/height must match (got {}x{})",
+                        self.width, self.height
+                    )));
+                }
+                if self.depth != 1 {
+                    return Err(RhiError::ValidationError(format!(
+                        "cube texture depth must be 1 (got {})",
+                        self.depth
+                    )));
+                }
+                if self.array_layers < 6 || self.array_layers % 6 != 0 {
+                    return Err(RhiError::ValidationError(format!(
+                        "cube texture array_layers must be a positive multiple of 6 (got {})",
+                        self.array_layers
+                    )));
+                }
             }
+            TextureDimensions::D1 => {
+                if self.height != 1 || self.depth != 1 {
+                    return Err(RhiError::ValidationError(format!(
+                        "1D texture height/depth must be 1 (got height={}, depth={})",
+                        self.height, self.depth
+                    )));
+                }
+            }
+            TextureDimensions::D2 => {
+                if self.depth != 1 {
+                    return Err(RhiError::ValidationError(format!(
+                        "2D texture depth must be 1 (got {})",
+                        self.depth
+                    )));
+                }
+            }
+            TextureDimensions::D3 => {
+                if self.array_layers != 1 {
+                    return Err(RhiError::ValidationError(format!(
+                        "3D texture array_layers must be 1 (got {})",
+                        self.array_layers
+                    )));
+                }
+            }
+        }
+        if matches!(self.sharing_mode, SharingMode::Concurrent) {
+            if self.queue_family_indices.is_empty() {
+                return Err(RhiError::ValidationError(
+                    "concurrent texture requires at least one queue family index".into(),
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            if !self.queue_family_indices.iter().all(|q| seen.insert(*q)) {
+                return Err(RhiError::ValidationError(
+                    "concurrent texture queue family indices must be unique".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -58,7 +150,18 @@ pub struct Texture {
 
 impl Texture {
     pub fn new(desc: TextureDesc) -> Self {
-        Self { desc, backend: None }
+        Self {
+            desc,
+            backend: None,
+        }
+    }
+
+    /// Validated constructor for texture creation paths.
+    ///
+    /// Bug №229: prefer this in creation paths that can surface errors.
+    pub fn try_new(desc: TextureDesc) -> crate::error::RhiResult<Self> {
+        desc.validate()?;
+        Ok(Self::new(desc))
     }
 
     /// Adopt an image the backend already owns.
@@ -87,7 +190,16 @@ impl Texture {
                 sample_count: crate::types::SampleCount::X1,
                 ..Default::default()
             },
-            backend: Some(GpuResource { handle: image, memory: image_view, mapped: 0 }),
+            backend: Some(GpuResource {
+                handle: image,
+                memory: image_view,
+                memory_offset: 0,
+                alloc_size: 0,
+                memory_type_index: 0,
+                mapped: 0,
+                slot: 0,
+                generation: 0,
+            }),
         };
         let view = TextureView {
             texture: texture.clone(),
@@ -101,7 +213,16 @@ impl Texture {
                 base_array_layer: 0,
                 array_layer_count: 1,
             },
-            backend: Some(GpuResource { handle: image_view, memory: 0, mapped: 0 }),
+            backend: Some(GpuResource {
+                handle: image_view,
+                memory: 0,
+                memory_offset: 0,
+                alloc_size: 0,
+                memory_type_index: 0,
+                mapped: 0,
+                slot: 0,
+                generation: 0,
+            }),
         };
         (texture, view)
     }
@@ -126,11 +247,21 @@ impl Texture {
     /// Adopting a handle that *is* tracked elsewhere would give two owners and a
     /// double free, so this must only ever be used for handles this crate created
     /// outside its own tracking, i.e. the swapchain.
-    pub(crate) fn adopt(desc: TextureDesc, image_handle: u64) -> Self {
-        Self {
+    pub(crate) fn adopt(desc: TextureDesc, image_handle: u64) -> crate::error::RhiResult<Self> {
+        desc.validate()?;
+        Ok(Self {
             desc,
-            backend: Some(GpuResource { handle: image_handle, memory: 0, mapped: 0 }),
-        }
+            backend: Some(GpuResource {
+                handle: image_handle,
+                memory: 0,
+                memory_offset: 0,
+                alloc_size: 0,
+                memory_type_index: 0,
+                mapped: 0,
+                slot: 0,
+                generation: 0,
+            }),
+        })
     }
 
     pub fn desc(&self) -> &TextureDesc {
@@ -159,8 +290,14 @@ impl Texture {
     }
 
     /// Returns the number of texels covered by the texture at a mip level.
+    ///
+    /// Returns `(0, 0, 0)` when `mip` is out of range (`mip >= mip_levels`), so
+    /// callers can distinguish an invalid index from the last valid mip level
+    /// (bug №229: clamping silently hid the error).
     pub fn mip_size(&self, mip: u32) -> (u32, u32, u32) {
-        let mip = mip.min(self.desc.mip_levels.saturating_sub(1));
+        if mip >= self.desc.mip_levels {
+            return (0, 0, 0);
+        }
         (
             (self.desc.width >> mip).max(1),
             (self.desc.height >> mip).max(1),
@@ -200,6 +337,10 @@ impl Texture {
         self.backend
     }
 
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
+    }
+
     /// Attaches a native backend handle to this texture.
     pub(crate) fn set_backend(&mut self, resource: GpuResource) {
         self.backend = Some(resource);
@@ -211,12 +352,20 @@ impl Texture {
     }
 
     /// Create a texture view from this texture.
-    pub fn create_view(&self, desc: TextureViewDesc) -> TextureView {
+    pub fn create_view(&self, mut desc: TextureViewDesc) -> TextureView {
+        // Bug №123: keep the duplicated `TextureViewDesc.texture` field aligned
+        // with the texture this view is actually created from.
+        desc.texture = self.clone();
         TextureView {
             texture: self.clone(),
             desc,
             backend: None,
         }
+    }
+
+    /// Bug №123/#229: validated view creation path.
+    pub fn try_create_view(&self, desc: TextureViewDesc) -> crate::error::RhiResult<TextureView> {
+        TextureView::try_from_parts(self.clone(), desc)
     }
 
     /// Create a default (full) view over the whole texture.
@@ -257,9 +406,16 @@ impl Texture {
     }
 }
 
-/// Texture view description
+/// Texture view description.
+///
+/// Bug №123: `texture` duplicates the texture the view is created from. This is
+/// kept for compatibility, but `TextureView::from_parts` / `Texture::create_view`
+/// treat the view's `texture` argument as authoritative and overwrite this field.
+/// Callers should prefer constructing views through those APIs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TextureViewDesc {
+    /// Compatibility copy of the viewed texture. Authoritative value lives in
+    /// `TextureView::texture()`; constructors keep this field synchronized.
     pub texture: Texture,
     pub format: Option<Format>,
     pub view_type: TextureViewType,
@@ -268,6 +424,129 @@ pub struct TextureViewDesc {
     pub mip_level_count: u32,
     pub base_array_layer: u32,
     pub array_layer_count: u32,
+}
+
+impl TextureViewDesc {
+    /// Cheap structural validation against a texture.
+    ///
+    /// Bug №123/#229: catches out-of-range subresource selections and obvious
+    /// format/aspect mismatches. This does not perform full Vulkan view-compatibility
+    /// validation.
+    pub fn validate(&self, texture: &Texture) -> crate::error::RhiResult<()> {
+        use crate::error::RhiError;
+
+        let desc = texture.desc();
+        if !desc.is_valid() {
+            return Err(RhiError::ValidationError(
+                "texture view references an invalid texture description".into(),
+            ));
+        }
+        if self.aspects.is_empty() {
+            return Err(RhiError::ValidationError(
+                "texture view aspects must not be empty".into(),
+            ));
+        }
+        // Bug №229: 0 means "remaining" for mip/layer counts (Vulkan/D3D12
+        // convention). Treat it as remaining so validation matches creation paths.
+        let mip_level_count = if self.mip_level_count == 0 {
+            desc.mip_levels
+                .checked_sub(self.base_mip_level)
+                .ok_or_else(|| {
+                    RhiError::ValidationError(format!(
+                        "texture view base_mip_level {} exceeds texture mip_levels {}",
+                        self.base_mip_level, desc.mip_levels
+                    ))
+                })?
+        } else {
+            self.mip_level_count
+        };
+        let array_layer_count = if self.array_layer_count == 0 {
+            desc.array_layers
+                .checked_sub(self.base_array_layer)
+                .ok_or_else(|| {
+                    RhiError::ValidationError(format!(
+                        "texture view base_array_layer {} exceeds texture array_layers {}",
+                        self.base_array_layer, desc.array_layers
+                    ))
+                })?
+        } else {
+            self.array_layer_count
+        };
+        if mip_level_count == 0 {
+            return Err(RhiError::ValidationError(
+                "texture view mip_level_count resolves to 0".into(),
+            ));
+        }
+        if array_layer_count == 0 {
+            return Err(RhiError::ValidationError(
+                "texture view array_layer_count resolves to 0".into(),
+            ));
+        }
+        let mip_end = self
+            .base_mip_level
+            .checked_add(mip_level_count)
+            .ok_or_else(|| {
+                RhiError::ValidationError("texture view mip range overflows u32".into())
+            })?;
+        let layer_end = self
+            .base_array_layer
+            .checked_add(array_layer_count)
+            .ok_or_else(|| {
+                RhiError::ValidationError("texture view array layer range overflows u32".into())
+            })?;
+        if mip_end > desc.mip_levels {
+            return Err(RhiError::ValidationError(format!(
+                "texture view mip range {}..{} exceeds texture mip_levels {}",
+                self.base_mip_level, mip_end, desc.mip_levels
+            )));
+        }
+        if layer_end > desc.array_layers {
+            return Err(RhiError::ValidationError(format!(
+                "texture view array layer range {}..{} exceeds texture array_layers {}",
+                self.base_array_layer, layer_end, desc.array_layers
+            )));
+        }
+
+        let view_format = self.format.unwrap_or(desc.format);
+        if view_format.is_depth() || view_format.is_stencil() {
+            if self.aspects.contains(TextureAspectFlags::COLOR) {
+                return Err(RhiError::ValidationError(
+                    "depth/stencil texture view cannot include COLOR aspect".into(),
+                ));
+            }
+        } else if self
+            .aspects
+            .intersects(TextureAspectFlags::DEPTH | TextureAspectFlags::STENCIL)
+        {
+            return Err(RhiError::ValidationError(
+                "color texture view cannot include DEPTH/STENCIL aspects".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Returns true when the duplicated `texture` field matches the authoritative texture.
+    pub fn is_consistent_with(&self, texture: &Texture) -> bool {
+        &self.texture == texture
+    }
+
+    /// Bug №123: synchronize the duplicated `texture` field with the authoritative texture.
+    pub fn normalize(&mut self, texture: &Texture) {
+        self.texture = texture.clone();
+    }
+
+    /// Bug №123: returns a copy with the duplicated `texture` field synchronized.
+    pub fn normalized(mut self, texture: &Texture) -> Self {
+        self.normalize(texture);
+        self
+    }
+
+    /// Bug №123/#229: normalize then validate against the authoritative texture.
+    pub fn normalize_and_validate(&mut self, texture: &Texture) -> crate::error::RhiResult<()> {
+        self.normalize(texture);
+        self.validate(texture)
+    }
 }
 
 /// Texture view type
@@ -292,7 +571,11 @@ pub struct TextureView {
 }
 
 impl TextureView {
-    pub fn from_parts(texture: Texture, desc: TextureViewDesc) -> Self {
+    pub fn from_parts(texture: Texture, mut desc: TextureViewDesc) -> Self {
+        // Bug №123: `TextureViewDesc.texture` duplicates the view's texture. Keep
+        // the stored copy consistent with the authoritative `texture` argument so
+        // callers cannot observe two different textures for the same view.
+        desc.texture = texture.clone();
         Self {
             texture,
             desc,
@@ -300,9 +583,31 @@ impl TextureView {
         }
     }
 
+    /// Bug №123/#229: validated constructor for view creation paths.
+    pub fn try_from_parts(
+        texture: Texture,
+        mut desc: TextureViewDesc,
+    ) -> crate::error::RhiResult<Self> {
+        desc.normalize_and_validate(&texture)?;
+        Ok(Self {
+            texture,
+            desc,
+            backend: None,
+        })
+    }
+
+    /// Bug №123/#229: validate the view against its authoritative texture.
+    pub fn validate(&self) -> crate::error::RhiResult<()> {
+        self.desc.validate(&self.texture)
+    }
+
     /// Returns the native backend handle attached by the active backend, if any.
     pub(crate) fn backend(&self) -> Option<GpuResource> {
         self.backend
+    }
+
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
     }
 
     /// Attaches a native backend handle to this view.
@@ -355,4 +660,110 @@ pub enum TextureLayout {
     StencilReadOnlyOptimal,
     Preinitialized,
     PresentSrc,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        Format, SampleCount, SharingMode, TextureAspectFlags, TextureDimensions, TextureUsage,
+    };
+
+    fn valid_desc() -> TextureDesc {
+        TextureDesc {
+            width: 64,
+            height: 32,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            format: Format::RGBA8_UNORM,
+            usage: TextureUsage::SAMPLED,
+            sample_count: SampleCount::X1,
+            dimensions: TextureDimensions::D2,
+            sharing_mode: SharingMode::Exclusive,
+            queue_family_indices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mip_size_returns_zero_for_out_of_range_mip() {
+        // Bug №229: clamping silently hid the error; out-of-range must be explicit.
+        let tex = Texture::new(TextureDesc {
+            mip_levels: 3,
+            ..valid_desc()
+        });
+        assert_eq!(tex.mip_size(0), (64, 32, 1));
+        assert_eq!(tex.mip_size(1), (32, 16, 1));
+        assert_eq!(tex.mip_size(2), (16, 8, 1));
+        assert_eq!(tex.mip_size(3), (0, 0, 0));
+        assert_eq!(tex.mip_size(u32::MAX), (0, 0, 0));
+    }
+
+    #[test]
+    fn invalid_texture_desc_is_rejected() {
+        let mut desc = valid_desc();
+        desc.width = 0;
+        assert!(desc.validate().is_err());
+        assert!(!desc.is_valid());
+
+        let mut desc = valid_desc();
+        desc.mip_levels = 0;
+        assert!(desc.validate().is_err());
+
+        let mut desc = valid_desc();
+        desc.usage = TextureUsage::empty();
+        assert!(desc.validate().is_err());
+
+        let mut desc = valid_desc();
+        desc.mip_levels = 100;
+        assert!(desc.validate().is_err());
+    }
+
+    #[test]
+    fn try_new_rejects_invalid_desc() {
+        let mut desc = valid_desc();
+        desc.height = 0;
+        assert!(Texture::try_new(desc).is_err());
+    }
+
+    #[test]
+    fn texture_view_validate_rejects_out_of_range() {
+        let tex = Texture::new(TextureDesc {
+            mip_levels: 4,
+            array_layers: 2,
+            ..valid_desc()
+        });
+        let desc = TextureViewDesc {
+            texture: tex.clone(),
+            format: None,
+            view_type: TextureViewType::D2Array,
+            aspects: TextureAspectFlags::COLOR,
+            base_mip_level: 2,
+            mip_level_count: 4,
+            base_array_layer: 0,
+            array_layer_count: 1,
+        };
+        assert!(desc.validate(&tex).is_err());
+    }
+
+    #[test]
+    fn texture_view_validate_accepts_zero_as_remaining() {
+        // Bug №229: 0 means remaining mips/layers in Vulkan/D3D12 conventions.
+        let tex = Texture::new(TextureDesc {
+            mip_levels: 4,
+            array_layers: 2,
+            ..valid_desc()
+        });
+        let desc = TextureViewDesc {
+            texture: tex.clone(),
+            format: None,
+            view_type: TextureViewType::D2Array,
+            aspects: TextureAspectFlags::COLOR,
+            base_mip_level: 1,
+            mip_level_count: 0,
+            base_array_layer: 0,
+            array_layer_count: 0,
+        };
+        assert!(desc.validate(&tex).is_ok());
+    }
 }

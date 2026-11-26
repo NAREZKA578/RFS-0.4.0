@@ -1,26 +1,26 @@
 //! Direct3D 12 Descriptor Heaps
 //!
 //! The four descriptor heaps the graphics path (Баг№707) draws from, created
-//! once per device and handed out from a monotone allocator that reserves
-//! contiguous blocks. Shader-visible heaps (CBV/SRV/UAV and sampler) back the
-//! root descriptor tables; RTV and DSV stay CPU-only, exactly as the API
-//! demands: only CBV/SRV/UAV and sampler heaps may carry the shader-visible
-//! flag.
+//! once per device and handed out contiguous blocks. Shader-visible heaps
+//! (CBV/SRV/UAV and sampler) back the root descriptor tables; RTV and DSV stay
+//! CPU-only, exactly as the API demands: only CBV/SRV/UAV and sampler heaps may
+//! carry the shader-visible flag.
 //!
-//! Exhaustion is an honest refusal, not a silent wrap: the heaps are one big
-//! pool per kind with no growth, so a caller that needs more than the capacity
-//! gets a spoken error and not a corrupted descriptor index.
+//! Freed blocks are retained in per-kind free lists and reused for later
+//! contiguous allocations (best-fit, split + coalesce). Exhaustion remains an
+//! honest refusal, not a silent wrap: fixed-capacity pools do not grow.
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-    D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap, ID3D12Device,
+    ID3D12DescriptorHeap, ID3D12Device, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE,
 };
 
 use crate::error::{RhiError, RhiResult};
@@ -81,6 +81,13 @@ impl DescriptorKind {
 
 const KIND_COUNT: usize = 4;
 
+/// One free contiguous block inside a kind's fixed-capacity heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FreeBlock {
+    base: usize,
+    count: usize,
+}
+
 fn kind_index(kind: DescriptorKind) -> usize {
     match kind {
         DescriptorKind::CbvSrvUav => 0,
@@ -91,8 +98,9 @@ fn kind_index(kind: DescriptorKind) -> usize {
 }
 
 /// The four heaps plus the allocator that carves contiguous blocks from
-/// them. Created once per device, shared behind `&self` with atomic
-/// allocation counters so parallel callers never overlap.
+/// them. Created once per device. `used` is the fresh high-water mark; freed
+/// contiguous blocks live in `free_lists` for reuse. Atomic high-water updates
+/// plus a mutex on free lists keep parallel callers from overlapping blocks.
 pub(crate) struct DescriptorHeaps {
     heaps: [DxCom<ID3D12DescriptorHeap>; KIND_COUNT],
     /// Per-kind descriptor stride (`GetDescriptorHandleIncrementSize`), in
@@ -101,6 +109,7 @@ pub(crate) struct DescriptorHeaps {
     cpu_starts: [usize; KIND_COUNT],
     gpu_starts: [u64; KIND_COUNT],
     used: [AtomicUsize; KIND_COUNT],
+    free_lists: Mutex<[Vec<FreeBlock>; KIND_COUNT]>,
 }
 
 unsafe impl Send for DescriptorHeaps {}
@@ -134,13 +143,15 @@ impl DescriptorHeaps {
                 },
                 NodeMask: 0,
             };
-            let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }
-                .map_err(|e| {
-                    RhiError::DeviceCreationError(format!(
-                        "CreateDescriptorHeap ({}): {e}",
-                        kind.name()
-                    ))
-                })?;
+            let heap: ID3D12DescriptorHeap =
+                unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.map_err(
+                    |e| {
+                        RhiError::DeviceCreationError(format!(
+                            "CreateDescriptorHeap ({}): {e}",
+                            kind.name()
+                        ))
+                    },
+                )?;
             increments[index] =
                 unsafe { device.GetDescriptorHandleIncrementSize(kind.heap_type()) } as usize;
             cpu_starts[index] = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
@@ -165,17 +176,61 @@ impl DescriptorHeaps {
             cpu_starts,
             gpu_starts,
             used,
+            free_lists: Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]),
         })
     }
 
     /// Reserve `count` consecutive descriptors and return the base index.
-    /// An empty allocation is valid: it returns the current high-water mark
-    /// and consumes none of the pool.
+    /// Freed contiguous blocks are preferred (best-fit); a partially used free
+    /// block is split. An empty allocation is valid and consumes nothing.
     pub(crate) fn alloc(&self, kind: DescriptorKind, count: usize) -> RhiResult<usize> {
         let slot = kind_index(kind);
         let capacity = kind.capacity();
+        if count == 0 {
+            return Ok(self.used[slot].load(Ordering::Acquire));
+        }
+
+        // Try reclaimed space first. Keep fresh `used` monotonic; `free` only
+        // pushes blocks, never moves the high-water mark, so a fresh block can
+        // never collide with a reclaimed block.
+        {
+            let mut lists = self.free_lists.lock().unwrap();
+            let list = &mut lists[slot];
+            let mut best: Option<usize> = None;
+            for (i, block) in list.iter().enumerate() {
+                if block.count >= count {
+                    let better = match best {
+                        None => true,
+                        Some(j) => list[j].count > block.count,
+                    };
+                    if better {
+                        best = Some(i);
+                    }
+                    if block.count == count {
+                        break;
+                    }
+                }
+            }
+            if let Some(i) = best {
+                let block = list.swap_remove(i);
+                if block.count > count {
+                    list.push(FreeBlock {
+                        base: block.base + count,
+                        count: block.count - count,
+                    });
+                }
+                return Ok(block.base);
+            }
+        }
+
         let taken = self.used[slot].fetch_add(count, Ordering::AcqRel);
-        let total = taken + count;
+        let Some(total) = taken.checked_add(count) else {
+            self.used[slot].fetch_sub(count, Ordering::AcqRel);
+            return Err(RhiError::BackendError(format!(
+                "the {} descriptor heap is exhausted: allocation count overflow",
+                kind.name()
+            )));
+        };
         if total > capacity {
             // Roll back so a refused allocation does not eat the pool for the
             // next caller: the failure is observable and repeatable.
@@ -194,11 +249,38 @@ impl DescriptorHeaps {
 
     /// Gives `count` descriptors back unspent: a creation transaction whose
     /// later steps failed rewinds the slots it reserved but never filled,
-    /// so a refusal does not permanently eat the pool.
-    pub(crate) fn rewind(&self, kind: DescriptorKind, count: usize) {
+    /// so a refusal does not permanently eat the pool. Equivalent to `free`.
+    pub(crate) fn rewind(&self, kind: DescriptorKind, base: usize, count: usize) {
+        self.free(kind, base, count);
+    }
+
+    /// Return a contiguous block for reuse. `base` is the index returned by
+    /// `alloc`; `count` must match. Adjacent free blocks are coalesced.
+    pub(crate) fn free(&self, kind: DescriptorKind, base: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
         let slot = kind_index(kind);
-        let before = self.used[slot].fetch_sub(count, Ordering::AcqRel);
-        debug_assert!(before >= count, "rewound past the pool's zero line");
+        let capacity = kind.capacity();
+        debug_assert!(base.checked_add(count).is_some_and(|end| end <= capacity));
+        let mut lists = self.free_lists.lock().unwrap();
+        let list = &mut lists[slot];
+        list.push(FreeBlock { base, count });
+        list.sort_by_key(|block| block.base);
+
+        // Merge contiguous/adjacent ranges so freed churn doesn't fragment
+        // into tiny unusable pieces.
+        let mut merged: Vec<FreeBlock> = Vec::with_capacity(list.len());
+        for block in list.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.base + last.count == block.base {
+                    last.count += block.count;
+                    continue;
+                }
+            }
+            merged.push(block);
+        }
+        *list = merged;
     }
 
     /// The CPU descriptor address for one slot in a kind's pool.
@@ -276,8 +358,7 @@ mod descriptor_heap_contract {
         let second = heaps.alloc(DescriptorKind::CbvSrvUav, 32).unwrap();
         assert_eq!(first, 0, "the first block starts at the pool base");
         assert_eq!(
-            second,
-            64,
+            second, 64,
             "the next block starts exactly after the previous one"
         );
         // The address arithmetic agrees with the indices: slot 64 of the
@@ -357,6 +438,42 @@ mod descriptor_heap_contract {
         );
     }
 
+    /// Freed blocks are reused, split for smaller requests, and coalesced
+    /// with adjacent free space so churn doesn't fragment the fixed heap.
+    #[test]
+    fn freed_blocks_are_reused_split_and_coalesced() {
+        let heaps = fresh_pool().unwrap();
+        let kind = DescriptorKind::CbvSrvUav;
+        let a = heaps.alloc(kind, 4).unwrap();
+        let b = heaps.alloc(kind, 4).unwrap();
+        let c = heaps.alloc(kind, 4).unwrap();
+        assert_eq!((a, b, c), (0, 4, 8));
+
+        heaps.free(kind, a, 4);
+        heaps.free(kind, b, 4);
+        // [0..8) is one free block after coalescing; an 8-wide request reuses it.
+        assert_eq!(heaps.alloc(kind, 8).unwrap(), a);
+        heaps.free(kind, a, 8);
+
+        // Best-fit + split: a smaller request takes the start of the free block,
+        // leaving contiguous tail space for a later request.
+        assert_eq!(heaps.alloc(kind, 3).unwrap(), a);
+        assert_eq!(heaps.alloc(kind, 5).unwrap(), a + 3);
+        // `c` is still live; the reused blocks did not overlap it.
+        assert_eq!(heaps.cpu(kind, c).ptr, heaps.cpu(kind, 8).ptr);
+    }
+
+    /// `rewind` returns a just-claimed slot so a failed creation transaction
+    /// doesn't permanently eat a fixed-capacity heap.
+    #[test]
+    fn rewind_returns_slot_for_reuse() {
+        let heaps = fresh_pool().unwrap();
+        let kind = DescriptorKind::Rtv;
+        let base = heaps.alloc(kind, 2).unwrap();
+        heaps.rewind(kind, base, 2);
+        assert_eq!(heaps.alloc(kind, 2).unwrap(), base);
+    }
+
     /// An empty allocation costs nothing: the mark stays, and the first
     /// real allocation starts at the same place free blocks started.
     #[test]
@@ -369,4 +486,3 @@ mod descriptor_heap_contract {
         assert_eq!(first, 0, "the first real block starts at the base");
     }
 }
-

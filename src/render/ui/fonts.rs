@@ -34,11 +34,11 @@
 
 use std::collections::HashMap;
 
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
 use crate::rhi::ui::bitmap_font::CELL as BITMAP_CELL;
 use crate::rhi::ui::renderer::UiRenderer;
 use crate::rhi::ui::text::{UiFont, UiGlyph};
 use crate::rhi::ui::{UiError, UiResult};
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont};
 
 /// Registered name of the body face (Inter Regular).
 pub const FONT_REGULAR: &str = "rfs";
@@ -67,8 +67,10 @@ const CELL_PAD: u32 = 4;
 /// The path matches the client's other embedded assets: the binaries live
 /// under `Tool/client_tests/assets/` and are `include_bytes!`-ed from the
 /// source tree, so a fresh clone needs the files present.
-const REGULAR_TTF: &[u8] = include_bytes!("../../../Tool/client_tests/assets/fonts/Inter-Regular.ttf");
-const HEADING_TTF: &[u8] = include_bytes!("../../../Tool/client_tests/assets/fonts/Inter-Medium.ttf");
+const REGULAR_TTF: &[u8] =
+    include_bytes!("../../../Tool/client_tests/assets/fonts/Inter-Regular.ttf");
+const HEADING_TTF: &[u8] =
+    include_bytes!("../../../Tool/client_tests/assets/fonts/Inter-Medium.ttf");
 
 /// The codepoints the real faces cover: everything the client's own UI
 /// strings and a Russian server's announcements can put in them — ASCII,
@@ -76,7 +78,9 @@ const HEADING_TTF: &[u8] = include_bytes!("../../../Tool/client_tests/assets/fon
 fn charset() -> Vec<char> {
     let mut out: Vec<char> = (0x20u32..=0x7E).filter_map(char::from_u32).collect();
     out.extend((0x0410u32..=0x044F).filter_map(char::from_u32));
-    out.extend(['\u{0401}', '\u{0451}', '\u{2014}', '\u{2026}', '\u{00AB}', '\u{00BB}']);
+    out.extend([
+        '\u{0401}', '\u{0451}', '\u{2014}', '\u{2026}', '\u{00AB}', '\u{00BB}',
+    ]);
     out
 }
 
@@ -119,8 +123,8 @@ impl TtfFace {
         atlas: &mut [u8],
         atlas_width: u32,
     ) -> Result<Self, FontError> {
-        let font = FontVec::try_from_vec(bytes.to_vec())
-            .map_err(|e| FontError(format!("{name}: {e}")))?;
+        let font =
+            FontVec::try_from_vec(bytes.to_vec()).map_err(|e| FontError(format!("{name}: {e}")))?;
         let scale = PxScale::from(NATURAL_SIZE);
         let scaled = font.as_scaled(scale);
         let ascent = scaled.ascent();
@@ -128,7 +132,9 @@ impl TtfFace {
         // reach); the UiFont contract wants the positive distance.
         let descent = -scaled.descent();
         if !ascent.is_finite() || !descent.is_finite() || ascent <= 0.0 || descent < 0.0 {
-            return Err(FontError(format!("{name}: unusable line metrics ({ascent}, {descent})")));
+            return Err(FontError(format!(
+                "{name}: unusable line metrics ({ascent}, {descent})"
+            )));
         }
 
         let charset = charset();
@@ -153,7 +159,11 @@ impl TtfFace {
                 // still moves the pen — same arrangement as the placeholder.
                 cells.insert(
                     ch,
-                    GlyphCell { rect: [0.0; 4], offset: [0.0; 2], advance },
+                    GlyphCell {
+                        rect: [0.0; 4],
+                        offset: [0.0; 2],
+                        advance,
+                    },
                 );
                 continue;
             };
@@ -178,19 +188,20 @@ impl TtfFace {
             cells.insert(
                 ch,
                 GlyphCell {
-                    rect: [
-                        ox as f32,
-                        oy as f32,
-                        (ox + w) as f32,
-                        (oy + h) as f32,
-                    ],
+                    rect: [ox as f32, oy as f32, (ox + w) as f32, (oy + h) as f32],
                     offset: [bounds.min.x, -bounds.min.y],
                     advance,
                 },
             );
         }
 
-        Ok(Self { font, scale, ascent, descent, cells })
+        Ok(Self {
+            font,
+            scale,
+            ascent,
+            descent,
+            cells,
+        })
     }
 }
 
@@ -295,7 +306,13 @@ impl UiFonts {
             atlas_width,
         )?;
 
-        Ok(Self { regular, heading, atlas, atlas_width, atlas_height })
+        Ok(Self {
+            regular,
+            heading,
+            atlas,
+            atlas_width,
+            atlas_height,
+        })
     }
 
     /// Installs every face the client ships.
@@ -337,7 +354,10 @@ mod tests {
     }
 
     fn style(size: f32) -> UiTextStyle {
-        UiTextStyle { size, ..Default::default() }
+        UiTextStyle {
+            size,
+            ..Default::default()
+        }
     }
 
     /// Every byte of the placeholder's rows in the shared atlas, read back
@@ -358,7 +378,12 @@ mod tests {
     }
 
     fn has_ink(fonts: &UiFonts, rect: [f32; 4]) -> bool {
-        let (x0, y0, x1, y1) = (rect[0] as usize, rect[1] as usize, rect[2] as usize, rect[3] as usize);
+        let (x0, y0, x1, y1) = (
+            rect[0] as usize,
+            rect[1] as usize,
+            rect[2] as usize,
+            rect[3] as usize,
+        );
         for y in y0..y1 {
             for x in x0..x1 {
                 if fonts.atlas[y * fonts.atlas_width as usize + x] > 0 {
@@ -391,7 +416,10 @@ mod tests {
                     panic!("{name} must cover {ch:?}: the UI and Russian server text need it")
                 });
                 assert!(cell.advance > 0.0, "{name} {ch:?}: no advance");
-                assert!(has_ink(&fonts, cell.rect), "{name} {ch:?}: a covered glyph with no ink");
+                assert!(
+                    has_ink(&fonts, cell.rect),
+                    "{name} {ch:?}: a covered glyph with no ink"
+                );
             }
         }
     }
@@ -488,7 +516,10 @@ mod tests {
         assert!(fonts.atlas_height > placeholder.atlas_height());
         // The faces' bottom rows must land inside the image.
         let last = (fonts.atlas_height - 1) as usize;
-        assert_eq!(fonts.atlas.len(), fonts.atlas_width as usize * fonts.atlas_height as usize);
+        assert_eq!(
+            fonts.atlas.len(),
+            fonts.atlas_width as usize * fonts.atlas_height as usize
+        );
         let _ = last;
     }
 }

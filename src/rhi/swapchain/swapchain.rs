@@ -77,13 +77,24 @@ pub struct SwapChainDesc {
 }
 
 /// Swap chain image
+///
+/// Bug №262: in this RHI stub type these are CPU-only handles with no GPU
+/// backing (`has_gpu_backing() == false`). Real presentation images are owned by
+/// `rhi::present::Swapchain` and exposed to render passes through
+/// `RenderContext` presentation fields.
 pub struct SwapChainImage {
     pub texture: Texture,
     pub view: TextureView,
     pub index: u32,
 }
 
-/// Swap chain
+/// CPU-only swapchain stub.
+///
+/// Bug №262: this type exists for non-presenting/headless plumbing and does not
+/// create GPU-backed swapchain images. `ensure_images()`/`acquire_next_image()`
+/// produce CPU-only `Texture`/`TextureView` handles; GPU-backed presentation uses
+/// `rhi::present::Swapchain`. Do not treat `SwapChainImage` resources as bindable
+/// GPU attachments.
 pub struct SwapChain {
     desc: SwapChainDesc,
     images: Vec<SwapChainImage>,
@@ -111,6 +122,13 @@ impl SwapChain {
         self.current_image_index
     }
 
+    /// Populate stub images for this CPU-only swapchain type.
+    ///
+    /// Bug №262: this is an RHI stub, not a GPU-backed presentation swapchain.
+    /// It intentionally creates CPU-side `Texture`/`TextureView` handles without
+    /// a `Device` because the real presentation path uses
+    /// `rhi::present::Swapchain`. Do not treat these as GPU-backed resources;
+    /// `has_gpu_backing()` is false by construction.
     fn ensure_images(&mut self) {
         if !self.images.is_empty() {
             return;
@@ -137,6 +155,11 @@ impl SwapChain {
 
     /// Acquires the next swap chain image in round-robin order.
     pub fn acquire_next_image(&mut self) -> RhiResult<u32> {
+        if !self.desc.is_valid() {
+            return Err(RhiError::ValidationError(
+                "SwapChainDesc is invalid (width/height/buffer_count must be > 0)".into(),
+            ));
+        }
         self.ensure_images();
         if self.images.is_empty() {
             // Should be unreachable because a default surface produces at

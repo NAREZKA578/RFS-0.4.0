@@ -30,7 +30,10 @@ pub struct BloomEffect {
 
 impl BloomEffect {
     pub fn new(config: BloomConfig) -> Self {
-        Self { config, enabled: true }
+        Self {
+            config,
+            enabled: true,
+        }
     }
 
     pub fn config(&self) -> &BloomConfig {

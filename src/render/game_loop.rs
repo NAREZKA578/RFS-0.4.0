@@ -23,9 +23,9 @@ use glam::{EulerRot, Quat, Vec3};
 
 use super::camera::controller::CameraKey;
 use super::camera::{Camera, CameraController, PerspectiveCamera};
+use super::materials::WaterMaterial;
 use super::meshes::loader::MeshLoader;
 use super::meshes::Mesh;
-use super::materials::WaterMaterial;
 use super::scene::components::{CameraComponent, MaterialComponent, MeshComponent};
 use super::scene::entity::Entity;
 use super::scene::{Scene, Transform};
@@ -58,8 +58,14 @@ pub fn camera_start() -> Vec3 {
 /// the near/far planes cannot drift apart between the controller and the
 /// scene mirror.
 pub fn mirror_camera(position: Vec3, yaw: f32, pitch: f32, aspect: f32) -> PerspectiveCamera {
-    PerspectiveCamera::new(position, CAMERA_FOV, aspect.clamp(0.1, 10.0), CAMERA_NEAR, CAMERA_FAR)
-        .with_rotation(Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0))
+    PerspectiveCamera::new(
+        position,
+        CAMERA_FOV,
+        aspect.clamp(0.1, 10.0),
+        CAMERA_NEAR,
+        CAMERA_FAR,
+    )
+    .with_rotation(Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0))
 }
 
 // -------------------------------------------------------------------- fit
@@ -100,7 +106,11 @@ pub fn model_fit(mesh: &Mesh, target_size: f32) -> ModelFit {
     // A degenerate AABB (all vertices in one spot, or a zero-sized mesh) must
     // not divide by zero: it fits at scale 1 instead of NaN-poisoning the
     // model matrix, which would make the object vanish.
-    let scale = if extent > 1e-6 { target_size / extent } else { 1.0 };
+    let scale = if extent > 1e-6 {
+        target_size / extent
+    } else {
+        1.0
+    };
 
     ModelFit { center, scale }
 }
@@ -459,12 +469,8 @@ mod tests {
 
     #[test]
     fn the_mirror_carries_the_controller_camera_into_the_scene() {
-        let mut controller = CameraController::new(Box::new(mirror_camera(
-            camera_start(),
-            0.0,
-            0.0,
-            1.6,
-        )));
+        let mut controller =
+            CameraController::new(Box::new(mirror_camera(camera_start(), 0.0, 0.0, 1.6)));
         // Walk forward for one second: `move_speed` defaults to 5, the yaw is
         // 0, so the camera flies along its forward axis (+Z at rotation
         // identity). This is the position the scene must show afterwards.
@@ -472,8 +478,7 @@ mod tests {
         controller.update_with_mode(Duration::from_secs_f32(1.0));
         let expected_position = controller.camera().position();
         assert!(
-            expected_position
-                .abs_diff_eq(Vec3::new(0.0, 2.5, -1.0), 1e-5),
+            expected_position.abs_diff_eq(Vec3::new(0.0, 2.5, -1.0), 1e-5),
             "the walk must move the controller's own camera, got {:?}",
             expected_position
         );
@@ -497,7 +502,10 @@ mod tests {
             .and_then(|e| e.get_component::<CameraComponent>())
             .expect("the camera component must survive the mirror");
         assert!(
-            component.camera.position().abs_diff_eq(expected_position, 1e-5),
+            component
+                .camera
+                .position()
+                .abs_diff_eq(expected_position, 1e-5),
             "the scene camera must be where the controller flew, got {:?}",
             component.camera.position()
         );

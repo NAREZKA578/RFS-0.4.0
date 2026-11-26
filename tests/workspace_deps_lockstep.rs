@@ -56,7 +56,11 @@ fn version_of(spec: &str) -> String {
     for part in body.split(',') {
         let part = part.trim();
         if let Some(rest) = part.strip_prefix("version") {
-            return rest.trim_start_matches('=').trim().trim_matches('"').to_string();
+            return rest
+                .trim_start_matches('=')
+                .trim()
+                .trim_matches('"')
+                .to_string();
         }
     }
     panic!("a workspace dependency without a version: {packed}");
@@ -66,9 +70,11 @@ fn version_of(spec: &str) -> String {
 fn the_two_workspace_dependency_lists_stay_in_lockstep() {
     let root = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("the root manifest is readable");
-    let server =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/server_src/Cargo.toml"))
-            .expect("the server manifest is readable");
+    let server = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/server_src/Cargo.toml"
+    ))
+    .expect("the server manifest is readable");
 
     let client = workspace_dependencies_table(&root);
     let server = workspace_dependencies_table(&server);

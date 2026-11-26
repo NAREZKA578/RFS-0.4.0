@@ -29,7 +29,7 @@ use rfs_client::render::Renderer;
 use rhi::{RhiConfig, RhiError, RhiResult};
 use winit::raw_window_handle::HasWindowHandle;
 
-const SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/geometry.spv");
+const SHADER: &[u8] = include_bytes!("../assets/shaders/geometry.spv");
 const DISTANCE: f32 = 9.0;
 const TURN_SECONDS: f32 = 24.0;
 
@@ -53,7 +53,8 @@ fn run() -> RhiResult<()> {
     // only lives on the window handle, and the display handle carries nothing.
     let window_handle = window
         .window_handle()
-        .map_err(|e| RhiError::BackendError(format!("window handle: {e}")))?;    let (hwnd, hinstance) = match window_handle.as_raw() {
+        .map_err(|e| RhiError::BackendError(format!("window handle: {e}")))?;
+    let (hwnd, hinstance) = match window_handle.as_raw() {
         winit::raw_window_handle::RawWindowHandle::Win32(win32) => (
             win32.hwnd.get() as u64,
             win32.hinstance.map(|h| h.get() as u64).ok_or_else(|| {
@@ -75,12 +76,7 @@ fn run() -> RhiResult<()> {
         },
     )?;
     let size = window.inner_size();
-    renderer.attach_presentation(
-        hinstance,
-        hwnd,
-        size.width.max(1),
-        size.height.max(1),
-    )?;
+    renderer.attach_presentation(hinstance, hwnd, size.width.max(1), size.height.max(1))?;
 
     // The swapchain chose the format, so the pass has to be built for it.
     let Some(format) = renderer.presentation_format() else {
@@ -97,9 +93,9 @@ fn run() -> RhiResult<()> {
     let mut scene = Scene::new("two ships");
     for (name, x) in [("port", -2.5), ("starboard", 2.5)] {
         let mut entity = Entity::new(name);
-        entity.add_component(
-            rfs_client::render::scene::Transform::with_position(Vec3::new(x, 0.0, 0.0)),
-        );
+        entity.add_component(rfs_client::render::scene::Transform::with_position(
+            Vec3::new(x, 0.0, 0.0),
+        ));
         entity.add_component(MeshComponent::new(mesh.clone()));
         scene.add_entity(entity);
     }
@@ -122,12 +118,7 @@ fn run() -> RhiResult<()> {
         built.skipped.len()
     );
 
-    let (pass, state) = GeometryPass::create(
-        renderer.device(),
-        built.items,
-        format,
-        SHADER,
-    )?;
+    let (pass, state) = GeometryPass::create(renderer.device(), built.items, format, SHADER)?;
     renderer.render_graph_mut().add_pass(RenderPassNode {
         name: "geometry".into(),
         pass: Box::new(pass),
@@ -145,87 +136,69 @@ fn run() -> RhiResult<()> {
 
     // The event loop returns an error on some platforms; the cube example
     // ignores it too, and the frame limit is how a run is ended on purpose.
-    let _ = event_loop
-        .run(move |event, control_flow| {
-            control_flow.set_control_flow(winit::event_loop::ControlFlow::Poll);
+    let _ = event_loop.run(move |event, control_flow| {
+        control_flow.set_control_flow(winit::event_loop::ControlFlow::Poll);
 
-            match event {
-                winit::event::Event::WindowEvent { event, .. } => match event {
-                    winit::event::WindowEvent::CloseRequested => control_flow.exit(),
-                    winit::event::WindowEvent::KeyboardInput { event, .. }
-                        if event.logical_key
-                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
-                    {
-                        control_flow.exit()
-                    }
-                    winit::event::WindowEvent::Resized(size) => {
-                        renderer.resize(size.width.max(1), size.height.max(1));
-                    }
-                    winit::event::WindowEvent::ScaleFactorChanged { .. } => {
-                        let size = window.inner_size();
-                        renderer.resize(size.width.max(1), size.height.max(1));
-                    }
-                    _ => {}
-                },
-                winit::event::Event::AboutToWait => {
-                    let extent = renderer.presentation_extent();
-                    if extent.width != 0 && extent.height != 0 {
-                        // The ships sail. The scene owns their positions, so this
-                        // is the scene's business, not the pass's: the render
-                        // layer only has to notice that the transforms moved.
-                        let angle = (start.elapsed().as_secs_f32() / TURN_SECONDS)
-                            * std::f32::consts::TAU;
-                        let sway = (angle.sin()) * 1.5;
-                        for (index, entity) in scene.entities_mut().iter_mut().enumerate() {
-                            let side = if index == 0 { -1.0 } else { 1.0 };
-                            if let Some(transform) = entity.transform_mut() {
-                                transform.set_position(Vec3::new(
-                                    side * 2.5,
-                                    sway * 0.3,
-                                    sway,
-                                ));
-                            }
-                        }
-                        // And the pass picks the new transforms up.
-                        let moved = GeometryPass::update_models(&state, &scene);
-                        debug_assert!(moved > 0, "the scene's transforms did not reach the pass");
-
-                        let view = glam::Mat4::look_at_rh(
-                            glam::Vec3::new(
-                                DISTANCE * angle.sin(),
-                                3.0,
-                                DISTANCE * angle.cos(),
-                            ),
-                            glam::Vec3::ZERO,
-                            glam::Vec3::Y,
-                        );
-                        let aspect = extent.width as f32 / extent.height as f32;
-                        let projection = glam::Mat4::perspective_rh(
-                            std::f32::consts::FRAC_PI_4,
-                            aspect,
-                            0.1,
-                            100.0,
-                        );
-                        if GeometryPass::update_uniforms(
-                            &state,
-                            renderer.device(),
-                            view,
-                            projection,
-                        ) {
-                            renderer.render_frame(&mut scene);
-                        }
-                    }
-
-                    frames_done += 1;
-                    if let Some(limit) = frame_limit {
-                        if frames_done >= limit {
-                            control_flow.exit();
-                        }
-                    }
+        match event {
+            winit::event::Event::WindowEvent { event, .. } => match event {
+                winit::event::WindowEvent::CloseRequested => control_flow.exit(),
+                winit::event::WindowEvent::KeyboardInput { event, .. }
+                    if event.logical_key
+                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
+                {
+                    control_flow.exit()
+                }
+                winit::event::WindowEvent::Resized(size) => {
+                    renderer.resize(size.width.max(1), size.height.max(1));
+                }
+                winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                    let size = window.inner_size();
+                    renderer.resize(size.width.max(1), size.height.max(1));
                 }
                 _ => {}
+            },
+            winit::event::Event::AboutToWait => {
+                let extent = renderer.presentation_extent();
+                if extent.width != 0 && extent.height != 0 {
+                    // The ships sail. The scene owns their positions, so this
+                    // is the scene's business, not the pass's: the render
+                    // layer only has to notice that the transforms moved.
+                    let angle =
+                        (start.elapsed().as_secs_f32() / TURN_SECONDS) * std::f32::consts::TAU;
+                    let sway = (angle.sin()) * 1.5;
+                    for (index, entity) in scene.entities_mut().iter_mut().enumerate() {
+                        let side = if index == 0 { -1.0 } else { 1.0 };
+                        if let Some(transform) = entity.transform_mut() {
+                            transform.set_position(Vec3::new(side * 2.5, sway * 0.3, sway));
+                        }
+                    }
+                    // And the pass picks the new transforms up.
+                    let moved = GeometryPass::update_models(&state, &scene);
+                    debug_assert!(moved > 0, "the scene's transforms did not reach the pass");
+
+                    let view = glam::Mat4::look_at_rh(
+                        glam::Vec3::new(DISTANCE * angle.sin(), 3.0, DISTANCE * angle.cos()),
+                        glam::Vec3::ZERO,
+                        glam::Vec3::Y,
+                    );
+                    let aspect = extent.width as f32 / extent.height as f32;
+                    let projection =
+                        glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, aspect, 0.1, 100.0);
+                    if GeometryPass::update_uniforms(&state, renderer.device(), view, projection) {
+                        renderer.render_frame(&mut scene);
+                    }
+                }
+
+                frames_done += 1;
+                if let Some(limit) = frame_limit {
+                    if frames_done >= limit {
+                        control_flow.exit();
+                    }
+                }
             }
-        });
+            _ => {}
+        }
+    });
 
     Ok(())
 }

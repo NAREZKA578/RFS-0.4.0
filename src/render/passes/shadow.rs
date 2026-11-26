@@ -46,7 +46,7 @@ use crate::rhi::{
 /// refuse a filtering sampler over one (№683).
 pub const SHADOW_FORMAT: crate::rhi::Format = crate::rhi::Format::D32_SFLOAT;
 
-/// The uniform block, matching `shadow.wgsl`:
+/// The uniform block, matching the canonical shadow shader source in `assets/shaders/`:
 /// `mat4 light_space_matrix` + `mat4 model` = 128 bytes.
 const UNIFORM_SIZE: u64 = 16 * 4 * 2;
 
@@ -54,6 +54,10 @@ const UNIFORM_SIZE: u64 = 16 * 4 * 2;
 pub const SHADOW_MAP_RESOURCE: &str = "shadow_map";
 
 /// Shadow map configuration.
+///
+/// Bug #129: this is the shadow-pass config consumed by [`ShadowPass`]. A
+/// separate `ShadowConfig` exists in [`crate::render::lighting::shadows`] for the
+/// lighting module with different fields; the two are not interchangeable.
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
     /// The size of the shadow map, in pixels.
@@ -119,12 +123,7 @@ impl Default for ShadowConfig {
 /// would push the resolution where it is needed least.
 pub fn light_view_projection(light_position: Vec3, target: Vec3, distance: f32) -> Mat4 {
     let view = Mat4::look_at_rh(light_position, target, Vec3::Y);
-    let projection = Mat4::perspective_rh(
-        std::f32::consts::FRAC_PI_2,
-        1.0,
-        0.1,
-        distance.max(1.0),
-    );
+    let projection = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1, distance.max(1.0));
     projection * view
 }
 
@@ -168,7 +167,8 @@ pub fn cascade_matrices(
     // found in the clip space and not in the view space. Getting this wrong
     // puts the slice's far end in the wrong place, and the shadows in the
     // slice do not line up with the geometry.
-    let depth_in_clip = |d: f32| (far + near) / (far - near) - (2.0 * far * near) / ((far - near) * d);
+    let depth_in_clip =
+        |d: f32| (far + near) / (far - near) - (2.0 * far * near) / ((far - near) * d);
 
     let mut matrices = Vec::new();
     let mut slice_near = near;
@@ -203,14 +203,8 @@ pub fn cascade_matrices(
         // front of it.
         let eye = centre - direction * (radius * 2.0 + 1.0);
         let light_view = Mat4::look_at_rh(eye, centre, up);
-        let light_projection = Mat4::orthographic_rh(
-            -radius,
-            radius,
-            -radius,
-            radius,
-            0.1,
-            radius * 4.0 + 2.0,
-        );
+        let light_projection =
+            Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.1, radius * 4.0 + 2.0);
         matrices.push(light_projection * light_view);
         slice_near = slice_far;
     }
@@ -240,6 +234,8 @@ pub struct ShadowPassState {
     /// The light's matrix per cascade, kept so the per-item uniforms can be
     /// refreshed without the caller passing them again.
     pub light_view_projections: Vec<Mat4>,
+    /// Bug #813: reusable per-frame command buffer.
+    command_scratch: Vec<Command>,
 }
 
 /// Shared handle to the pass state.
@@ -260,10 +256,7 @@ impl ShadowPass {
     pub fn new() -> Self {
         let mut base = BaseRenderPass::new("shadow");
         base.add_output(SHADOW_MAP_RESOURCE);
-        Self {
-            base,
-            state: None,
-        }
+        Self { base, state: None }
     }
 
     /// Build a pass around a new shared state and return both.
@@ -323,9 +316,7 @@ impl ShadowPass {
                         | crate::rhi::TextureUsage::TRANSFER_SRC,
                     1,
                 )
-                .map_err(|e| {
-                    RhiError::BackendError(format!("the shadow map texture: {e}"))
-                })?;
+                .map_err(|e| RhiError::BackendError(format!("the shadow map texture: {e}")))?;
             let shadow_view = device
                 .create_texture_view(
                     &shadow_map,
@@ -475,7 +466,8 @@ impl ShadowPass {
         // The depth test and the depth write: the shadow map is the depth.
         desc.depth_stencil_state = Some(DepthStencilState::enabled());
 
-        let pipeline = device.create_gpu_graphics_pipeline(&desc, &render_pass, &[&descriptor_layout])?;
+        let pipeline =
+            device.create_gpu_graphics_pipeline(&desc, &render_pass, &[&descriptor_layout])?;
         if !pipeline.has_gpu_backing() {
             return Err(RhiError::BackendError(
                 "the shadow graphics pipeline was not created on the device".into(),
@@ -494,6 +486,7 @@ impl ShadowPass {
             framebuffers,
             config: config.clone(),
             light_view_projections: vec![Mat4::IDENTITY; cascade_count],
+            command_scratch: Vec::new(),
         }))
     }
 
@@ -501,12 +494,99 @@ impl ShadowPass {
     ///
     /// One per cascade. A consumer picks the cascade the fragment falls into.
     pub fn shadow_maps(state: &SharedState) -> Vec<crate::rhi::Texture> {
-        state.lock().ok().map(|s| s.shadow_maps.clone()).unwrap_or_default()
+        state
+            .lock()
+            .ok()
+            .map(|s| s.shadow_maps.clone())
+            .unwrap_or_default()
     }
 
     /// The first cascade's map, for a consumer that has only one shadow.
     pub fn shadow_map(state: &SharedState) -> Option<crate::rhi::Texture> {
         state.lock().ok()?.shadow_maps.first().cloned()
+    }
+
+    /// The shadow map views, one per cascade, for descriptor binding.
+    ///
+    /// Bug #851/#854: clear API for mirror/forward/other consumers.
+    pub fn shadow_views(state: &SharedState) -> Vec<crate::rhi::TextureView> {
+        state
+            .lock()
+            .ok()
+            .map(|s| s.shadow_views.clone())
+            .unwrap_or_default()
+    }
+
+    /// The first cascade's view, for a consumer that has only one shadow.
+    pub fn shadow_view(state: &SharedState) -> Option<crate::rhi::TextureView> {
+        state.lock().ok()?.shadow_views.first().cloned()
+    }
+
+    /// Number of cascades currently produced by this shadow pass.
+    pub fn cascade_count(state: &SharedState) -> usize {
+        state.lock().ok().map(|s| s.shadow_maps.len()).unwrap_or(0)
+    }
+
+    /// The light-space matrices per cascade, matching `shadow_views`/`shadow_maps` order.
+    pub fn light_view_projections(state: &SharedState) -> Vec<Mat4> {
+        state
+            .lock()
+            .ok()
+            .map(|s| s.light_view_projections.clone())
+            .unwrap_or_default()
+    }
+
+    fn publish_shadow_resource(
+        resource: &mut GraphResource,
+        texture: &crate::rhi::Texture,
+        view: &crate::rhi::TextureView,
+    ) {
+        resource.texture = Some(texture.clone());
+        resource.view = Some(view.clone());
+        let desc = texture.desc();
+        resource.width = desc.width;
+        resource.height = desc.height;
+        resource.format = desc.format;
+    }
+
+    fn publish_shadow_resources(
+        state: &ShadowPassState,
+        resources: &mut HashMap<String, GraphResource>,
+    ) {
+        if let (Some(texture), Some(view)) = (state.shadow_maps.first(), state.shadow_views.first())
+        {
+            if let Some(resource) = resources.get_mut(SHADOW_MAP_RESOURCE) {
+                Self::publish_shadow_resource(resource, texture, view);
+            }
+        }
+        for (index, (texture, view)) in state
+            .shadow_maps
+            .iter()
+            .zip(state.shadow_views.iter())
+            .enumerate()
+        {
+            let names = [
+                format!("shadow_map_{index}"),
+                format!("shadow_map_cascade_{index}"),
+                format!("shadow_cascade_{index}"),
+            ];
+            for name in names {
+                let resource = resources.entry(name.clone()).or_insert_with(|| {
+                    // Bug #851: pass-owned per-cascade shadow resource. Insert catalog metadata
+                    // so graph consumers can auto-wire multi-cascade shadows; graph must not create/resize it.
+                    let desc = texture.desc();
+                    GraphResource::new_texture(
+                        name.clone(),
+                        desc.width,
+                        desc.height,
+                        desc.format,
+                        crate::render::graph::types::ResourceUsage::DepthStencil
+                            | crate::render::graph::types::ResourceUsage::Sampled,
+                    )
+                });
+                Self::publish_shadow_resource(resource, texture, view);
+            }
+        }
     }
 
     /// The light's matrices, one per cascade, and the per-item uniforms.
@@ -577,11 +657,7 @@ impl ShadowPass {
     ///
     /// The same bridge the geometry pass uses: the items know which entity
     /// they came from, and the entity's transform is the model matrix.
-    pub fn update_models(
-        state: &SharedState,
-        device: &crate::rhi::Device,
-        scene: &Scene,
-    ) -> usize {
+    pub fn update_models(state: &SharedState, device: &crate::rhi::Device, scene: &Scene) -> usize {
         let Ok(mut state) = state.lock() else {
             return 0;
         };
@@ -634,13 +710,23 @@ impl RenderPass for ShadowPass {
         &mut self,
         _device: &crate::rhi::Device,
         _context: &RenderContext,
-        _resources: &mut HashMap<String, GraphResource>,
+        resources: &mut HashMap<String, GraphResource>,
     ) {
         // Everything the pass needs was built with the device in `create`:
         // the map, the view, the framebuffer, the pipeline and the per-item
-        // uniforms. There is nothing to build here, and nothing to look up —
-        // the shadow map is not a graph resource, because its size is the
-        // light's, not the screen's.
+        // uniforms.
+        //
+        // Bug №851/#854: publish shadow maps into graph resources so declared
+        // shadow outputs are wired to real producer data. The first cascade is
+        // exposed as the canonical `shadow_map`; additional cascades are
+        // published to per-cascade resource names when present.
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let Ok(state) = state.lock() else {
+            return;
+        };
+        Self::publish_shadow_resources(&state, resources);
     }
 
     fn execute(
@@ -656,7 +742,7 @@ impl RenderPass for ShadowPass {
         let Some(state) = self.state.as_ref() else {
             return PassOutcome::skipped("the pass has no state");
         };
-        let Ok(state) = state.lock() else {
+        let Ok(mut state) = state.lock() else {
             return PassOutcome::skipped("the state lock is poisoned");
         };
         if state.framebuffers.is_empty() {
@@ -665,8 +751,9 @@ impl RenderPass for ShadowPass {
 
         let resolution = state.config.resolution;
         let device = context.device().clone();
-        let mut commands: Vec<Command> =
-            Vec::with_capacity(state.framebuffers.len() * (8 + state.items.len() * 4));
+        let mut commands = std::mem::take(&mut state.command_scratch);
+        commands.clear();
+        commands.reserve(state.framebuffers.len() * (8 + state.items.len() * 4));
 
         // The scene is drawn once into each cascade's map.
         //
@@ -675,90 +762,110 @@ impl RenderPass for ShadowPass {
         // rewrite is a host write and the draw that follows it is recorded
         // after it, so the order is the right one.
         for (cascade, framebuffer) in state.framebuffers.iter().enumerate() {
-            Self::upload_cascade_uniforms(&state, device.as_ref(), cascade);
+            let uniforms_ok = Self::upload_cascade_uniforms(&state, device.as_ref(), cascade);
+            if !uniforms_ok {
+                crate::warn!(
+                    "shadow",
+                    "cascade {cascade}: uniform upload failed; clearing cascade to far depth and skipping draws"
+                );
+            }
 
-        commands.push(Command::BeginRenderPass(
-            crate::rhi::command::pass::render::RenderPassBeginInfo {
-                render_pass: state.render_pass.clone(),
+            commands.push(Command::BeginRenderPass(
+                crate::rhi::command::pass::render::RenderPassBeginInfo {
+                    render_pass: state.render_pass.clone(),
                     framebuffer: framebuffer.clone(),
-                render_area: Rect2D {
+                    render_area: Rect2D {
+                        offset: Offset2D { x: 0, y: 0 },
+                        extent: crate::rhi::Extent2D {
+                            width: resolution,
+                            height: resolution,
+                        },
+                    },
+                    // The far plane: a fragment that was not drawn has to be
+                    // "nothing is in front of it", or the whole map is a wall.
+                    clear_values: vec![crate::rhi::ClearValue::depth_stencil(1.0, 0)],
+                },
+            ));
+            if uniforms_ok {
+                commands.push(Command::SetViewport(crate::rhi::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: resolution as f32,
+                    height: resolution as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }));
+                commands.push(Command::SetScissor(Rect2D {
                     offset: Offset2D { x: 0, y: 0 },
                     extent: crate::rhi::Extent2D {
                         width: resolution,
                         height: resolution,
                     },
-                },
-                // The far plane: a fragment that was not drawn has to be
-                // "nothing is in front of it", or the whole map is a wall.
-                clear_values: vec![crate::rhi::ClearValue::depth_stencil(1.0, 0)],
-            },
-        ));
-        commands.push(Command::SetViewport(crate::rhi::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: resolution as f32,
-            height: resolution as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }));
-        commands.push(Command::SetScissor(Rect2D {
-            offset: Offset2D { x: 0, y: 0 },
-            extent: crate::rhi::Extent2D {
-                width: resolution,
-                height: resolution,
-            },
-        }));
-        commands.push(Command::BindGraphicsPipeline(state.pipeline.clone()));
+                }));
+                commands.push(Command::BindGraphicsPipeline(state.pipeline.clone()));
 
-        for (index, item) in state.items.iter().enumerate() {
-            let Some(descriptor_set) = state.descriptor_sets.get(index) else {
+                for (index, item) in state.items.iter().enumerate() {
+                    let Some(descriptor_set) = state.descriptor_sets.get(index) else {
+                        crate::error!(
+                            "shadow",
+                            "no descriptor set for item {:?}: the pass has {} sets for {} items",
+                            item.name,
+                            state.descriptor_sets.len(),
+                            state.items.len()
+                        );
+                        continue;
+                    };
+                    commands.push(Command::BindDescriptorSets {
+                        pipeline: state.pipeline.clone(),
+                        first_set: 0,
+                        sets: vec![descriptor_set.clone()],
+                    });
+                    commands.push(Command::BindVertexBuffers {
+                        first_binding: 0,
+                        buffers: vec![((*item.vertex_buffer).clone(), 0)],
+                    });
+                    commands.push(Command::BindIndexBuffer {
+                        buffer: (*item.index_buffer).clone(),
+                        offset: 0,
+                        index_type: match item.index_type {
+                            crate::render::meshes::IndexType::U16 => crate::rhi::IndexType::U16,
+                            crate::render::meshes::IndexType::U32 => crate::rhi::IndexType::U32,
+                            crate::render::meshes::IndexType::U8 => {
+                                crate::warn!(
+                                    "shadow",
+                                    "{}: 8-bit indices are not supported",
+                                    item.name
+                                );
+                                continue;
+                            }
+                        },
+                    });
+                    commands.push(Command::DrawIndexed {
+                        index_count: item.index_count,
+                        instance_count: 1,
+                        first_index: 0,
+                        vertex_offset: 0,
+                        first_instance: 0,
+                    });
+                }
+            }
+
+            commands.push(Command::EndRenderPass);
+        }
+
+        let mut record_failed = false;
+        for command in commands.drain(..) {
+            if !record_failed && !encoder.record(command) {
                 crate::error!(
                     "shadow",
-                    "no descriptor set for item {:?}: the pass has {} sets for {} items",
-                    item.name,
-                    state.descriptor_sets.len(),
-                    state.items.len()
+                    "a command was rejected: the encoder is not recording"
                 );
-                continue;
-            };
-            commands.push(Command::BindDescriptorSets {
-                pipeline: state.pipeline.clone(),
-                first_set: 0,
-                sets: vec![descriptor_set.clone()],
-            });
-            commands.push(Command::BindVertexBuffers {
-                first_binding: 0,
-                buffers: vec![((*item.vertex_buffer).clone(), 0)],
-            });
-            commands.push(Command::BindIndexBuffer {
-                buffer: (*item.index_buffer).clone(),
-                offset: 0,
-                index_type: match item.index_type {
-                    crate::render::meshes::IndexType::U16 => crate::rhi::IndexType::U16,
-                    crate::render::meshes::IndexType::U32 => crate::rhi::IndexType::U32,
-                    crate::render::meshes::IndexType::U8 => {
-                        crate::warn!("shadow", "{}: 8-bit indices are not supported", item.name);
-                        continue;
-                    }
-                },
-            });
-            commands.push(Command::DrawIndexed {
-                index_count: item.index_count,
-                instance_count: 1,
-                first_index: 0,
-                vertex_offset: 0,
-                first_instance: 0,
-            });
-        }
-
-        commands.push(Command::EndRenderPass);
-        }
-
-        for command in commands {
-            if !encoder.record(command) {
-                crate::error!("shadow", "a command was rejected: the encoder is not recording");
-                return PassOutcome::skipped("the encoder rejected a command");
+                record_failed = true;
             }
+        }
+        state.command_scratch = commands;
+        if record_failed {
+            return PassOutcome::skipped("the encoder rejected a command");
         }
         PassOutcome::recorded()
     }

@@ -5,15 +5,16 @@
 //! stderr *per frame*. These tests pin the two properties that fix that —
 //! repeat suppression, and a level that actually silences output.
 
-use rfs_client::render::diagnostics::{
-    repeat_count, report, reset, set_min_severity, Severity,
-};
+use rfs_client::render::diagnostics::{repeat_count, report, reset, set_min_severity, Severity};
 
 /// These share one process-wide map, so they must not run concurrently.
 fn serial<T>(f: impl FnOnce() -> T) -> T {
     use std::sync::{Mutex, MutexGuard, OnceLock};
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let guard: MutexGuard<()> = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+    let guard: MutexGuard<()> = LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     reset();
     set_min_severity(Severity::Warn);
     let out = f();

@@ -109,13 +109,12 @@ fn blend_presets_exist() {
     let disabled = ColorBlendState::disabled(2);
     assert_eq!(disabled.attachments.len(), 2);
     assert!(disabled.attachments.iter().all(|a| !a.blend_enable));
-    assert!(disabled
-        .attachments
-        .iter()
-        .all(|a| a.color_write_mask.contains(ColorComponentFlags::R)
-            && a.color_write_mask.contains(ColorComponentFlags::G)
-            && a.color_write_mask.contains(ColorComponentFlags::B)
-            && a.color_write_mask.contains(ColorComponentFlags::A)));
+    assert!(disabled.attachments.iter().all(|a| a
+        .color_write_mask
+        .contains(ColorComponentFlags::R)
+        && a.color_write_mask.contains(ColorComponentFlags::G)
+        && a.color_write_mask.contains(ColorComponentFlags::B)
+        && a.color_write_mask.contains(ColorComponentFlags::A)));
 
     let alpha = ColorBlendState::alpha();
     assert!(!alpha.attachments.is_empty());
@@ -172,7 +171,9 @@ fn compute_pipeline_helpers() {
         entry_point: "main".into(),
     };
 
-    let pipeline = ComputePipeline::new(ComputePipelineDesc { shader: stage.clone() });
+    let pipeline = ComputePipeline::new(ComputePipelineDesc {
+        shader: stage.clone(),
+    });
     assert!(pipeline.desc().is_valid());
     assert_eq!(pipeline.shader_stage().stage, ShaderStage::COMPUTE);
 

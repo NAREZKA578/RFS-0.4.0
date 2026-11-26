@@ -32,9 +32,9 @@ use rfs_client::RhiResult;
 use rhi::RhiConfig;
 use winit::raw_window_handle::HasWindowHandle;
 
-/// Compiled from `Tool/client_tests/assets/shaders/geometry.wgsl` by
+/// Compiled from `assets/shaders/geometry.wgsl` by
 /// `cargo test -p client_tests --test compile_shaders -- --ignored`.
-const SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/geometry.spv");
+const SHADER: &[u8] = include_bytes!("../assets/shaders/geometry.spv");
 
 /// How far the camera sits from the cube, and how long a turn takes.
 const DISTANCE: f32 = 3.2;
@@ -88,12 +88,7 @@ fn run() -> RhiResult<()> {
         },
     )?;
     let size = window.inner_size();
-    renderer.attach_presentation(
-        hinstance,
-        hwnd,
-        size.width.max(1),
-        size.height.max(1),
-    )?;
+    renderer.attach_presentation(hinstance, hwnd, size.width.max(1), size.height.max(1))?;
 
     // Bug #645: `attach_presentation` is the only path that creates the first
     // swapchain, so it is where the typed presentation views have to be

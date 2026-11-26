@@ -799,7 +799,10 @@ mod tests {
 
         // Exactly at the threshold is below it: the predicate is strict `>`.
         node.current_level = CRITICAL_FILL_RATIO * node.max_capacity;
-        assert!(!node.is_critical(), "exactly at the critical ratio is below it");
+        assert!(
+            !node.is_critical(),
+            "exactly at the critical ratio is below it"
+        );
         assert!(!node.is_flooded());
 
         node.current_level = 70.0;
@@ -807,7 +810,10 @@ mod tests {
         assert!(!node.is_flooded(), "seventy percent is not flooded");
 
         node.current_level = FLOODED_FILL_RATIO * node.max_capacity;
-        assert!(!node.is_flooded(), "exactly at the flood ratio is still below it");
+        assert!(
+            !node.is_flooded(),
+            "exactly at the flood ratio is still below it"
+        );
 
         node.current_level = FLOODED_FILL_RATIO * node.max_capacity + 0.01;
         assert!(node.is_flooded(), "past the named ratio it is flooded");

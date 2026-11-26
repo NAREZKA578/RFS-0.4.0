@@ -22,7 +22,7 @@ use rhi::core::device::DeviceDesc;
 use rhi::types::{Extent2D, Features};
 use rhi::RhiConfig;
 
-const SHADER: &[u8] = include_bytes!("../assets/shaders/cluster.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/cluster.spv");
 const SCREEN: u32 = 256;
 
 fn open_device() -> Arc<rhi::Device> {
@@ -37,7 +37,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -134,7 +137,10 @@ fn the_light_lands_in_the_clusters_near_it() {
             count_bytes[cluster * 4 + 2],
             count_bytes[cluster * 4 + 3],
         ]);
-        assert!(count <= 1, "cluster {cluster} holds {count} lights, and there is one");
+        assert!(
+            count <= 1,
+            "cluster {cluster} holds {count} lights, and there is one"
+        );
         if count == 1 {
             filled += 1;
             // The light's index is 0 — it is the only light there is.

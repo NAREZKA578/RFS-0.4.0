@@ -142,7 +142,10 @@ mod tests {
         c.start_capture(3);
         assert!(c.advance_frame());
         assert!(c.advance_frame());
-        assert!(!c.advance_frame(), "the third frame must exhaust the budget");
+        assert!(
+            !c.advance_frame(),
+            "the third frame must exhaust the budget"
+        );
         assert!(!c.is_capturing);
         assert_eq!(c.frames_captured(), 3);
     }

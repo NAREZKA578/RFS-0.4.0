@@ -1,4 +1,4 @@
-﻿//! Direct3D 12 Device Resource
+//! Direct3D 12 Device Resource
 //!
 //! Implementation of `BackendResource` over a real `ID3D12Device`, its direct
 //! command queue, one fence, and — since the M1 skeleton (Баг№705) — one direct
@@ -21,85 +21,70 @@ use crate::command::pass::render::{
 };
 use crate::error::{RhiError, RhiResult};
 use crate::resource::{Buffer, BufferDesc, GpuResource, Texture, TextureDesc, TextureView};
-use crate::types::{ClearValue, Extent2D, Format, GraphicsApi, IndexType, Offset2D, Rect2D,
-    TextureDimensions, TextureUsage};
+use crate::types::{
+    ClearValue, Extent2D, Format, GraphicsApi, IndexType, Offset2D, Rect2D, TextureDimensions,
+    TextureUsage,
+};
 
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D::{D3D10_NAME_UNDEFINED, D3D_PRIMITIVE_TOPOLOGY, ID3DBlob};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DReflect;
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D10_NAME_UNDEFINED, D3D_PRIMITIVE_TOPOLOGY};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_SHADER_DESC, D3D11_SIGNATURE_PARAMETER_DESC, ID3D11ShaderReflection,
+    ID3D11ShaderReflection, D3D11_SHADER_DESC, D3D11_SIGNATURE_PARAMETER_DESC,
 };
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO,
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D_ROOT_SIGNATURE_VERSION_1_0,
-    D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COLOR_WRITE_ENABLE_ALL,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-    D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
-    D3D12_CULL_MODE_NONE,
-    D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCILOP_DESC,
-    D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DEPTH_WRITE_MASK_ZERO,
-    D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+    D3D12SerializeRootSignature, ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
+    ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
+    ID3D12RootSignature, D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO,
+    D3D12_CACHED_PIPELINE_STATE, D3D12_COLOR_WRITE_ENABLE_ALL, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_COMPARISON_FUNC_ALWAYS, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+    D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CULL_MODE_NONE,
+    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DEPTH_STENCILOP_DESC, D3D12_DEPTH_STENCIL_DESC,
+    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC_0, D3D12_DEPTH_WRITE_MASK_ALL,
+    D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
     D3D12_DESCRIPTOR_RANGE_TYPE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-    D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
-    D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
-    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, D3D12_INPUT_ELEMENT_DESC,
-    D3D12_INPUT_LAYOUT_DESC, D3D12_LOGIC_OP_NOOP,
-    D3D12_MEMORY_POOL_UNKNOWN, D3D12_PIPELINE_STATE_FLAG_NONE,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RASTERIZER_DESC,
-    D3D12_RENDER_TARGET_BLEND_DESC, D3D12_RENDER_TARGET_VIEW_DESC,
-    D3D12_RENDER_TARGET_VIEW_DESC_0, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
+    D3D12_DSV_DIMENSION_TEXTURE1D, D3D12_DSV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DSV_FLAG_NONE, D3D12_FILL_MODE_SOLID,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+    D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
+    D3D12_LOGIC_OP_NOOP, D3D12_MEMORY_POOL_UNKNOWN, D3D12_PIPELINE_STATE_FLAG_NONE,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_BLEND_DESC,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RENDER_TARGET_VIEW_DESC_0, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER,
-    D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
-    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_DESCRIPTOR_TABLE,
-    D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-    D3D12_SAMPLER_DESC,
-    D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SHADER_VISIBILITY_ALL,
-    D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEX2D_RTV, D3D12_TEX2D_ARRAY_DSV,
-    D3D12_TEX2DMS_ARRAY_SRV, D3D12_TEX2DMS_DSV, D3D12_TEX2DMS_RTV, D3D12_TEX2DMS_SRV,
-    D3D12_TEX3D_RTV, D3D12_TEX1D_RTV, D3D12_TEX1D_ARRAY_DSV, D3D12_TEX2D_ARRAY_RTV,
-    D3D12_TEX2D_SRV, D3D12_TEX2D_DSV, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_TRANSITION_BARRIER,
+    D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_RTV_DIMENSION_TEXTURE1D,
+    D3D12_RTV_DIMENSION_TEXTURE1DARRAY, D3D12_RTV_DIMENSION_TEXTURE2D,
+    D3D12_RTV_DIMENSION_TEXTURE2DARRAY, D3D12_RTV_DIMENSION_TEXTURE2DMS,
+    D3D12_RTV_DIMENSION_TEXTURE3D, D3D12_SAMPLER_DESC, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SHADER_VISIBILITY_ALL, D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
+    D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_STREAM_OUTPUT_DESC, D3D12_SUBRESOURCE_FOOTPRINT,
+    D3D12_TEX1D_ARRAY_DSV, D3D12_TEX1D_ARRAY_RTV, D3D12_TEX1D_ARRAY_SRV, D3D12_TEX1D_DSV,
+    D3D12_TEX1D_RTV, D3D12_TEX1D_SRV, D3D12_TEX2DMS_ARRAY_SRV, D3D12_TEX2DMS_DSV,
+    D3D12_TEX2DMS_RTV, D3D12_TEX2DMS_SRV, D3D12_TEX2D_ARRAY_DSV, D3D12_TEX2D_ARRAY_RTV,
+    D3D12_TEX2D_ARRAY_SRV, D3D12_TEX2D_DSV, D3D12_TEX2D_RTV, D3D12_TEX2D_SRV, D3D12_TEX3D_RTV,
+    D3D12_TEX3D_SRV, D3D12_TEXCUBE_ARRAY_SRV, D3D12_TEXCUBE_SRV, D3D12_TEXTURE_COPY_LOCATION,
     D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
     D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
-    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-    D3D12SerializeRootSignature,
-    D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC_0,
-    D3D12_DSV_DIMENSION_TEXTURE2D,
-    D3D12_DSV_FLAG_NONE, D3D12_TEX1D_SRV, D3D12_TEX1D_ARRAY_SRV,
-    D3D12_TEX2D_ARRAY_SRV, D3D12_TEX3D_SRV, D3D12_TEXCUBE_SRV, D3D12_TEXCUBE_ARRAY_SRV,
-    D3D12_RTV_DIMENSION_TEXTURE1D, D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
-    D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
-    D3D12_RTV_DIMENSION_TEXTURE2DMS, D3D12_RTV_DIMENSION_TEXTURE3D,
-    D3D12_DSV_DIMENSION_TEXTURE1D, D3D12_DSV_DIMENSION_TEXTURE1DARRAY,
-    D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
-    D3D12_TEX1D_ARRAY_RTV, D3D12_TEX1D_DSV, D3D12_STREAM_OUTPUT_DESC,
-    D3D12_CACHED_PIPELINE_STATE,
-    D3D12_SRV_DIMENSION_TEXTURE1D,
-    D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2D,
-    D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DMS,
-    D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURE3D,
-    D3D12_SRV_DIMENSION_TEXTURECUBE, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
-    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue,
-    ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState,
-    ID3D12Resource, ID3D12RootSignature,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D_ROOT_SIGNATURE_VERSION_1_0,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
-};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::convert;
 
@@ -454,7 +439,10 @@ impl LayoutEntry {
 
     /// The offset of one declared binding, `None` when the write addresses a
     /// binding the layout has no entry for.
-    pub(crate) fn binding_offset(&self, binding: u32) -> Option<(D3D12_DESCRIPTOR_RANGE_TYPE, u32)> {
+    pub(crate) fn binding_offset(
+        &self,
+        binding: u32,
+    ) -> Option<(D3D12_DESCRIPTOR_RANGE_TYPE, u32)> {
         let mut running: u32 = 0;
         for declared in &self.bindings {
             if declared.binding == binding {
@@ -564,16 +552,12 @@ impl D3D12Device {
                 .0
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .map_err(|e| {
-                    RhiError::DeviceCreationError(format!(
-                        "CreateCommandAllocator: {e}"
-                    ))
+                    RhiError::DeviceCreationError(format!("CreateCommandAllocator: {e}"))
                 })?;
             let command_list: ID3D12GraphicsCommandList = device
                 .0
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-                .map_err(|e| {
-                    RhiError::DeviceCreationError(format!("CreateCommandList: {e}"))
-                })?;
+                .map_err(|e| RhiError::DeviceCreationError(format!("CreateCommandList: {e}")))?;
             command_list.Close().map_err(|e| {
                 RhiError::DeviceCreationError(format!("initial command list Close: {e}"))
             })?; // so the first Reset is legal
@@ -626,7 +610,10 @@ impl D3D12Device {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: D3D12_RESOURCE_FLAG_NONE,
         }
@@ -649,17 +636,12 @@ impl D3D12Device {
         let format = match convert::typeless_base(desc.format) {
             Some(typeless) => typeless,
             None => convert::dxgi_format(desc.format).ok_or_else(|| {
-                RhiError::TextureCreationError(format!(
-                    "no D3D12 format for {:?}",
-                    desc.format
-                ))
+                RhiError::TextureCreationError(format!("no D3D12 format for {:?}", desc.format))
             })?,
         };
         let dimension = match desc.dimensions {
             TextureDimensions::D1 => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-            TextureDimensions::D2 | TextureDimensions::Cube => {
-                D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            }
+            TextureDimensions::D2 | TextureDimensions::Cube => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             TextureDimensions::D3 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
         };
         let height = match desc.dimensions {
@@ -712,16 +694,14 @@ impl D3D12Device {
         let mut out: Option<ID3D12Resource> = None;
         let desc = Self::buffer_desc(bytes);
         unsafe {
-            self.device
-                .0
-                .CreateCommittedResource(
-                    &props,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    state,
-                    None,
-                    &mut out,
-                )
+            self.device.0.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                state,
+                None,
+                &mut out,
+            )
         }
         .map_err(|e| {
             RhiError::BackendError(format!(
@@ -730,15 +710,13 @@ impl D3D12Device {
                 bytes
             ))
         })?;
-        out.ok_or_else(|| {
-            RhiError::BackendError("the D3D12 staging buffer was not created".into())
-        })
+        out.ok_or_else(|| RhiError::BackendError("the D3D12 staging buffer was not created".into()))
     }
 
     /// The sequential submit path: reset the one allocator and command list,
     /// record the caller's list, close, execute on the direct queue and wait
-    /// on the fence. Strictly sequential by the M1/M2 plan (TODO.md —
-    /// Баг№706): every call owns the whole list from reset to completion,
+    /// on the fence. Strictly sequential by the M1/M2 plan (Баг№706):
+    /// every call owns the whole list from reset to completion,
     /// and `submit_commands` (M2) rides the same path — a recorded command
     /// list and a copy are the same shape here until a frame ring (Vulkan
     /// №282's shape) replaces the waits.
@@ -747,9 +725,10 @@ impl D3D12Device {
         record: impl FnOnce(&ID3D12GraphicsCommandList) -> RhiResult<()>,
     ) -> RhiResult<()> {
         unsafe {
-            self.allocator.0.Reset().map_err(|e| {
-                RhiError::BackendError(format!("command allocator Reset: {e}"))
-            })?;
+            self.allocator
+                .0
+                .Reset()
+                .map_err(|e| RhiError::BackendError(format!("command allocator Reset: {e}")))?;
             self.command_list
                 .0
                 .Reset(&self.allocator.0, None)
@@ -813,9 +792,29 @@ impl D3D12Device {
         before: D3D12_RESOURCE_STATES,
         after: D3D12_RESOURCE_STATES,
     ) {
+        self.transition_subresource(
+            list,
+            resource,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            before,
+            after,
+        );
+    }
+
+    /// A transition barrier from `before` to `after` on one subresource, or on
+    /// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`. D3D12 requires `StateBefore`
+    /// to match the subresource's current state exactly.
+    pub(crate) fn transition_subresource(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        resource: &ID3D12Resource,
+        subresource: u32,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+    ) {
         let inner = D3D12_RESOURCE_TRANSITION_BARRIER {
             pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
-            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            Subresource: subresource,
             StateBefore: before,
             StateAfter: after,
         };
@@ -884,6 +883,19 @@ impl D3D12Device {
     /// same order the D3D11 backend uses.
     pub(crate) fn subresource_index(desc: &TextureDesc, mip_level: u32, array_layer: u32) -> u32 {
         mip_level + array_layer * desc.mip_levels
+    }
+
+    /// Subresource index including plane slice (depth=0, stencil=1 for D3D12).
+    /// For color/single-plane formats, `plane` is 0.
+    pub(crate) fn subresource_index_with_plane(
+        desc: &TextureDesc,
+        mip_level: u32,
+        array_layer: u32,
+        plane: u32,
+    ) -> u32 {
+        mip_level
+            + array_layer * desc.mip_levels
+            + plane * desc.mip_levels * desc.array_layers.max(1)
     }
 
     /// The row pitch D3D12 demands inside staging buffers: every row is a
@@ -1157,8 +1169,10 @@ impl D3D12Device {
                     "root signature serialization returned no blob".into(),
                 )
             })?;
-            let bytes =
-                std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer() as *const u8,
+                blob.GetBufferSize(),
+            );
             let signature: ID3D12RootSignature = self
                 .device
                 .0
@@ -1171,10 +1185,7 @@ impl D3D12Device {
     }
 
     /// The D3D12 sampler descriptor of one tracked sampler description.
-    pub(crate) fn sampler_desc(
-        &self,
-        desc: &crate::resource::SamplerDesc,
-    ) -> D3D12_SAMPLER_DESC {
+    pub(crate) fn sampler_desc(&self, desc: &crate::resource::SamplerDesc) -> D3D12_SAMPLER_DESC {
         D3D12_SAMPLER_DESC {
             Filter: if desc.compare_enable {
                 convert::d3d_comparison_filter(desc.min_filter, desc.mag_filter, desc.mipmap_mode)
@@ -1196,10 +1207,7 @@ impl D3D12Device {
     /// The SRV descriptor of one tracked view: the format comes from the
     /// depth pairing when the resource is typeless, the dimension from the
     /// resource tree with the view's window on top.
-    pub(crate) fn srv_desc(
-        &self,
-        view: &ViewEntry,
-    ) -> RhiResult<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    pub(crate) fn srv_desc(&self, view: &ViewEntry) -> RhiResult<D3D12_SHADER_RESOURCE_VIEW_DESC> {
         let format = view.srv_format().ok_or_else(|| {
             RhiError::BackendError(format!(
                 "the view format {:?} has no D3D12 SRV form",
@@ -1590,13 +1598,11 @@ impl D3D12Device {
         let mut elements = Vec::new();
         for parameter in 0..shader_desc.InputParameters {
             let mut param = D3D11_SIGNATURE_PARAMETER_DESC::default();
-            unsafe { reflector.GetInputParameterDesc(parameter, &mut param) }.map_err(
-                |e| {
-                    RhiError::PipelineCreationError(format!(
-                        "vertex shader input parameter {parameter}: {e}"
-                    ))
-                },
-            )?;
+            unsafe { reflector.GetInputParameterDesc(parameter, &mut param) }.map_err(|e| {
+                RhiError::PipelineCreationError(format!(
+                    "vertex shader input parameter {parameter}: {e}"
+                ))
+            })?;
             // System-value inputs (SV_VertexID and friends) sit in the
             // signature without consuming a vertex-buffer attribute: they
             // must not swallow a real attribute's location (SV_VertexID
@@ -1633,8 +1639,10 @@ impl D3D12Device {
                         attribute.location, attribute.binding
                     ))
                 })?;
-            let instance =
-                matches!(slot.input_rate, crate::pipeline::graphics::VertexInputRate::Instance);
+            let instance = matches!(
+                slot.input_rate,
+                crate::pipeline::graphics::VertexInputRate::Instance
+            );
             elements.push(D3D12_INPUT_ELEMENT_DESC {
                 SemanticName: param.SemanticName,
                 SemanticIndex: param.SemanticIndex,
@@ -1667,10 +1675,14 @@ impl BackendResource for D3D12Device {
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> RhiResult<Buffer> {
-        if !desc.is_valid() {
-            return Err(RhiError::BufferCreationError(
-                "the buffer description is invalid".into(),
-            ));
+        desc.validate().map_err(|e| {
+            RhiError::BufferCreationError(format!("invalid buffer description: {e}"))
+        })?;
+        if desc.size > u32::MAX as u64 {
+            return Err(RhiError::BufferCreationError(format!(
+                "D3D12 buffer size {} exceeds u32::MAX; view descriptors use 32-bit sizes",
+                desc.size
+            )));
         }
         let host_visible = desc.is_host_mappable();
         let (heap, initial_state) = if host_visible {
@@ -1680,20 +1692,30 @@ impl BackendResource for D3D12Device {
         } else {
             (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)
         };
+        // Bug #978: D3D12 constant-buffer views require SizeInBytes to be a
+        // multiple of D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT (256).
+        // Small UNIFORM buffers (e.g. 16-byte uniform blocks) must therefore
+        // allocate aligned storage; shader reads still see the logical bytes
+        // first, trailing bytes are uninitialized padding never read by valid
+        // shaders. The RHI Buffer keeps its logical size; BufferEntry.size
+        // tracks actual allocation for backend range checks.
+        let allocation_size = if desc.usage.contains(crate::types::BufferUsage::UNIFORM) {
+            u64::from(Self::cbv_view_size(desc.size.max(1)))
+        } else {
+            desc.size
+        };
         let props = Self::heap_properties(heap);
-        let d3d_desc = Self::buffer_desc(desc.size);
+        let d3d_desc = Self::buffer_desc(allocation_size);
         let mut buffer: Option<ID3D12Resource> = None;
         unsafe {
-            self.device
-                .0
-                .CreateCommittedResource(
-                    &props,
-                    D3D12_HEAP_FLAG_NONE,
-                    &d3d_desc,
-                    initial_state,
-                    None,
-                    &mut buffer,
-                )
+            self.device.0.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &d3d_desc,
+                initial_state,
+                None,
+                &mut buffer,
+            )
         }
         .map_err(|e| {
             RhiError::BufferCreationError(format!(
@@ -1709,16 +1731,15 @@ impl BackendResource for D3D12Device {
             // D3D12 upload-heap buffers stay mapped for their whole life
             // (the API allows it and the pointer stays valid), so host
             // writes go straight in.
-            unsafe { buffer.Map(0, None, Some(&mut mapped)) }.map_err(|e| {
-                RhiError::BufferCreationError(format!("upload buffer Map: {e}"))
-            })?;
+            unsafe { buffer.Map(0, None, Some(&mut mapped)) }
+                .map_err(|e| RhiError::BufferCreationError(format!("upload buffer Map: {e}")))?;
         }
         let handle = self.next_handle();
         self.handles.lock().unwrap().insert(
             handle,
             D3DObject::Buffer(BufferEntry {
                 resource: DxCom(buffer),
-                size: desc.size,
+                size: allocation_size,
                 upload_heap: host_visible,
                 mapped,
                 home_state: initial_state,
@@ -1728,7 +1749,12 @@ impl BackendResource for D3D12Device {
         out.set_backend(GpuResource {
             handle,
             memory: 0,
+            memory_offset: 0,
+            alloc_size: allocation_size,
+            memory_type_index: 0,
             mapped: mapped as usize,
+            slot: 0,
+            generation: 0,
         });
         Ok(out)
     }
@@ -1757,11 +1783,7 @@ impl BackendResource for D3D12Device {
                 ));
             }
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    entry.mapped as *mut u8,
-                    data.len(),
-                );
+                std::ptr::copy_nonoverlapping(data.as_ptr(), entry.mapped as *mut u8, data.len());
             }
             return Ok(());
         }
@@ -1769,14 +1791,10 @@ impl BackendResource for D3D12Device {
         let staging = self.staging_buffer(data.len() as u64, true)?;
         unsafe {
             let mut ptr = std::ptr::null_mut();
-            staging.Map(0, None, Some(&mut ptr)).map_err(|e| {
-                RhiError::BackendError(format!("staging buffer Map: {e}"))
-            })?;
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                ptr as *mut u8,
-                data.len(),
-            );
+            staging
+                .Map(0, None, Some(&mut ptr))
+                .map_err(|e| RhiError::BackendError(format!("staging buffer Map: {e}")))?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
             staging.Unmap(0, None);
         }
         let dst = entry.resource.clone();
@@ -1825,6 +1843,24 @@ impl BackendResource for D3D12Device {
             )));
         }
         let entry = self.buffer_entry(gpu.handle)?;
+        if entry.upload_heap {
+            // Bug #977: UPLOAD heap buffers stay in GENERIC_READ; transition to
+            // COPY_SOURCE/COMMON is invalid. Read directly from persistent map.
+            if entry.mapped.is_null() {
+                return Err(RhiError::InternalError(
+                    "the upload-heap buffer lost its persistent mapping".into(),
+                ));
+            }
+            let mut out = vec![0u8; size as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (entry.mapped as *const u8).add(offset as usize),
+                    out.as_mut_ptr(),
+                    size as usize,
+                );
+            }
+            return Ok(out);
+        }
         let staging = self.staging_buffer(size, false)?;
         let src = entry.resource.clone();
         self.submit_sequential(|list| {
@@ -1851,25 +1887,17 @@ impl BackendResource for D3D12Device {
         let mut out = vec![0u8; size as usize];
         unsafe {
             let mut ptr = std::ptr::null_mut();
-            staging.Map(0, None, Some(&mut ptr)).map_err(|e| {
-                RhiError::BackendError(format!("download staging Map: {e}"))
-            })?;
-            std::ptr::copy_nonoverlapping(
-                ptr as *const u8,
-                out.as_mut_ptr(),
-                size as usize,
-            );
+            staging
+                .Map(0, None, Some(&mut ptr))
+                .map_err(|e| RhiError::BackendError(format!("download staging Map: {e}")))?;
+            std::ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), size as usize);
             staging.Unmap(0, None);
         }
         Ok(out)
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> RhiResult<Texture> {
-        if !desc.is_valid() {
-            return Err(RhiError::TextureCreationError(
-                "the texture description is invalid".into(),
-            ));
-        }
+        desc.validate()?;
         if desc.depth > 1 && desc.array_layers > 1 {
             return Err(RhiError::TextureCreationError(
                 "D3D12 supports 3D textures or texture arrays, not both at once".into(),
@@ -1879,16 +1907,14 @@ impl BackendResource for D3D12Device {
         let props = Self::heap_properties(D3D12_HEAP_TYPE_DEFAULT);
         let mut texture: Option<ID3D12Resource> = None;
         unsafe {
-            self.device
-                .0
-                .CreateCommittedResource(
-                    &props,
-                    D3D12_HEAP_FLAG_NONE,
-                    &d3d_desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut texture,
-                )
+            self.device.0.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &d3d_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            )
         }
         .map_err(|e| {
             RhiError::TextureCreationError(format!("CreateCommittedResource texture: {e}"))
@@ -1906,7 +1932,16 @@ impl BackendResource for D3D12Device {
             }),
         );
         let mut out = Texture::from_desc(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
@@ -1916,6 +1951,7 @@ impl BackendResource for D3D12Device {
             .ok_or_else(|| RhiError::BackendError("the texture has no GPU backing".into()))?;
         let entry = self.texture_entry(gpu.handle)?;
         let desc = entry.desc.clone();
+        desc.validate()?;
         if !matches!(
             desc.dimensions,
             TextureDimensions::D1 | TextureDimensions::D2
@@ -2100,8 +2136,7 @@ impl BackendResource for D3D12Device {
                     .into(),
             ));
         }
-        let (_, rows, tight_row, aligned_row) =
-            Self::texture_region_layout(&desc, mip_level)?;
+        let (_, rows, tight_row, aligned_row) = Self::texture_region_layout(&desc, mip_level)?;
         let staging_bytes = rows as u64 * aligned_row as u64;
         let staging = self.staging_buffer(staging_bytes, false)?;
         let tex = entry.resource.clone();
@@ -2128,7 +2163,9 @@ impl BackendResource for D3D12Device {
         let src_view = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::ManuallyDrop::new(Some(tex.0.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: subresource,
+            },
         };
         self.submit_sequential(|list| {
             self.transition(
@@ -2137,9 +2174,7 @@ impl BackendResource for D3D12Device {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             );
-            unsafe {
-                list.CopyTextureRegion(&dst_view, 0, 0, 0, &src_view, None)
-            };
+            unsafe { list.CopyTextureRegion(&dst_view, 0, 0, 0, &src_view, None) };
             self.transition(
                 list,
                 &tex.0,
@@ -2151,7 +2186,8 @@ impl BackendResource for D3D12Device {
         let mut out = vec![0u8; rows as usize * tight_row as usize];
         unsafe {
             let mut ptr = std::ptr::null_mut();
-            staging.Map(0, None, Some(&mut ptr))
+            staging
+                .Map(0, None, Some(&mut ptr))
                 .map_err(|e| RhiError::BackendError(format!("readback staging Map: {e}")))?;
             let base = ptr as *const u8;
             for row in 0..rows as usize {
@@ -2220,16 +2256,40 @@ impl BackendResource for D3D12Device {
         };
         for (kind, object) in objects {
             let matches = match kind {
-                ReleaseKind::Buffer => {
-                    matches!(handles.get(object), Some(D3DObject::Buffer(_)))
+                ReleaseKind::Buffer => matches!(handles.get(object), Some(D3DObject::Buffer(_))),
+                ReleaseKind::Image => matches!(handles.get(object), Some(D3DObject::Texture(_))),
+                ReleaseKind::ImageView => matches!(handles.get(object), Some(D3DObject::View(_))),
+                ReleaseKind::Framebuffer => {
+                    matches!(handles.get(object), Some(D3DObject::Framebuffer(_)))
                 }
-                ReleaseKind::Image => {
-                    matches!(handles.get(object), Some(D3DObject::Texture(_)))
+                ReleaseKind::Sampler => matches!(handles.get(object), Some(D3DObject::Sampler(_))),
+                ReleaseKind::ShaderModule => {
+                    matches!(handles.get(object), Some(D3DObject::Shader(_)))
                 }
-                // Framebuffers and views are not tracked here yet: dropping
-                // them is the honest no-op, and the Vulkan side of this
-                // surface shows what to add once they exist.
-                _ => false,
+                ReleaseKind::DescriptorSetLayout => {
+                    matches!(handles.get(object), Some(D3DObject::Layout(_)))
+                }
+                ReleaseKind::DescriptorSet => {
+                    matches!(handles.get(object), Some(D3DObject::Set(_)))
+                }
+                ReleaseKind::PipelineLayout => {
+                    // D3D12 does not track a separate pipeline layout object; ignore.
+                    false
+                }
+                ReleaseKind::RenderPass => matches!(handles.get(object), Some(D3DObject::Pass(_))),
+                ReleaseKind::GraphicsPipeline => {
+                    matches!(handles.get(object), Some(D3DObject::GraphicsPipeline(_)))
+                }
+                ReleaseKind::ComputePipeline => {
+                    // Compute pipelines are tracked as D3DObject; no dedicated variant
+                    // match needed here until ReleaseKind gains compute pipeline use.
+                    false
+                }
+                ReleaseKind::CommandPool
+                | ReleaseKind::CommandBuffer
+                | ReleaseKind::Fence
+                | ReleaseKind::Semaphore
+                | ReleaseKind::DescriptorPool => false,
             };
             if matches {
                 if let Some(entry) = handles.remove(object) {
@@ -2247,6 +2307,40 @@ impl BackendResource for D3D12Device {
         // the copy path keeps every resource in COMMON state anyway. One
         // wait covers the whole batch, not one per object.
         self.wait_idle().ok();
+        // Bug #979: after the GPU is idle, return descriptor-heap blocks for
+        // reuse. `wait_idle` above is required before shader-visible slots can
+        // safely be overwritten by later descriptor writes.
+        for entry in &dead {
+            match entry {
+                D3DObject::Set(set) => {
+                    if let Some(base) = set.block_base {
+                        self.heaps.free(
+                            super::descriptor::DescriptorKind::CbvSrvUav,
+                            base,
+                            set.layout.cbv_srv_uav_count as usize,
+                        );
+                    }
+                    if let Some(base) = set.sampler_block_base {
+                        self.heaps.free(
+                            super::descriptor::DescriptorKind::Sampler,
+                            base,
+                            set.layout.sampler_count as usize,
+                        );
+                    }
+                }
+                D3DObject::Framebuffer(fb) => {
+                    for slot in &fb.rtv_slots {
+                        self.heaps
+                            .free(super::descriptor::DescriptorKind::Rtv, *slot, 1);
+                    }
+                    if let Some(slot) = fb.dsv_slot {
+                        self.heaps
+                            .free(super::descriptor::DescriptorKind::Dsv, slot, 1);
+                    }
+                }
+                _ => {}
+            }
+        }
         for entry in dead {
             if let D3DObject::Buffer(entry) = &entry {
                 if entry.upload_heap && !entry.mapped.is_null() {
@@ -2270,6 +2364,80 @@ impl BackendResource for D3D12Device {
             return;
         };
         self.release(ReleaseKind::Image, gpu.handle);
+    }
+
+    /// See [`BackendResource::release_buffer`]; explicit release for buffers
+    /// replaced on resize/rebuild.
+    fn release_buffer(&self, buffer: &crate::resource::Buffer) {
+        let Some(gpu) = buffer.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::Buffer, gpu.handle);
+    }
+
+    fn release_texture_view(&self, view: &crate::resource::TextureView) {
+        let Some(gpu) = view.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::ImageView, gpu.handle);
+    }
+
+    fn release_framebuffer(&self, framebuffer: &crate::command::pass::render::Framebuffer) {
+        let Some(gpu) = framebuffer.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::Framebuffer, gpu.handle);
+    }
+
+    fn release_sampler(&self, sampler: &crate::resource::Sampler) {
+        let Some(gpu) = sampler.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::Sampler, gpu.handle);
+    }
+
+    fn release_shader_module(&self, module: &crate::shader::module::ShaderModule) {
+        let Some(gpu) = module.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::ShaderModule, gpu.handle);
+    }
+
+    fn release_descriptor_set_layout(
+        &self,
+        layout: &crate::descriptor::layout::DescriptorSetLayout,
+    ) {
+        let Some(gpu) = layout.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::DescriptorSetLayout, gpu.handle);
+    }
+
+    fn release_descriptor_set(&self, set: &crate::descriptor::set::DescriptorSet) {
+        let Some(gpu) = set.backend() else {
+            return;
+        };
+        // Bug #979: remove descriptor set handle from handle table. The
+        // `ReleaseKind::DescriptorSet` path in `release_many` returns the
+        // CBV/SRV/UAV + sampler heap blocks to the free list after `wait_idle`.
+        self.release(ReleaseKind::DescriptorSet, gpu.handle);
+        if gpu.memory != 0 {
+            self.release(ReleaseKind::DescriptorPool, gpu.memory);
+        }
+    }
+
+    fn release_render_pass(&self, pass: &crate::command::pass::render::RenderPass) {
+        let Some(gpu) = pass.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::RenderPass, gpu.handle);
+    }
+
+    fn release_graphics_pipeline(&self, pipeline: &crate::pipeline::GraphicsPipeline) {
+        let Some(gpu) = pipeline.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::GraphicsPipeline, gpu.handle);
     }
 
     fn tracked_object_count(&self) -> usize {
@@ -2310,7 +2478,10 @@ impl BackendResource for D3D12Device {
     // the entries carry the facts and not the descriptors.
     // ————————————————————————————————————————————————————————————————————
 
-    fn create_shader_module(&self, desc: &crate::shader::ShaderModuleDesc) -> RhiResult<crate::shader::ShaderModule> {
+    fn create_shader_module(
+        &self,
+        desc: &crate::shader::ShaderModuleDesc,
+    ) -> RhiResult<crate::shader::ShaderModule> {
         if !matches!(desc.format, crate::shader::ShaderFormat::Dxil) {
             return Err(RhiError::NotSupported(format!(
                 "D3D12 accepts DXBC/DXIL containers only, got format {:?}",
@@ -2342,23 +2513,44 @@ impl BackendResource for D3D12Device {
             }),
         );
         let mut out = crate::shader::ShaderModule::new(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
-    fn create_sampler(&self, desc: &crate::resource::SamplerDesc) -> RhiResult<crate::resource::Sampler> {
+    fn create_sampler(
+        &self,
+        desc: &crate::resource::SamplerDesc,
+    ) -> RhiResult<crate::resource::Sampler> {
         if desc.unnormalized_coordinates {
             return Err(RhiError::NotSupported(
                 "D3D12 sampler coordinates are always normalized".into(),
             ));
         }
         let handle = self.next_handle();
-        self.handles
-            .lock()
-            .unwrap()
-            .insert(handle, D3DObject::Sampler(SamplerEntry { desc: desc.clone() }));
+        self.handles.lock().unwrap().insert(
+            handle,
+            D3DObject::Sampler(SamplerEntry { desc: desc.clone() }),
+        );
         let mut out = crate::resource::Sampler::from_desc(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
@@ -2393,11 +2585,23 @@ impl BackendResource for D3D12Device {
             }),
         );
         let mut out = crate::descriptor::DescriptorSetLayout::new(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
-    fn create_descriptor_set(&self, layout: &crate::descriptor::DescriptorSetLayout) -> RhiResult<crate::descriptor::DescriptorSet> {
+    fn create_descriptor_set(
+        &self,
+        layout: &crate::descriptor::DescriptorSetLayout,
+    ) -> RhiResult<crate::descriptor::DescriptorSet> {
         let Some(gpu) = layout.backend() else {
             return Err(RhiError::BackendError(
                 "a descriptor set layout has no GPU backing".into(),
@@ -2415,10 +2619,24 @@ impl BackendResource for D3D12Device {
             None
         };
         let sampler_block_base = if entry.sampler_count > 0 {
-            Some(self.heaps.alloc(
+            match self.heaps.alloc(
                 super::descriptor::DescriptorKind::Sampler,
                 entry.sampler_count as usize,
-            )?)
+            ) {
+                Ok(base) => Some(base),
+                Err(e) => {
+                    // Bug #979: roll back the CBV/SRV/UAV block if sampler
+                    // reservation fails; a half-made set must not eat heap.
+                    if let Some(base) = block_base {
+                        self.heaps.free(
+                            super::descriptor::DescriptorKind::CbvSrvUav,
+                            base,
+                            entry.cbv_srv_uav_count as usize,
+                        );
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             None
         };
@@ -2432,7 +2650,16 @@ impl BackendResource for D3D12Device {
             }),
         );
         let mut out = crate::descriptor::DescriptorSet::new(layout.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
@@ -2451,7 +2678,8 @@ impl BackendResource for D3D12Device {
         let block_base = entry.block_base();
         let sampler_block_base = entry.sampler_block_base();
         for write in writes {
-            let Some((range_type, binding_offset)) = layout.binding_offset(write.dst_binding) else {
+            let Some((range_type, binding_offset)) = layout.binding_offset(write.dst_binding)
+            else {
                 return Err(RhiError::BackendError(format!(
                     "a descriptor write addresses binding {}, which the set's \
                      layout has no entry for",
@@ -2502,8 +2730,10 @@ impl BackendResource for D3D12Device {
                             let sampler_desc = self.sampler_desc(sampler_entry.desc());
                             self.device.0.CreateSampler(
                                 &sampler_desc,
-                                self.heaps
-                                    .cpu(super::descriptor::DescriptorKind::Sampler, sampler_base + slot as usize),
+                                self.heaps.cpu(
+                                    super::descriptor::DescriptorKind::Sampler,
+                                    sampler_base + slot as usize,
+                                ),
                             );
                         }
                         crate::descriptor::DescriptorInfo::Buffer(buffer, offset, size) => {
@@ -2563,6 +2793,14 @@ impl BackendResource for D3D12Device {
                                     buffer_entry.size()
                                 )));
                             }
+                            let view_size = Self::cbv_view_size(range_end);
+                            if (view_size as u64) > buffer_entry.size() {
+                                return Err(RhiError::BackendError(format!(
+                                    "CBV aligned size {} exceeds buffer size {} (Bug #978)",
+                                    view_size,
+                                    buffer_entry.size()
+                                )));
+                            }
                             let view_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                                 BufferLocation: buffer_entry.resource().GetGPUVirtualAddress(),
                                 // BUGS №761: D3D12 requires the view's size
@@ -2573,7 +2811,7 @@ impl BackendResource for D3D12Device {
                                 // the range up: the shader reads the same
                                 // first bytes, the trailing range is the
                                 // alignment padding.
-                                SizeInBytes: Self::cbv_view_size(range_end),
+                                SizeInBytes: view_size,
                             };
                             self.device.0.CreateConstantBufferView(
                                 Some(&view_desc),
@@ -2631,13 +2869,15 @@ impl BackendResource for D3D12Device {
                         crate::descriptor::DescriptorInfo::InlineUniformBlock(_) => {
                             return Err(RhiError::NotSupported(
                                 "inline uniform blocks have no D3D12 form in \
-                                 this backend's scope".into(),
+                                 this backend's scope"
+                                    .into(),
                             ));
                         }
                         crate::descriptor::DescriptorInfo::AccelerationStructure(_) => {
                             return Err(RhiError::NotSupported(
                                 "acceleration structures have no D3D12 form in \
-                                 this backend's scope".into(),
+                                 this backend's scope"
+                                    .into(),
                             ));
                         }
                     }
@@ -2666,6 +2906,7 @@ impl BackendResource for D3D12Device {
             RhiError::BackendError("the texture being viewed has no GPU backing".into())
         })?;
         let tex = self.texture_entry(gpu.handle)?;
+        desc.validate(texture)?;
         let resource_format = tex.desc().format;
         // The format policy follows the D3D11 backend's honesty with one
         // D3D12 extension: a view keeps the resource's format, and only a
@@ -2719,7 +2960,9 @@ impl BackendResource for D3D12Device {
             return Err(RhiError::BackendError(format!(
                 "the view layer window {}..{} does not fit the resource's {} \
                  array layers",
-                base_layer, base_layer + layer_count, tex.desc().array_layers
+                base_layer,
+                base_layer + layer_count,
+                tex.desc().array_layers
             )));
         }
         // The view shape announces what the shaders read through: every
@@ -2732,7 +2975,8 @@ impl BackendResource for D3D12Device {
         if wants_d1 != has_d1 {
             return Err(RhiError::BackendError(format!(
                 "a {:?} view reads a D1 tree; the resource is {:?}",
-                desc.view_type, tex.desc().dimensions
+                desc.view_type,
+                tex.desc().dimensions
             )));
         }
         let wants_d2 = matches!(
@@ -2746,7 +2990,8 @@ impl BackendResource for D3D12Device {
         if wants_d2 != has_d2 {
             return Err(RhiError::BackendError(format!(
                 "a {:?} view reads a D2 tree; the resource is {:?}",
-                desc.view_type, tex.desc().dimensions
+                desc.view_type,
+                tex.desc().dimensions
             )));
         }
         let wants_d3 = matches!(desc.view_type, crate::resource::TextureViewType::D3);
@@ -2754,7 +2999,8 @@ impl BackendResource for D3D12Device {
         if wants_d3 != has_d3 {
             return Err(RhiError::BackendError(format!(
                 "a {:?} view reads a D3 tree; the resource is {:?}",
-                desc.view_type, tex.desc().dimensions
+                desc.view_type,
+                tex.desc().dimensions
             )));
         }
         if (desc.view_type == crate::resource::TextureViewType::Cube && layer_count != 6)
@@ -2796,7 +3042,12 @@ impl BackendResource for D3D12Device {
         out.set_backend(GpuResource {
             handle,
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         Ok(out)
     }
@@ -2852,7 +3103,12 @@ impl BackendResource for D3D12Device {
         out.set_backend(GpuResource {
             handle,
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         Ok(out)
     }
@@ -2893,8 +3149,8 @@ impl BackendResource for D3D12Device {
         }
         // Slots claimed per attachment, rewound when any attachment fails —
         // a half-made framebuffer leaves the pool exactly as it found it.
-        let mut claimed: Vec<(super::descriptor::DescriptorKind, usize)> = Vec::new();
-        let build = |claimed: &mut Vec<(super::descriptor::DescriptorKind, usize)>| {
+        let mut claimed: Vec<(super::descriptor::DescriptorKind, usize, usize)> = Vec::new();
+        let build = |claimed: &mut Vec<(super::descriptor::DescriptorKind, usize, usize)>| {
             let mut rtv_slots: Vec<usize> = Vec::new();
             let mut rtv_handles: Vec<u64> = Vec::new();
             let mut dsv_slot = None;
@@ -2926,13 +3182,12 @@ impl BackendResource for D3D12Device {
                                 .into(),
                         ));
                     }
-                    let slot = self.heaps.alloc(super::descriptor::DescriptorKind::Dsv, 1)?;
-                    claimed.push((super::descriptor::DescriptorKind::Dsv, 1));
-                    let dsv_desc = Self::framebuffer_dsv_desc(
-                        &view,
-                        attachment.mip_level,
-                        attachment.layer,
-                    )?;
+                    let slot = self
+                        .heaps
+                        .alloc(super::descriptor::DescriptorKind::Dsv, 1)?;
+                    claimed.push((super::descriptor::DescriptorKind::Dsv, slot, 1));
+                    let dsv_desc =
+                        Self::framebuffer_dsv_desc(&view, attachment.mip_level, attachment.layer)?;
                     unsafe {
                         self.device.0.CreateDepthStencilView(
                             view.resource(),
@@ -2943,13 +3198,12 @@ impl BackendResource for D3D12Device {
                     dsv_slot = Some(slot);
                     dsv_handle = Some(view.texture_handle());
                 } else {
-                    let slot = self.heaps.alloc(super::descriptor::DescriptorKind::Rtv, 1)?;
-                    claimed.push((super::descriptor::DescriptorKind::Rtv, 1));
-                    let rtv_desc = Self::framebuffer_rtv_desc(
-                        &view,
-                        attachment.mip_level,
-                        attachment.layer,
-                    )?;
+                    let slot = self
+                        .heaps
+                        .alloc(super::descriptor::DescriptorKind::Rtv, 1)?;
+                    claimed.push((super::descriptor::DescriptorKind::Rtv, slot, 1));
+                    let rtv_desc =
+                        Self::framebuffer_rtv_desc(&view, attachment.mip_level, attachment.layer)?;
                     unsafe {
                         self.device.0.CreateRenderTargetView(
                             view.resource(),
@@ -2974,8 +3228,8 @@ impl BackendResource for D3D12Device {
         let entry = match built {
             Ok(entry) => entry,
             Err(e) => {
-                for (kind, count) in claimed {
-                    self.heaps.rewind(kind, count);
+                for (kind, base, count) in claimed {
+                    self.heaps.rewind(kind, base, count);
                 }
                 return Err(e);
             }
@@ -2989,7 +3243,12 @@ impl BackendResource for D3D12Device {
         out.set_backend(GpuResource {
             handle,
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         Ok(out)
     }
@@ -3000,6 +3259,11 @@ impl BackendResource for D3D12Device {
         render_pass: &crate::command::pass::render::RenderPass,
         set_layouts: &[&crate::descriptor::DescriptorSetLayout],
     ) -> RhiResult<crate::pipeline::GraphicsPipeline> {
+        if !desc.is_valid() {
+            return Err(RhiError::PipelineCreationError(
+                "graphics pipeline description is invalid".into(),
+            ));
+        }
         // The pass names the formats the PSO's fixed-function stage agreed
         // to: its rendered targets and its depth target. The layouts name
         // the root tables. Wiring anything to whatever else is how a driver
@@ -3069,18 +3333,23 @@ impl BackendResource for D3D12Device {
             vs.module
                 .backend()
                 .ok_or_else(|| {
-                    RhiError::BackendError(
-                        "the vertex shader module has no GPU backing".into(),
-                    )
+                    RhiError::BackendError("the vertex shader module has no GPU backing".into())
                 })?
                 .handle,
         )?;
         let ps_entry = match ps {
-            Some(ps) => {
-                Some(self.shader_entry(ps.module.backend().ok_or_else(|| {
-                    RhiError::BackendError("the fragment shader module has no GPU backing".into())
-                })?.handle)?)
-            }
+            Some(ps) => Some(
+                self.shader_entry(
+                    ps.module
+                        .backend()
+                        .ok_or_else(|| {
+                            RhiError::BackendError(
+                                "the fragment shader module has no GPU backing".into(),
+                            )
+                        })?
+                        .handle,
+                )?,
+            ),
             None => None,
         };
         let vs_bytecode = D3D12_SHADER_BYTECODE {
@@ -3158,8 +3427,7 @@ impl BackendResource for D3D12Device {
                     // The RHI's clamp names the one D3D12 does not clip; the
                     // field is the enable of the clip itself.
                     DepthClipEnable: (!state.depth_clamp_enable).into(),
-                    MultisampleEnable: (desc.multisample_state.sample_count.as_count() > 1)
-                        .into(),
+                    MultisampleEnable: (desc.multisample_state.sample_count.as_count() > 1).into(),
                     AntialiasedLineEnable: false.into(),
                     ForcedSampleCount: 0,
                     ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
@@ -3282,7 +3550,9 @@ impl BackendResource for D3D12Device {
                         DestBlend: convert::d3d_blend_factor(attachment.dst_color_blend_factor),
                         BlendOp: convert::d3d_blend_op(attachment.color_blend_op),
                         SrcBlendAlpha: convert::d3d_blend_factor(attachment.src_alpha_blend_factor),
-                        DestBlendAlpha: convert::d3d_blend_factor(attachment.dst_alpha_blend_factor),
+                        DestBlendAlpha: convert::d3d_blend_factor(
+                            attachment.dst_alpha_blend_factor,
+                        ),
                         BlendOpAlpha: convert::d3d_blend_op(attachment.alpha_blend_op),
                         LogicOp: if state.logic_op_enable {
                             convert::d3d_logic_op(state.logic_op)
@@ -3322,15 +3592,12 @@ impl BackendResource for D3D12Device {
                     BlendOpAlpha: D3D12_BLEND_OP_ADD,
                     LogicOp: D3D12_LOGIC_OP_NOOP,
                     RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-                    },
+                },
                 [0.0, 0.0, 0.0, 0.0],
             ),
         };
         let blend = D3D12_BLEND_DESC {
-            AlphaToCoverageEnable: desc
-                .multisample_state
-                .alpha_to_coverage_enable
-                .into(),
+            AlphaToCoverageEnable: desc.multisample_state.alpha_to_coverage_enable.into(),
             IndependentBlendEnable: false.into(),
             RenderTarget: [blend_target; 8],
         };
@@ -3349,13 +3616,12 @@ impl BackendResource for D3D12Device {
                             .into(),
                     ));
                 }
-                dsv_format = convert::dxgi_format(attachment.format)
-                    .ok_or_else(|| {
-                        RhiError::BackendError(format!(
-                            "render pass depth format {:?} has no D3D12 form",
-                            attachment.format
-                        ))
-                    })?;
+                dsv_format = convert::dxgi_format(attachment.format).ok_or_else(|| {
+                    RhiError::BackendError(format!(
+                        "render pass depth format {:?} has no D3D12 form",
+                        attachment.format
+                    ))
+                })?;
             } else {
                 let format = convert::dxgi_format(attachment.format).ok_or_else(|| {
                     RhiError::BackendError(format!(
@@ -3403,10 +3669,8 @@ impl BackendResource for D3D12Device {
             DepthStencilState: depth_stencil,
             InputLayout: input_layout,
             IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
-            PrimitiveTopologyType: convert::d3d_topology_type(
-                desc.input_assembly_state.topology,
-            )
-            .ok_or_else(|| {
+            PrimitiveTopologyType: convert::d3d_topology_type(desc.input_assembly_state.topology)
+                .ok_or_else(|| {
                 RhiError::PipelineCreationError(format!(
                     "D3D12 has no topology family for {:?}",
                     desc.input_assembly_state.topology
@@ -3461,7 +3725,12 @@ impl BackendResource for D3D12Device {
         out.set_backend(GpuResource {
             handle,
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         Ok(out)
     }
@@ -3475,7 +3744,9 @@ impl BackendResource for D3D12Device {
         index_buffer: Option<(&Buffer, u32)>,
         index_type: IndexType,
         vertex_count: u32,
+        instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
         index_count: u32,
         first_index: u32,
         vertex_offset: i32,
@@ -3518,17 +3789,17 @@ impl BackendResource for D3D12Device {
         if index_buffer.is_some() {
             commands.push(Command::DrawIndexed {
                 index_count,
-                instance_count: 1,
+                instance_count,
                 first_index,
                 vertex_offset,
-                first_instance: 0,
+                first_instance,
             });
         } else {
             commands.push(Command::Draw {
                 vertex_count,
-                instance_count: 1,
+                instance_count,
                 first_vertex,
-                first_instance: 0,
+                first_instance,
             });
         }
         commands.push(Command::EndRenderPass);
@@ -3560,7 +3831,8 @@ mod release_surface {
     fn d3d12_test_device() -> Device {
         let b = D3D12Backend::new(&RhiConfig::default()).unwrap();
         let devices = b.enumerate_physical_devices().unwrap();
-        b.create_device(&devices[0], &DeviceDesc::default()).unwrap()
+        b.create_device(&devices[0], &DeviceDesc::default())
+            .unwrap()
     }
 
     /// A release must remove the entry whose kind matches the handle it was
@@ -3574,7 +3846,9 @@ mod release_surface {
 
         // The host-visible buffer lands in the UPLOAD heap with a persistent
         // mapping, so its release also exercises the unmap-before-drop path.
-        let buffer = device.create_buffer(256, BufferUsage::UNIFORM, true).unwrap();
+        let buffer = device
+            .create_buffer(256, BufferUsage::UNIFORM, true)
+            .unwrap();
         let texture = device
             .create_texture(8, 8, 1, Format::RGBA8_UNORM, TextureUsage::TRANSFER_SRC, 1)
             .unwrap();
@@ -3589,7 +3863,10 @@ mod release_surface {
         // would destroy an object of the wrong kind.
         backend.release(
             ReleaseKind::Image,
-            buffer.backend().expect("the buffer has a GPU backing").handle,
+            buffer
+                .backend()
+                .expect("the buffer has a GPU backing")
+                .handle,
         );
         assert_eq!(
             device.tracked_object_count(),
@@ -3598,7 +3875,10 @@ mod release_surface {
         );
         backend.release(
             ReleaseKind::Buffer,
-            texture.backend().expect("the texture has a GPU backing").handle,
+            texture
+                .backend()
+                .expect("the texture has a GPU backing")
+                .handle,
         );
         assert_eq!(
             device.tracked_object_count(),
@@ -3610,7 +3890,10 @@ mod release_surface {
         // release must not re-insert or panic.
         backend.release(
             ReleaseKind::Buffer,
-            buffer.backend().expect("the buffer has a GPU backing").handle,
+            buffer
+                .backend()
+                .expect("the buffer has a GPU backing")
+                .handle,
         );
         assert_eq!(
             device.tracked_object_count(),
@@ -3619,7 +3902,10 @@ mod release_surface {
         );
         backend.release(
             ReleaseKind::Buffer,
-            buffer.backend().expect("the buffer has a GPU backing").handle,
+            buffer
+                .backend()
+                .expect("the buffer has a GPU backing")
+                .handle,
         );
         assert_eq!(
             device.tracked_object_count(),
@@ -3765,13 +4051,13 @@ mod vertex_signature_contract {
     use super::*;
     use crate::backend::d3d11::compile::compile_hlsl;
 
-    const TWO_INPUT_VS: &[u8] = b"struct VSIn { float3 pos : TEXCOORD0; float4 col : TEXCOORD1; };\n\
+    const TWO_INPUT_VS: &[u8] =
+        b"struct VSIn { float3 pos : TEXCOORD0; float4 col : TEXCOORD1; };\n\
          struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n\
          VOut main(VSIn input) { VOut o = (VOut)0; o.pos = float4(input.pos, 1.0); \
          o.col = input.col; return o; }\n";
 
-    const VERTEX_ID_VS: &[u8] =
-        b"struct VOut { float4 pos : SV_Position; };\n\
+    const VERTEX_ID_VS: &[u8] = b"struct VOut { float4 pos : SV_Position; };\n\
          VOut main(uint id : SV_VertexID) { \
          VOut o = (VOut)0; float2 xy = float2(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0); \
          o.pos = float4(xy, 0.0, 1.0); return o; }\n";
@@ -3824,7 +4110,10 @@ mod vertex_signature_contract {
              system value occupies register 0 and must not swallow a real \
              attribute's location; saw {elements:?}"
         );
-        assert!(reflector.is_some(), "empty still reflects through an object");
+        assert!(
+            reflector.is_some(),
+            "empty still reflects through an object"
+        );
     }
 
     #[test]
@@ -3859,20 +4148,20 @@ mod aborted_submit_contract {
     //! contracts here prove the pair survives an aborted record on a real
     //! device.
     use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
-    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0};
 
-    fn direct_trio() -> (ID3D12Device, ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+    fn direct_trio() -> (
+        ID3D12Device,
+        ID3D12CommandAllocator,
+        ID3D12GraphicsCommandList,
+    ) {
         let mut device: Option<ID3D12Device> = None;
-        unsafe {
-            D3D12CreateDevice::<_, ID3D12Device>(None, D3D_FEATURE_LEVEL_12_0, &mut device)
-        }
-        .expect("the contract device must come up on feature level 12.0");
+        unsafe { D3D12CreateDevice::<_, ID3D12Device>(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("the contract device must come up on feature level 12.0");
         let device = device.expect("D3D12CreateDevice returned no device");
         let allocator: ID3D12CommandAllocator = unsafe {
-            device.CreateCommandAllocator::<ID3D12CommandAllocator>(
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-            )
+            device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT)
         }
         .expect("the contract allocator must come up");
         let list: ID3D12GraphicsCommandList = unsafe {

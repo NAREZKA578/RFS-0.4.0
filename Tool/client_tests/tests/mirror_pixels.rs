@@ -56,10 +56,10 @@ use rhi::{
 
 const MAIN_EXTENT: u32 = 64;
 const MIRROR_EXTENT: u32 = 256;
-const FORWARD_SHADER: &[u8] = include_bytes!("../assets/shaders/forward.spv");
-const SHADOW_SHADER: &[u8] = include_bytes!("../assets/shaders/shadow.spv");
-const CLUSTER_SHADER: &[u8] = include_bytes!("../assets/shaders/cluster.spv");
-const WATER_SHADER: &[u8] = include_bytes!("../assets/shaders/water.spv");
+const FORWARD_SHADER: &[u8] = include_bytes!("../../../assets/shaders/forward.spv");
+const SHADOW_SHADER: &[u8] = include_bytes!("../../../assets/shaders/shadow.spv");
+const CLUSTER_SHADER: &[u8] = include_bytes!("../../../assets/shaders/cluster.spv");
+const WATER_SHADER: &[u8] = include_bytes!("../../../assets/shaders/water.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -109,7 +109,9 @@ fn water_item(device: &rhi::Device) -> GeometryItem {
         Vertex::new(Vec3::new(-2.0, 0.0, 2.0)).with_normal(Vec3::Y),
     ];
     let indices = vec![0, 1, 2, 0, 2, 3];
-    let mut mesh = Mesh::new("water").with_vertices(vertices).with_indices(indices);
+    let mut mesh = Mesh::new("water")
+        .with_vertices(vertices)
+        .with_indices(indices);
     mesh.create_buffers(device).expect("water buffers");
     GeometryItem {
         name: "water".into(),
@@ -249,9 +251,13 @@ fn the_reflection_shows_the_scene_the_main_camera_cannot_see() {
     MirrorPass::set_shadow_maps(&mirror_state, vec![shadow_map_view.clone()]);
 
     // The main forward pass, into a target of its own.
-    let (forward, forward_state) =
-        ForwardPass::create(&device, vec![cube_item(&device)], Format::RGBA8_UNORM, FORWARD_SHADER)
-            .expect("forward pass");
+    let (forward, forward_state) = ForwardPass::create(
+        &device,
+        vec![cube_item(&device)],
+        Format::RGBA8_UNORM,
+        FORWARD_SHADER,
+    )
+    .expect("forward pass");
     ForwardPass::set_shadow_maps(&forward_state, vec![shadow_map_view.clone()]);
     {
         let state = cluster_state.lock().expect("state");

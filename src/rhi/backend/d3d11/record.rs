@@ -10,7 +10,7 @@
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
 use super::convert;
-use super::device::{BufferEntry, DxCom, D3D11Device, D3DObject};
+use super::device::{BufferEntry, D3D11Device, D3DObject, DxCom};
 use crate::command::commands::Command;
 use crate::command::pass::render::RenderPassBeginInfo;
 use crate::error::{RhiError, RhiResult};
@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CLEAR_DEPTH, D3D11_CLEAR_STENCIL, D3D11_VIEWPORT,
-    ID3D11DepthStencilView, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Resource,
+    ID3D11DepthStencilView, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Resource, D3D11_BOX,
+    D3D11_CLEAR_DEPTH, D3D11_CLEAR_STENCIL, D3D11_VIEWPORT,
 };
 
 pub(crate) struct Recorder {
@@ -48,6 +48,8 @@ impl Recorder {
     }
 
     pub(crate) fn execute(&mut self, device: &D3D11Device, command: &Command) -> RhiResult<()> {
+        // Bug №229: cheap bounds/parameter validation before D3D11 recording.
+        command.validate()?;
         let ctx = device.context();
         match command {
             Command::BindGraphicsPipeline(pipeline) => {
@@ -283,7 +285,9 @@ impl Recorder {
                 } else {
                     D3D11_CLEAR_DEPTH
                 };
-                unsafe { ctx.ClearDepthStencilView(Some(&dsv.0), flags.0 as u32, *depth, *stencil as u8) };
+                unsafe {
+                    ctx.ClearDepthStencilView(Some(&dsv.0), flags.0 as u32, *depth, *stencil as u8)
+                };
                 Ok(())
             }
             Command::CopyBuffer { src, dst, regions } => {
@@ -293,9 +297,24 @@ impl Recorder {
                     if region.size == 0 {
                         continue;
                     }
+                    // Bug №817: D3D11_BOX and destination offsets are u32; reject
+                    // out-of-range or overflowing regions instead of truncating.
+                    let src_end = region.src_offset.checked_add(region.size).ok_or_else(|| {
+                        RhiError::ValidationError("D3D11 buffer copy source range overflows".into())
+                    })?;
+                    let dst_end = region.dst_offset.checked_add(region.size).ok_or_else(|| {
+                        RhiError::ValidationError(
+                            "D3D11 buffer copy destination range overflows".into(),
+                        )
+                    })?;
+                    if src_end > u32::MAX as u64 || dst_end > u32::MAX as u64 {
+                        return Err(RhiError::ValidationError(
+                            "D3D11 buffer copy region exceeds u32 address range".into(),
+                        ));
+                    }
                     let region_box = D3D11_BOX {
                         left: region.src_offset as u32,
-                        right: (region.src_offset + region.size) as u32,
+                        right: src_end as u32,
                         top: 0,
                         bottom: 1,
                         front: 0,
@@ -321,18 +340,44 @@ impl Recorder {
                  use upload_texture"
                     .into(),
             )),
-            Command::PipelineBarrier { .. } => Ok(()),
+            Command::PipelineBarrier(barrier) => {
+                for b in &barrier.buffer_barriers {
+                    if b.is_ownership_transfer() {
+                        return Err(RhiError::NotSupported(format!(
+                            "buffer barrier ownership transfer (src_queue_family_index={}, dst_queue_family_index={}) is not supported by D3D11 immediate context",
+                            b.src_queue_family_index, b.dst_queue_family_index
+                        )));
+                    }
+                }
+                for b in &barrier.texture_barriers {
+                    if b.is_ownership_transfer() {
+                        return Err(RhiError::NotSupported(format!(
+                            "texture barrier ownership transfer (src_queue_family_index={}, dst_queue_family_index={}) is not supported by D3D11 immediate context",
+                            b.src_queue_family_index, b.dst_queue_family_index
+                        )));
+                    }
+                }
+                // D3D11 has no explicit resource layout transitions or queue-family
+                // ownership transfers. TextureBarrier.subresource_range and
+                // src/dst_queue_family_index are validated by Command::validate() and
+                // accepted here as no-ops for non-transfer barriers; D3D11's immediate
+                // context provides implicit synchronization for the supported command stream.
+                let _ = &barrier.memory_barriers;
+                let _ = &barrier.buffer_barriers;
+                let _ = &barrier.texture_barriers;
+                let _ = barrier.src_stage;
+                let _ = barrier.dst_stage;
+                Ok(())
+            }
             Command::BeginRenderPass(info) => self.begin_render_pass(device, ctx, info),
             Command::EndRenderPass => self.end_render_pass(ctx),
             Command::NextSubpass => Err(RhiError::NotSupported(
                 "the D3D11 recorder models single-subpass render passes only".into(),
             )),
             Command::BeginDebugLabel { .. } | Command::EndDebugLabel => Ok(()),
-            Command::DispatchRays { .. } | Command::BuildAccelerationStructure => {
-                Err(RhiError::NotSupported(
-                    "this D3D11 recorder has no ray tracing path".into(),
-                ))
-            }
+            Command::DispatchRays { .. } | Command::BuildAccelerationStructure(_) => Err(
+                RhiError::NotSupported("this D3D11 recorder has no ray tracing path".into()),
+            ),
         }
     }
 
@@ -345,10 +390,7 @@ impl Recorder {
         Ok(())
     }
 
-    fn seed_viewport(
-        &self,
-        info: &RenderPassBeginInfo,
-    ) -> [D3D11_VIEWPORT; 1] {
+    fn seed_viewport(&self, info: &RenderPassBeginInfo) -> [D3D11_VIEWPORT; 1] {
         if self.width > 0 && self.height > 0 {
             [D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -386,19 +428,20 @@ impl Recorder {
                 "the render pass begin framebuffer has no GPU backing".into(),
             ));
         };
-        let (rtvs, dsv, width, height) = device.with_object(fb_gpu.handle, "framebuffer", |object| {
-            let D3DObject::Framebuffer(entry) = object else {
-                return Err(RhiError::InternalError(
-                    "a framebuffer handle lost its kind".into(),
-                ));
-            };
-            Ok((
-                entry.rtvs.clone(),
-                entry.dsv.clone(),
-                entry.width,
-                entry.height,
-            ))
-        })?;
+        let (rtvs, dsv, width, height) =
+            device.with_object(fb_gpu.handle, "framebuffer", |object| {
+                let D3DObject::Framebuffer(entry) = object else {
+                    return Err(RhiError::InternalError(
+                        "a framebuffer handle lost its kind".into(),
+                    ));
+                };
+                Ok((
+                    entry.rtvs.clone(),
+                    entry.dsv.clone(),
+                    entry.width,
+                    entry.height,
+                ))
+            })?;
         let mut bound: Vec<Option<ID3D11RenderTargetView>> =
             rtvs.iter().map(|rtv| Some(rtv.0.clone())).collect();
         while bound.len() < 8 {
@@ -448,7 +491,10 @@ impl Recorder {
         }
         let unbound = [None, None, None, None, None, None, None, None];
         unsafe {
-            ctx.OMSetRenderTargets(Some(unbound.as_slice()), Option::<&ID3D11DepthStencilView>::None)
+            ctx.OMSetRenderTargets(
+                Some(unbound.as_slice()),
+                Option::<&ID3D11DepthStencilView>::None,
+            )
         };
         self.rtvs.clear();
         self.dsv = None;
@@ -483,9 +529,9 @@ impl Recorder {
         unsafe {
             match &entry.input_layout {
                 Some(layout) => ctx.IASetInputLayout(Some(&layout.0)),
-                None => {
-                    ctx.IASetInputLayout(Option::<&windows::Win32::Graphics::Direct3D11::ID3D11InputLayout>::None)
-                }
+                None => ctx.IASetInputLayout(
+                    Option::<&windows::Win32::Graphics::Direct3D11::ID3D11InputLayout>::None,
+                ),
             }
             ctx.IASetPrimitiveTopology(topology);
             match &entry.vs {
@@ -610,10 +656,7 @@ fn buffer_resource(device: &D3D11Device, buffer: &Buffer) -> RhiResult<ID3D11Res
         .map_err(|e| RhiError::InternalError(format!("buffer resource cast: {e}")))
 }
 
-fn view_rtv(
-    device: &D3D11Device,
-    view: &TextureView,
-) -> RhiResult<DxCom<ID3D11RenderTargetView>> {
+fn view_rtv(device: &D3D11Device, view: &TextureView) -> RhiResult<DxCom<ID3D11RenderTargetView>> {
     let Some(gpu) = view.backend() else {
         return Err(RhiError::BackendError(
             "a cleared texture view has no GPU backing".into(),

@@ -404,11 +404,13 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let diffuse = max(dot(normal, sun), 0.0);
+    // Bug #951: wire water_params.y (clarity) into body color.
+    let clarity = clamp(uniforms.water_params.y, 0.0, 1.0);
 
     var body = mix(
         uniforms.deep_color.rgb,
         uniforms.shallow_color.rgb,
-        clamp(crest * 0.82 + detail_slope * 0.22 + 0.03, 0.0, 1.0),
+        clamp(crest * 0.82 + detail_slope * 0.22 + 0.03 + clarity * 0.15, 0.0, 1.0),
     );
     body *= 0.26 + 0.74 * diffuse;
     body += uniforms.ambient.rgb * 0.05;

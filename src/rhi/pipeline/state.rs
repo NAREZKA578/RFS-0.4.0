@@ -6,7 +6,7 @@ use crate::descriptor::layout::DescriptorSetLayout;
 use crate::types::*;
 
 /// Pipeline layout
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct PipelineLayout {
     pub descriptor_set_layouts: Vec<DescriptorSetLayout>,
     pub push_constant_ranges: Vec<PushConstantRange>,
@@ -32,7 +32,7 @@ impl PipelineLayout {
 }
 
 /// Push constant range
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct PushConstantRange {
     pub stage_flags: ShaderStage,
     pub offset: u32,

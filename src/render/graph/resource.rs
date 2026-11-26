@@ -4,8 +4,8 @@
 
 use super::types::ResourceUsage;
 use crate::rhi::{
-    Buffer, BufferDesc, BufferUsage, Format, SampleCount, SharingMode, Texture, TextureDesc,
-    TextureDimensions, TextureUsage, TextureView,
+    Buffer, BufferDesc, BufferUsage, Format, MemoryPropertyFlags, SampleCount, SharingMode,
+    Texture, TextureDesc, TextureDimensions, TextureUsage, TextureView,
 };
 
 /// Resource type
@@ -34,11 +34,12 @@ pub struct GraphResource {
     pub format: Format,
     /// Size in bytes (for buffers)
     pub size: u64,
-    /// The actual RHI texture (if created)
+    /// The actual RHI texture, if created by the graph or published by an
+    /// owning pass for a pass-owned catalog resource.
     pub texture: Option<Texture>,
-    /// The actual RHI buffer (if created)
+    /// The actual RHI buffer, if created by the graph or published externally.
     pub buffer: Option<Buffer>,
-    /// Texture view (if needed)
+    /// Texture view, if created by the graph or published by an owning pass.
     pub view: Option<TextureView>,
     /// Is this resource transient (created and destroyed every frame)?
     pub transient: bool,
@@ -131,6 +132,10 @@ impl GraphResource {
     pub fn create(&mut self, device: &crate::rhi::Device) {
         match self.resource_type {
             ResourceType::Texture => {
+                if let Some(reason) = self.creation_error() {
+                    eprintln!("[render] graph: {reason}");
+                    return;
+                }
                 // Bug №102: this used to be a `match` over `ResourceUsage`, which only worked
                 // while the type was a single-valued enum. As a set it can hold
                 // several usages at once — and `graph.rs` really does declare
@@ -151,6 +156,9 @@ impl GraphResource {
                 }
                 if self.usage.contains(ResourceUsage::STORAGE) {
                     rhi_usage |= TextureUsage::STORAGE;
+                }
+                if self.usage.contains(ResourceUsage::TRANSFER_SRC) {
+                    rhi_usage |= TextureUsage::TRANSFER_SRC;
                 }
                 if rhi_usage.is_empty() {
                     // A resource nobody declared a use for cannot be created
@@ -249,7 +257,10 @@ impl GraphResource {
                 match device.create_buffer_from_desc(&BufferDesc {
                     size: self.size,
                     usage: rhi_usage,
-                    ..Default::default()
+                    memory_flags: MemoryPropertyFlags::HOST_VISIBLE
+                        | MemoryPropertyFlags::HOST_COHERENT,
+                    sharing_mode: SharingMode::Exclusive,
+                    queue_family_indices: vec![],
                 }) {
                     Ok(buffer) => self.buffer = Some(buffer),
                     Err(e) => eprintln!(
@@ -333,6 +344,12 @@ impl GraphResource {
                         self.name, self.usage
                     ));
                 }
+                if self.size == 0 {
+                    return Some(format!(
+                        "buffer {:?} has size 0; not creating a buffer",
+                        self.name
+                    ));
+                }
                 if !self.usage.contains(ResourceUsage::SAMPLED)
                     && !self.usage.contains(ResourceUsage::STORAGE)
                 {
@@ -344,8 +361,15 @@ impl GraphResource {
                 None
             }
             ResourceType::Texture => {
-                // The texture branch refuses only inside `create` (its usage
-                // set is accumulated there); no CPU-side reason here.
+                if self.width == 0 || self.height == 0 || self.depth == 0 {
+                    return Some(format!(
+                        "texture {:?} has invalid dimensions {}x{}x{}; \
+                         not creating a texture",
+                        self.name, self.width, self.height, self.depth
+                    ));
+                }
+                // Usage is accumulated in `create`; there is no single declared
+                // ResourceUsage bit that fully predicts the final RHI usage set.
                 None
             }
             ResourceType::Sampler => {
@@ -379,15 +403,25 @@ mod bug_208 {
 
     #[test]
     fn buffer_without_any_usage_is_refused() {
-        let resource =
-            GraphResource::new_buffer("probe".to_string(), 64, ResourceUsage::NONE);
+        let resource = GraphResource::new_buffer("probe".to_string(), 64, ResourceUsage::NONE);
         assert!(resource.creation_error().is_some());
     }
 
     #[test]
+    fn buffer_with_zero_size_is_refused() {
+        let resource = GraphResource::new_buffer("probe".to_string(), 0, ResourceUsage::Sampled);
+        let reason = resource
+            .creation_error()
+            .expect("a zero-sized buffer must be refused");
+        assert!(
+            reason.contains("size 0"),
+            "reason should mention size 0, got: {reason}"
+        );
+    }
+
+    #[test]
     fn buffer_with_data_usage_passes_the_cpu_gate() {
-        let resource =
-            GraphResource::new_buffer("probe".to_string(), 64, ResourceUsage::Sampled);
+        let resource = GraphResource::new_buffer("probe".to_string(), 64, ResourceUsage::Sampled);
         assert!(resource.creation_error().is_none());
     }
 
@@ -406,5 +440,23 @@ mod bug_208 {
             .creation_error()
             .expect("a sampler must be refused with a reason");
         assert!(reason.contains("sampler"));
+    }
+
+    #[test]
+    fn texture_with_zero_dimension_is_refused() {
+        let resource = GraphResource::new_texture(
+            "probe".to_string(),
+            0,
+            256,
+            Format::RGBA8_UNORM,
+            ResourceUsage::Sampled,
+        );
+        let reason = resource
+            .creation_error()
+            .expect("a zero-dimension texture must be refused");
+        assert!(
+            reason.contains("invalid dimensions"),
+            "reason should mention invalid dimensions, got: {reason}"
+        );
     }
 }

@@ -61,7 +61,10 @@ mod tests {
             assert!(is_compressed_format(f), "{f:?} should be compressed");
             assert_ne!(format_size(f), 0, "{f:?} must not report a zero size");
             let block = format_block(f).unwrap_or_else(|| panic!("{f:?} needs a block"));
-            assert!(block.width >= 4 && block.height >= 4, "{f:?} block too small");
+            assert!(
+                block.width >= 4 && block.height >= 4,
+                "{f:?} block too small"
+            );
             assert_eq!(format_size(f), block.bytes);
         }
         assert!(!is_compressed_format(Format::RGBA8_UNORM));
@@ -171,11 +174,17 @@ mod tests {
         for alignment in [1u64, 2, 4, 3, 5, 16, 100, 256] {
             for value in 0u64..200 {
                 let up = align_up(value, alignment);
-                assert!(is_aligned(up, alignment), "align_up produced a misaligned {up}");
+                assert!(
+                    is_aligned(up, alignment),
+                    "align_up produced a misaligned {up}"
+                );
                 let down = align_down(value, alignment);
                 assert!(is_aligned(down, alignment));
                 assert!(down <= value);
-                assert!(up - down <= alignment.max(1), "down/up disagree for {alignment}");
+                assert!(
+                    up - down <= alignment.max(1),
+                    "down/up disagree for {alignment}"
+                );
             }
         }
         assert_eq!(align_down(0, 0), 0);
@@ -216,16 +225,41 @@ mod tests {
     #[test]
     fn vulkan_codes_do_not_collide_for_uncompressed_formats() {
         let uncompressed = [
-            Format::R8_UNORM, Format::R8_SNORM, Format::R8_UINT, Format::R8_SINT,
-            Format::R16_UNORM, Format::R16_SNORM, Format::R16_UINT, Format::R16_SINT,
-            Format::R16_SFLOAT, Format::RG8_UNORM, Format::RG8_SNORM, Format::RG8_UINT,
-            Format::RG8_SINT, Format::R32_UINT, Format::R32_SINT, Format::R32_SFLOAT,
-            Format::RG16_UNORM, Format::RG16_SNORM, Format::RG16_UINT, Format::RG16_SINT,
-            Format::RG16_SFLOAT, Format::RGBA8_UNORM, Format::RGBA8_SNORM,
-            Format::RGBA8_UINT, Format::RGBA8_SINT, Format::RGBA16_UNORM,
-            Format::RGBA16_SFLOAT, Format::R32G32_UINT, Format::R32G32_SINT,
-            Format::R32G32_SFLOAT, Format::R32G32B32_UINT, Format::R32G32B32_SINT,
-            Format::R32G32B32_SFLOAT, Format::RGBA32_UINT, Format::RGBA32_SINT,
+            Format::R8_UNORM,
+            Format::R8_SNORM,
+            Format::R8_UINT,
+            Format::R8_SINT,
+            Format::R16_UNORM,
+            Format::R16_SNORM,
+            Format::R16_UINT,
+            Format::R16_SINT,
+            Format::R16_SFLOAT,
+            Format::RG8_UNORM,
+            Format::RG8_SNORM,
+            Format::RG8_UINT,
+            Format::RG8_SINT,
+            Format::R32_UINT,
+            Format::R32_SINT,
+            Format::R32_SFLOAT,
+            Format::RG16_UNORM,
+            Format::RG16_SNORM,
+            Format::RG16_UINT,
+            Format::RG16_SINT,
+            Format::RG16_SFLOAT,
+            Format::RGBA8_UNORM,
+            Format::RGBA8_SNORM,
+            Format::RGBA8_UINT,
+            Format::RGBA8_SINT,
+            Format::RGBA16_UNORM,
+            Format::RGBA16_SFLOAT,
+            Format::R32G32_UINT,
+            Format::R32G32_SINT,
+            Format::R32G32_SFLOAT,
+            Format::R32G32B32_UINT,
+            Format::R32G32B32_SINT,
+            Format::R32G32B32_SFLOAT,
+            Format::RGBA32_UINT,
+            Format::RGBA32_SINT,
             Format::RGBA32_SFLOAT,
         ];
         let mut seen: Vec<(u32, Format)> = Vec::new();
@@ -291,10 +325,26 @@ mod tests {
         let c = (1u32, 3u32, "alpha");
         let d = (1u32, 2u32, "beta");
 
-        assert_eq!(hash_pipeline_desc(&a), hash_pipeline_desc(&b), "equal input, equal key");
-        assert_ne!(hash_pipeline_desc(&a), hash_pipeline_desc(&c), "a field difference must show");
-        assert_ne!(hash_pipeline_desc(&a), hash_pipeline_desc(&d), "a string difference must show");
-        assert_ne!(hash_pipeline_desc(&a), 0, "the key must not be the old constant");
+        assert_eq!(
+            hash_pipeline_desc(&a),
+            hash_pipeline_desc(&b),
+            "equal input, equal key"
+        );
+        assert_ne!(
+            hash_pipeline_desc(&a),
+            hash_pipeline_desc(&c),
+            "a field difference must show"
+        );
+        assert_ne!(
+            hash_pipeline_desc(&a),
+            hash_pipeline_desc(&d),
+            "a string difference must show"
+        );
+        assert_ne!(
+            hash_pipeline_desc(&a),
+            0,
+            "the key must not be the old constant"
+        );
     }
 
     #[test]
@@ -305,6 +355,122 @@ mod tests {
         assert_eq!(hash_data(b"abc"), hash_data(b"abc"));
         assert_ne!(hash_data(b"abc"), hash_data(b"abd"));
         assert_eq!(hash_string("abc"), hash_data(b"abc"));
+    }
+
+    /// Bug №128: pipeline descriptor hashing must cover all state fields so
+    /// cache keys do not collide when only a state field differs.
+    #[test]
+    fn pipeline_desc_hash_covers_graphics_state_fields() {
+        use crate::pipeline::compute::ComputePipelineDesc;
+        use crate::pipeline::graphics::{
+            ColorBlendState, CullMode, DepthStencilState, GraphicsPipelineDesc, InputAssemblyState,
+            MultisampleState, PipelineShaderStage, PrimitiveTopology, RasterizerState,
+            VertexInputState, ViewportState,
+        };
+        use crate::pipeline::state::{PipelineLayout, PushConstantRange};
+        use crate::shader::{ShaderFormat, ShaderModule, ShaderModuleDesc};
+        use crate::types::{Extent2D, Offset2D, Rect2D, SampleCount, ShaderStage, Viewport};
+
+        let stage = |bytes: &[u8]| PipelineShaderStage {
+            stage: ShaderStage::VERTEX,
+            module: ShaderModule::new(ShaderModuleDesc {
+                code: bytes.to_vec(),
+                format: ShaderFormat::SpirV,
+                entry_point: Some("main".into()),
+                name: None,
+            }),
+            entry_point: "main".into(),
+        };
+
+        let base = GraphicsPipelineDesc {
+            shader_stages: vec![stage(&[1, 2, 3])],
+            vertex_input_state: Some(VertexInputState::default()),
+            input_assembly_state: InputAssemblyState {
+                topology: PrimitiveTopology::TriangleList,
+                primitive_restart_enable: false,
+            },
+            rasterizer_state: Some(RasterizerState::solid()),
+            depth_stencil_state: Some(DepthStencilState::enabled()),
+            color_blend_state: Some(ColorBlendState::disabled(1)),
+            viewport_state: ViewportState::default(),
+            multisample_state: MultisampleState::default(),
+        };
+
+        assert_eq!(
+            hash_pipeline_desc(&base),
+            hash_pipeline_desc(&base.clone()),
+            "identical descs must hash identically"
+        );
+
+        let mut shader_diff = base.clone();
+        shader_diff.shader_stages[0] = stage(&[9, 9, 9]);
+        assert_ne!(hash_pipeline_desc(&base), hash_pipeline_desc(&shader_diff));
+
+        let mut topo_diff = base.clone();
+        topo_diff.input_assembly_state.topology = PrimitiveTopology::LineList;
+        assert_ne!(hash_pipeline_desc(&base), hash_pipeline_desc(&topo_diff));
+
+        let mut cull_diff = base.clone();
+        cull_diff.rasterizer_state.as_mut().unwrap().cull_mode = CullMode::None;
+        assert_ne!(hash_pipeline_desc(&base), hash_pipeline_desc(&cull_diff));
+
+        let mut blend_diff = base.clone();
+        blend_diff.color_blend_state = Some(ColorBlendState::alpha());
+        assert_ne!(hash_pipeline_desc(&base), hash_pipeline_desc(&blend_diff));
+
+        let mut viewport_diff = base.clone();
+        viewport_diff.viewport_state.viewports.push(Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 128.0,
+            height: 64.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+        viewport_diff.viewport_state.scissors.push(Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D::new(128, 64),
+        });
+        assert_ne!(
+            hash_pipeline_desc(&base),
+            hash_pipeline_desc(&viewport_diff)
+        );
+
+        let mut sample_diff = base.clone();
+        sample_diff.multisample_state.sample_count = SampleCount::X4;
+        assert_ne!(hash_pipeline_desc(&base), hash_pipeline_desc(&sample_diff));
+
+        let compute_a = ComputePipelineDesc {
+            shader: stage(&[1]),
+        };
+        let compute_b = ComputePipelineDesc {
+            shader: stage(&[2]),
+        };
+        assert_ne!(
+            hash_pipeline_desc(&compute_a),
+            hash_pipeline_desc(&compute_b)
+        );
+
+        let mut layout_a = PipelineLayout::default();
+        layout_a.push_constant_ranges.push(PushConstantRange {
+            stage_flags: ShaderStage::VERTEX,
+            offset: 0,
+            size: 16,
+        });
+        let mut layout_b = layout_a.clone();
+        layout_b.push_constant_ranges[0].size = 32;
+        assert_ne!(hash_pipeline_desc(&layout_a), hash_pipeline_desc(&layout_b));
+    }
+
+    #[test]
+    fn try_align_up_handles_overflow() {
+        assert_eq!(try_align_up(0, 256), Some(0));
+        assert_eq!(try_align_up(1, 256), Some(256));
+        assert_eq!(try_align_up(u64::MAX, 2), None);
+        // u64::MAX-1 aligned up to u64::MAX is exactly u64::MAX (no overflow).
+        assert_eq!(try_align_up(u64::MAX - 1, u64::MAX), Some(u64::MAX));
+        // This overflows: needs u64::MAX + (4096 - remainder).
+        assert_eq!(try_align_up(u64::MAX - 1, 4096), None);
     }
 
     fn is_power_of_two(v: u64) -> bool {

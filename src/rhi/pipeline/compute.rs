@@ -6,7 +6,7 @@ use super::PipelineShaderStage;
 use crate::resource::GpuResource;
 
 /// Compute pipeline description
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ComputePipelineDesc {
     pub shader: PipelineShaderStage,
 }
@@ -56,6 +56,10 @@ impl ComputePipeline {
 
     pub(crate) fn backend(&self) -> Option<GpuResource> {
         self.backend
+    }
+
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
     }
 
     pub fn desc(&self) -> &ComputePipelineDesc {

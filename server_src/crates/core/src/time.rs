@@ -112,10 +112,6 @@ impl TickTimer {
         }
     }
 
-    pub fn should_tick(&self) -> bool {
-        self.accumulator >= TICK_DURATION
-    }
-
     pub fn alpha(&self) -> f32 {
         (self.accumulator.as_secs_f32() / TICK_DURATION.as_secs_f32()).clamp(0.0, 1.0)
     }

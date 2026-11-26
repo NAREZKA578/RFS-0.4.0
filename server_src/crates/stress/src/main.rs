@@ -262,11 +262,11 @@ async fn run_bot(
         rtt_samples_ms: Vec::new(),
         first_tick: None,
         tick_advances: 0,
-            missed_tick_publishes: 0,
-            resync_requests: 0,
-            has_map: false,
-            map_obstacles: 0,
-            observed_secs: 0.0,
+        missed_tick_publishes: 0,
+        resync_requests: 0,
+        has_map: false,
+        map_obstacles: 0,
+        observed_secs: 0.0,
         rx_packets: 0,
         tx_packets: 0,
         stalled_deltas: 0,
@@ -642,10 +642,14 @@ async fn main() -> Result<()> {
     let mut reports = Vec::with_capacity(bots);
     for (i, handle) in handles.into_iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
+        let abort = handle.abort_handle();
         match tokio::time::timeout(remaining, handle).await {
             Ok(Ok(report)) => reports.push(report),
             Ok(Err(e)) => warn!("bot task panicked: {e}"),
-            Err(_) => warn!("bot task {i} timed out"),
+            Err(_) => {
+                abort.abort();
+                warn!("bot task {i} timed out and was aborted");
+            }
         }
     }
 
@@ -900,9 +904,7 @@ async fn main() -> Result<()> {
     // about ships but the world is somebody else's secret".
     let bots_with_map = reports.iter().filter(|r| r.has_map).count();
     let map_obstacles: u64 = reports.iter().map(|r| r.map_obstacles).sum();
-    info!(
-        "stress map: bots_with_map={bots_with_map}/{n} map_obstacles_total={map_obstacles}"
-    );
+    info!("stress map: bots_with_map={bots_with_map}/{n} map_obstacles_total={map_obstacles}");
 
     // Bug #267: which layers actually advance, and how far behind the server
     // each one is per client. If layer0 peaks at ~tick/2 and the others sit at

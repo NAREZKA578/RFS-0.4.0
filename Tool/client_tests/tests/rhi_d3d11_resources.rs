@@ -23,15 +23,20 @@ use rhi::{
     TextureViewType,
 };
 
-fn open_d3d11_device() -> Device {
-    let backend = D3D11Backend::new(&RhiConfig::default()).unwrap();
-    let devices = backend.enumerate_physical_devices().unwrap();
-    backend.create_device(&devices[0], &DeviceDesc::default()).unwrap()
+fn open_d3d11_device() -> Option<Device> {
+    let backend = D3D11Backend::new(&RhiConfig::default()).ok()?;
+    let devices = backend.enumerate_physical_devices().ok()?;
+    backend
+        .create_device(devices.first()?, &DeviceDesc::default())
+        .ok()
 }
 
 #[test]
 fn d3d11_buffer_host_upload_roundtrip() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     // D3D11 storage buffers are device-local by contract (a UAV cannot carry
     // DYNAMIC), so the mapped CPU path goes through a constant buffer; the
     // storage shape is refused at creation on purpose, that is proven by
@@ -49,9 +54,11 @@ fn d3d11_buffer_host_upload_roundtrip() {
 
     device
         .upload_buffer(&buffer, &[1u32, 2, 3, 4, 5, 6, 7, 8])
-        .expect("the first upload must succeed; without this a failed write is \
+        .expect(
+            "the first upload must succeed; without this a failed write is \
                  indistinguishable from a successful one, and the readback below \
-                 would be asserting against memory nobody wrote");
+                 would be asserting against memory nobody wrote",
+        );
 
     let words = device.download_buffer(&buffer, 0, 64).expect("readback");
     let mut seen = [0u32; 8];
@@ -78,18 +85,21 @@ fn d3d11_buffer_host_upload_roundtrip() {
 
 #[test]
 fn d3d11_the_upload_refuses_a_device_only_buffer_instead_of_writing_nothing() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let buffer = device
         .create_buffer(64, BufferUsage::VERTEX, false)
         .expect("the device-only vertex buffer must be created");
     assert!(buffer.has_gpu_backing());
     assert!(!buffer.is_host_visible());
 
-    let error = device
-        .upload_buffer(&buffer, &[0u8; 16])
-        .expect_err("a device-only buffer has no upload path; the refusal has \
+    let error = device.upload_buffer(&buffer, &[0u8; 16]).expect_err(
+        "a device-only buffer has no upload path; the refusal has \
                      to reach the caller rather than disappear into a \
-                     success-shaped no-op");
+                     success-shaped no-op",
+    );
     let text = format!("{error}");
     assert!(
         text.contains("no upload path"),
@@ -99,7 +109,10 @@ fn d3d11_the_upload_refuses_a_device_only_buffer_instead_of_writing_nothing() {
 
 #[test]
 fn d3d11_device_only_buffer_contents_survive_a_download() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     // A vertex buffer that a vertex stage pulled from cannot be fed by
     // `upload_buffer` (no upload path), but its backing store is still
     // readable through the staging download; zero fill is the content until
@@ -109,12 +122,18 @@ fn d3d11_device_only_buffer_contents_survive_a_download() {
         .expect("the download-test vertex buffer must be created");
     let bytes = device.download_buffer(&buffer, 0, 256).expect("readback");
     assert_eq!(bytes.len(), 256);
-    assert!(bytes.iter().all(|byte| *byte == 0), "a fresh buffer is zeroed");
+    assert!(
+        bytes.iter().all(|byte| *byte == 0),
+        "a fresh buffer is zeroed"
+    );
 }
 
 #[test]
 fn d3d11_texture_creation_roundtrip() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let texture = device
         .create_texture(
             64,
@@ -191,7 +210,10 @@ fn d3d11_texture_creation_roundtrip() {
 
 #[test]
 fn d3d11_texture_upload_download_roundtrip() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     // TRANSFER_* alone produce no D3D11 bind flag: D3D11 has no image-layout
     // barrier culture, copies are always legal, so the usage needs something
     // real to back the object (SAMPLED is the honest carrier here).
@@ -206,13 +228,17 @@ fn d3d11_texture_upload_download_roundtrip() {
         )
         .expect("the upload texture must be created");
     let data: Vec<u8> = (0..64 * 64 * 4).map(|i| (i & 0xff) as u8).collect();
-    device
-        .upload_texture(&texture, &data)
-        .expect("the upload must succeed; a discarded error here would leave the \
-                 readback below asserting against memory nobody wrote");
+    device.upload_texture(&texture, &data).expect(
+        "the upload must succeed; a discarded error here would leave the \
+                 readback below asserting against memory nobody wrote",
+    );
 
     let read_back = device.download_texture(&texture, 0, 0).expect("readback");
-    assert_eq!(read_back.len(), data.len(), "the readback is a different size");
+    assert_eq!(
+        read_back.len(),
+        data.len(),
+        "the readback is a different size"
+    );
     assert_eq!(
         read_back, data,
         "the bytes that were uploaded must come back; a readback of zeros is a \
@@ -222,7 +248,10 @@ fn d3d11_texture_upload_download_roundtrip() {
 
 #[test]
 fn d3d11_exact_width_forced_row_pitch_is_arbitrary() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     // Odd width: nothing in the RHI declares the staging row pitch, so IF the
     // driver pads rows the readback must compact them back to width * 4. The
     // data is number-tagged per row so a silent stride slip cannot reproduce
@@ -243,8 +272,8 @@ fn d3d11_exact_width_forced_row_pitch_is_arbitrary() {
     for y in 0..height {
         for x in 0..width {
             data.push(((x + 97 * y + 3) % 251) as u8);
-            data.push((((y * 5 + 1) % 251)) as u8);
-            data.push((((x * 3 + 2) % 251)) as u8);
+            data.push(((y * 5 + 1) % 251) as u8);
+            data.push(((x * 3 + 2) % 251) as u8);
             data.push(0xff);
         }
     }
@@ -252,8 +281,15 @@ fn d3d11_exact_width_forced_row_pitch_is_arbitrary() {
         .upload_texture(&texture, &data)
         .expect("upload must succeed");
     let read_back = device.download_texture(&texture, 0, 0).expect("readback");
-    assert_eq!(read_back.len(), data.len(), "the readback must be the texel grid, not the staging stride");
-    assert_eq!(read_back, data, "row padding must be compacted away, not handed to the caller");
+    assert_eq!(
+        read_back.len(),
+        data.len(),
+        "the readback must be the texel grid, not the staging stride"
+    );
+    assert_eq!(
+        read_back, data,
+        "row padding must be compacted away, not handed to the caller"
+    );
 }
 
 // Bug №738: the upload built its staging with `MipLevels: 1, ArraySize: 1`
@@ -267,7 +303,10 @@ fn d3d11_exact_width_forced_row_pitch_is_arbitrary() {
 // Map results) travel to the caller instead of being assumed.
 #[test]
 fn d3d11_device_texture_mip_chain_round_trip() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let texture = device
         .create_texture(
             64,
@@ -297,10 +336,10 @@ fn d3d11_device_texture_mip_chain_round_trip() {
     data.extend_from_slice(&mip1);
     data.extend_from_slice(&mip2);
 
-    device
-        .upload_texture(&texture, &data)
-        .expect("the mip-chain upload must succeed; a silently inert copy here \
-                 would leave the readbacks asserting against memory nobody wrote");
+    device.upload_texture(&texture, &data).expect(
+        "the mip-chain upload must succeed; a silently inert copy here \
+                 would leave the readbacks asserting against memory nobody wrote",
+    );
     assert_eq!(device.download_texture(&texture, 0, 0).unwrap(), mip0);
     assert_eq!(
         device.download_texture(&texture, 1, 0).unwrap(),
@@ -342,7 +381,10 @@ fn d3d11_device_texture_mip_chain_round_trip() {
 /// to a batch the driver merely accepted.
 #[test]
 fn d3d11_device_wait_idle_drains_submitted_work() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let texture = device
         .create_texture(
             32,
@@ -386,7 +428,10 @@ fn d3d11_device_wait_idle_drains_submitted_work() {
 
 #[test]
 fn d3d11_the_invalid_texture_description_is_an_error_and_not_a_stand_in() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let desc = TextureDesc {
         width: 0,
         height: 8,
@@ -410,7 +455,10 @@ fn d3d11_the_invalid_texture_description_is_an_error_and_not_a_stand_in() {
 
 #[test]
 fn d3d11_a_view_of_a_texture_without_an_image_is_an_error() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let cpu_only = Texture::new(TextureDesc {
         width: 8,
         height: 8,
@@ -444,7 +492,10 @@ fn d3d11_a_view_of_a_texture_without_an_image_is_an_error() {
 
 #[test]
 fn d3d11_sampler_creation() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let sampler = device
         .create_sampler(AddressMode::ClampToEdge, FilterMode::Linear, 16.0)
         .expect("the anisotropy-unclamped sampler must be created");
@@ -454,7 +505,10 @@ fn d3d11_sampler_creation() {
 
 #[test]
 fn d3d11_shader_module_takes_dx_bytes_and_refuses_junk() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let backend = device
         .backend_resource()
         .expect("a D3D11 device has a backend resource");
@@ -485,11 +539,11 @@ fn d3d11_shader_module_takes_dx_bytes_and_refuses_junk() {
         entry_point: None,
         name: Some("d3d11/resources junk".into()),
     };
-    let error = backend
-        .create_shader_module(&junk)
-        .expect_err("bytes that are not a shader container must be refused here, \
+    let error = backend.create_shader_module(&junk).expect_err(
+        "bytes that are not a shader container must be refused here, \
                      not by the driver much later and with a message about the \
-                     shader");
+                     shader",
+    );
     let text = format!("{error}");
     assert!(
         text.contains("DXBC"),
@@ -499,7 +553,10 @@ fn d3d11_shader_module_takes_dx_bytes_and_refuses_junk() {
 
 #[test]
 fn d3d11_the_pipeline_formats_outside_dx_are_refused() {
-    let device = open_d3d11_device();
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
     let backend = device.backend_resource().unwrap();
     let desc = ShaderModuleDesc {
         code: b"".to_vec(),

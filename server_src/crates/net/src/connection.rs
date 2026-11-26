@@ -8,6 +8,7 @@ use rfs_core::time::TICK_RATE;
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::warn;
 use uuid::Uuid;
@@ -42,11 +43,6 @@ pub fn max_payload_len(config: &ConnectionConfig) -> usize {
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Bug №215: retransmit cadence. 250 ms is a conservative RTO for the
-/// loopback/LAN profiles this server actually runs; the retry budget bounds
-/// a retransmit storm to ~2.5 s, after which the entry is declared lost and
-/// the connection timeout finishes the session.
-pub const RETRANSMIT_TIMEOUT_MS: u64 = 250;
 pub const RETRANSMIT_MAX_RETRIES: u32 = 10;
 /// Entries one pass may re-emit per connection; the next pass 33 ms later
 /// naturally throttles a burst instead of spending a whole tick socket on it.
@@ -446,24 +442,12 @@ impl Connection {
         *self.player_entity.lock()
     }
 
-    pub fn set_player_entity(&self, player_entity: Option<EntityId>) {
-        *self.player_entity.lock() = player_entity;
-    }
-
     pub fn ship_entity(&self) -> Option<EntityId> {
         *self.ship_entity.lock()
     }
 
-    pub fn set_ship_entity(&self, ship_entity: Option<EntityId>) {
-        *self.ship_entity.lock() = ship_entity;
-    }
-
     pub fn interest_entities(&self) -> Vec<EntityId> {
         self.interest_entities.lock().clone()
-    }
-
-    pub fn set_interest_entities(&self, entities: Vec<EntityId>) {
-        *self.interest_entities.lock() = entities;
     }
 
     pub fn next_sequence(&self) -> u32 {
@@ -590,9 +574,13 @@ impl Connection {
                 // reader to ignore the log.
                 Vec::new()
             }
-            Some(PacketType::Connect) => {
-                // Same: `NetServer` performs the handshake and the version
-                // check. Also on the normal path, once per client.
+            Some(PacketType::Connect)
+            | Some(PacketType::ConnectConfirm)
+            | Some(PacketType::ConnectChallenge)
+            | Some(PacketType::ConnectAccept) => {
+                // Handled at NetServer level during connect handshake. A
+                // duplicate/retried handshake packet on an already-connected
+                // session is harmless and should not be logged as unhandled.
                 Vec::new()
             }
             Some(other) => {
@@ -823,7 +811,7 @@ impl Connection {
 
     pub fn send_state_delta(&self, delta: StateDeltaPacket) -> Vec<OutgoingPacket> {
         match self.serialize_state_delta(delta) {
-            Some(bytes) => self.send_state_delta_bytes(bytes),
+            Some(bytes) => self.send_state_delta_bytes(Arc::new(bytes)),
             None => Vec::new(),
         }
     }
@@ -844,7 +832,9 @@ impl Connection {
     /// server serializes it once per round and reuses the bytes (the per-client
     /// sequence header is still fresh here, which is why the cache lives at the
     /// payload level and never below).
-    pub fn send_state_delta_bytes(&self, serialized: Vec<u8>) -> Vec<OutgoingPacket> {
+    ///
+    /// Bug #818: accepts shared bytes so cache hits avoid cloning payload content.
+    pub fn send_state_delta_bytes(&self, serialized: Arc<Vec<u8>>) -> Vec<OutgoingPacket> {
         let mut packets = Vec::new();
 
         if serialized.len() <= max_payload_len(&self.config) {
@@ -857,7 +847,8 @@ impl Connection {
             );
             packets.extend(OutgoingPacket::raw(header, serialized));
         } else {
-            packets.extend(self.fragment_large_packet(PacketType::StateDelta, serialized));
+            packets
+                .extend(self.fragment_large_packet(PacketType::StateDelta, (*serialized).clone()));
         }
         packets
     }
@@ -1151,8 +1142,9 @@ impl Connection {
             *hcr = hcr.wrapping_add(1);
         }
 
-        // Bound the memory. Forget the gap furthest from the contiguous mark —
-        // in ring terms that is the OLDEST one still outstanding.
+        // Bound the memory. Forget the gap furthest ahead of the contiguous
+        // mark (largest ring distance from hcr), i.e. the newest outstanding
+        // gap, to keep memory bounded under pathological loss/reordering.
         while gaps.len() > SACK_TRACKED_GAPS {
             let hcr_snapshot = *hcr;
             let oldest = gaps
@@ -1229,14 +1221,14 @@ impl Connection {
     /// (№167) is keyed on it, so a retransmit slots into the same hole it
     /// fell out of — while the header carries OUR CURRENT receive state, so
     /// the retransmit doubles as fresh ack traffic for the peer's own queue
-    /// GC. Timeout/retries are constants: the RTT is measured already (№12)
-    /// but an adaptive timeout is a tuning knob, not a correctness gap.
+    /// GC. Bug №898/899: adaptive RTO from smoothed RTT (EWMA), clamped.
+    /// Keeps fast LAN recovery while bounding retries on high-latency links.
     pub fn collect_retransmits(&self) -> Vec<OutgoingPacket> {
-        self.collect_retransmits_with(
-            Duration::from_millis(RETRANSMIT_TIMEOUT_MS),
-            RETRANSMIT_MAX_RETRIES,
-            RETRANSMIT_MAX_PER_PASS,
-        )
+        let rtt = *self.rtt.lock();
+        let rto = rtt
+            .saturating_mul(2)
+            .clamp(Duration::from_millis(50), Duration::from_millis(500));
+        self.collect_retransmits_with(rto, RETRANSMIT_MAX_RETRIES, RETRANSMIT_MAX_PER_PASS)
     }
 
     /// Bug №215: the same pass with injectable timing. Exposed because the
@@ -1338,7 +1330,9 @@ impl Connection {
 #[derive(Debug, Clone)]
 pub struct OutgoingPacket {
     pub header: PacketHeader,
-    pub payload: Vec<u8>,
+    /// Bug #818: shared payload bytes. Delta-cache hits can reuse the same
+    /// serialized payload across clients without cloning the content.
+    pub payload: Arc<Vec<u8>>,
 }
 
 impl OutgoingPacket {
@@ -1356,7 +1350,8 @@ impl OutgoingPacket {
         Self::raw(header, payload)
     }
 
-    pub fn raw(mut header: PacketHeader, payload: Vec<u8>) -> Option<Self> {
+    pub fn raw(mut header: PacketHeader, payload: impl Into<Arc<Vec<u8>>>) -> Option<Self> {
+        let payload = payload.into();
         let len = match u16::try_from(payload.len()) {
             Ok(len) => len,
             Err(_) => {
@@ -1404,7 +1399,11 @@ mod wire_budget_tests {
             crate::client::WIRE_LIMIT,
             "client::WIRE_LIMIT must alias connection::WIRE_LIMIT"
         );
-        assert_eq!(super::WIRE_LIMIT, 1024 * 1024, "the wire budget stays the number the framings fragment against");
+        assert_eq!(
+            super::WIRE_LIMIT,
+            1024 * 1024,
+            "the wire budget stays the number the framings fragment against"
+        );
     }
 }
 
@@ -2027,11 +2026,7 @@ mod quiet_client_traffic_tests {
             }
         }
 
-        fn record_debug(
-            &mut self,
-            field: &tracing::field::Field,
-            value: &dyn std::fmt::Debug,
-        ) {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
             if field.name() == "message" {
                 self.0.push_str(&format!("{value:?}"));
             }
@@ -2103,10 +2098,13 @@ mod quiet_client_traffic_tests {
     }
 
     /// The wire body of an ordinary resync request (№267 (A)): the layer the
-    /// client wants healed in full. Ungated (№216 lists its set explicitly),
-    /// applied by NetServer's own dispatch.
+    /// client wants healed in full; session is checked by NetServer before dispatch.
     fn resync_request_payload() -> Vec<u8> {
-        rfs_core::packet::encode(&ResyncRequestPacket { layer: 2 }).unwrap()
+        rfs_core::packet::encode(&ResyncRequestPacket {
+            layer: 2,
+            session: 0,
+        })
+        .unwrap()
     }
 
     #[test]

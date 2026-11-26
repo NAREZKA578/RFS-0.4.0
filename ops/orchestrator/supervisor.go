@@ -564,9 +564,13 @@ func (s *Supervisor) ExecCommand(name, command string, cmdArgs []string) (map[st
 	return CommandOnProfile(&p, command, cmdArgs)
 }
 
-// ExecAll runs a control command on all running instances. It returns the
+// ExecAll runs a control command on all running profiles. It returns the
 // per-profile errors and prints nothing: printing would pour raw JSON onto
 // the dashboard's fullscreen TUI (Bug №778).
+//
+// Bug №841: also target detached profiles reachable through control ports, so
+// dashboard-wide commands (e.g. say-all) do not silently skip live servers that
+// are not managed by this process instance.
 func (s *Supervisor) ExecAll(command string, cmdArgs []string) map[string]error {
 	s.mu.RLock()
 	instances := make(map[string]*Instance, len(s.instances))
@@ -578,6 +582,23 @@ func (s *Supervisor) ExecAll(command string, cmdArgs []string) map[string]error 
 	results := make(map[string]error, len(instances))
 	for name, inst := range instances {
 		_, results[name] = inst.ExecCommand(command, cmdArgs)
+	}
+
+	store, err := NewStore(s.profileDir)
+	if err != nil {
+		return results
+	}
+	names, err := store.List()
+	if err != nil {
+		return results
+	}
+	for _, name := range names {
+		if _, ok := instances[name]; ok {
+			continue
+		}
+		if _, err := s.ExecCommand(name, command, cmdArgs); err == nil {
+			results[name] = nil
+		}
 	}
 	return results
 }

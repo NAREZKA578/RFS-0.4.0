@@ -209,8 +209,7 @@ impl MatchConfig {
                  intended arrangement"
             );
         }
-        self.validate_control()
-            .context("control")?;
+        self.validate_control().context("control")?;
         Ok(())
     }
 
@@ -222,8 +221,10 @@ impl MatchConfig {
         let c = &self.control;
         if c.enabled {
             if c.port == 0 {
-                anyhow::bail!("control.port must be a fixed port, not 0 — ctl reads the \
-                               port from this file and cannot discover a random one");
+                anyhow::bail!(
+                    "control.port must be a fixed port, not 0 — ctl reads the \
+                               port from this file and cannot discover a random one"
+                );
             }
             if c.max_connections == 0 {
                 anyhow::bail!("control.max_connections must be at least 1");
@@ -236,8 +237,10 @@ impl MatchConfig {
                 );
             }
             if c.max_line_bytes < 1024 {
-                anyhow::bail!("control.max_line_bytes must be at least 1024 — a smaller \
-                               cap breaks the `perf:` line's own length on its way in");
+                anyhow::bail!(
+                    "control.max_line_bytes must be at least 1024 — a smaller \
+                               cap breaks the `perf:` line's own length on its way in"
+                );
             }
             if c.max_line_bytes > 4 * 1024 * 1024 {
                 anyhow::bail!("control.max_line_bytes {} exceeds 4 MiB", c.max_line_bytes);
@@ -259,6 +262,11 @@ impl MatchConfig {
             if let Some(file) = &c.action_log_file {
                 if file.trim().is_empty() {
                     anyhow::bail!("control.action_log_file must name a file, not a blank string");
+                }
+            }
+            if let Some(file) = &c.ban_file {
+                if file.trim().is_empty() {
+                    anyhow::bail!("control.ban_file must name a file, not a blank string");
                 }
             }
         }
@@ -451,41 +459,68 @@ mod config_tests {
         let cases: Vec<(&str, ControlConfig)> = vec![
             (
                 "control.port",
-                ControlConfig { port: 0, ..ControlConfig::default() },
+                ControlConfig {
+                    port: 0,
+                    ..ControlConfig::default()
+                },
             ),
             (
                 "control.max_connections",
-                ControlConfig { max_connections: 0, ..ControlConfig::default() },
+                ControlConfig {
+                    max_connections: 0,
+                    ..ControlConfig::default()
+                },
             ),
             (
                 "control.max_connections",
-                ControlConfig { max_connections: 33, ..ControlConfig::default() },
+                ControlConfig {
+                    max_connections: 33,
+                    ..ControlConfig::default()
+                },
             ),
             (
                 "control.max_line_bytes",
-                ControlConfig { max_line_bytes: 512, ..ControlConfig::default() },
+                ControlConfig {
+                    max_line_bytes: 512,
+                    ..ControlConfig::default()
+                },
             ),
             (
                 "control.commands_per_second",
-                ControlConfig { commands_per_second: 0, ..ControlConfig::default() },
+                ControlConfig {
+                    commands_per_second: 0,
+                    ..ControlConfig::default()
+                },
             ),
             (
                 "control.max_bad_tokens",
-                ControlConfig { max_bad_tokens: 0, ..ControlConfig::default() },
+                ControlConfig {
+                    max_bad_tokens: 0,
+                    ..ControlConfig::default()
+                },
             ),
             (
                 "control.bad_token_cooldown_s",
-                ControlConfig { bad_token_cooldown_s: 0, ..ControlConfig::default() },
+                ControlConfig {
+                    bad_token_cooldown_s: 0,
+                    ..ControlConfig::default()
+                },
             ),
             (
                 "control.token_file",
-                ControlConfig { token_file: Some("   ".into()), ..ControlConfig::default() },
+                ControlConfig {
+                    token_file: Some("   ".into()),
+                    ..ControlConfig::default()
+                },
             ),
             // Stage 2 (А.2 item 6): a journal the operator named but did not
             // name a file for is the same nonsense any other blank field is.
             (
                 "control.action_log_file",
-                ControlConfig { action_log_file: Some("   ".into()), ..ControlConfig::default() },
+                ControlConfig {
+                    action_log_file: Some("   ".into()),
+                    ..ControlConfig::default()
+                },
             ),
         ];
         for (field, control) in cases {
@@ -494,7 +529,9 @@ mod config_tests {
                 control,
                 ..MatchConfig::default()
             };
-            let err = config.validate().expect_err(&format!("{field} must refuse"));
+            let err = config
+                .validate()
+                .expect_err(&format!("{field} must refuse"));
             assert!(
                 format!("{err:#}").contains(field),
                 "the refusal must name {field}: {err:#}"

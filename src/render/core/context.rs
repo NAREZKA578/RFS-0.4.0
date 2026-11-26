@@ -6,13 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::settings::GraphicsSettings;
-use crate::rhi::core::Queue;
 use crate::render::core::resource_manager::ResourceManager;
+use crate::rhi::core::Queue;
 use crate::rhi::resource::{Texture, TextureView, TextureViewDesc, TextureViewType};
 use crate::rhi::swapchain::{SwapChain, SwapChainDesc};
-use crate::rhi::types::{
-    Extent2D, Format, QueueFlags, TextureAspectFlags, TextureUsage,
-};
+use crate::rhi::types::{Extent2D, Format, QueueFlags, TextureAspectFlags, TextureUsage};
 use crate::rhi::Device;
 use glam::Vec3;
 
@@ -164,8 +162,8 @@ impl RenderContext {
             resolution,
             settings,
             config,
-        depth_texture: None,
-        depth_view: None,
+            depth_texture: None,
+            depth_view: None,
             render_target: None,
             swapchain_generation: 0,
             presentation_format: None,
@@ -206,6 +204,22 @@ impl RenderContext {
     fn create_depth_texture(&mut self) {
         let depth_format = Format::D32_SFLOAT;
 
+        // A zero-sized depth target cannot be created by any backend. This can
+        // happen transiently during resize/minimize; leaving stale depth state
+        // around would bind a mismatched size, so drop it and let a later
+        // non-zero frame recreate it.
+        if self.resolution.width == 0 || self.resolution.height == 0 {
+            if let Some(old) = self.depth_view.take() {
+                self.device.release_texture_view(&old);
+            }
+            if let Some(old) = self.depth_texture.take() {
+                self.device.release_texture(&old);
+            }
+            self.depth_texture = None;
+            self.depth_view = None;
+            return;
+        }
+
         // Bug №289: the previous depth texture is released here, not dropped.
         // Assigning over `depth_texture`/`depth_view` used to look like cleanup and
         // was not: dropping the Rust handle leaves the Vulkan image and its view in
@@ -238,7 +252,7 @@ impl RenderContext {
                 // failure is reported here, from the creation, and the frame
                 // is left without a depth target — which any pass that needs
                 // one will report honestly instead of failing later.
-                eprintln!("[render] depth texture creation failed: {e}");
+                crate::error!("render_context", "depth texture creation failed: {e}");
                 self.depth_texture = None;
                 self.depth_view = None;
                 return;
@@ -263,7 +277,7 @@ impl RenderContext {
             Err(e) => {
                 // Reported here rather than left as a silent CPU stub: a depth
                 // view that looks valid and is not is worse than none at all.
-                eprintln!("[render] depth view creation failed: {e}");
+                crate::error!("render_context", "depth view creation failed: {e}");
                 self.depth_texture = None;
                 self.depth_view = None;
             }
@@ -342,7 +356,10 @@ impl RenderContext {
     /// exactly when a pass must not draw into it.
     pub fn acquired_image(&self) -> Option<(u64, u64)> {
         let index = self.swapchain_image_index as usize;
-        match (self.presentation_images.get(index), self.presentation_views.get(index)) {
+        match (
+            self.presentation_images.get(index),
+            self.presentation_views.get(index),
+        ) {
             (Some(&image), Some(&view)) => Some((image, view)),
             _ => None,
         }

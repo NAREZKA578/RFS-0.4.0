@@ -146,8 +146,9 @@ impl NetBridge {
     /// net client spawns its tasks with `tokio::spawn`, which panics outside
     /// a runtime.
     pub fn start(config: NetBridgeConfig) -> Result<Self, String> {
-        let (report_tx, report_rx) =
-            std::sync::mpsc::channel::<Result<(Arc<NetClient>, tokio_mpsc::Receiver<ClientEvent>), String>>();
+        let (report_tx, report_rx) = std::sync::mpsc::channel::<
+            Result<(Arc<NetClient>, tokio_mpsc::Receiver<ClientEvent>), String>,
+        >();
         let (commands_tx, mut commands_rx) = tokio_mpsc::unbounded_channel::<NetCommand>();
 
         let worker = std::thread::Builder::new()
@@ -199,19 +200,10 @@ impl NetBridge {
                     client.connect();
                     let _ = report_tx.send(Ok((client.clone(), events)));
 
-                    // Park in the command loop: this keeps the reactor driving
-                    // the net client's tasks. `std::future::pending` never
-                    // resolves, so only a command can break the loop.
-                    loop {
-                        tokio::select! {
-                            _ = std::future::pending::<()>() => unreachable!("pending never resolves"),
-                            command = commands_rx.recv() => {
-                                match command {
-                                    Some(NetCommand::Shutdown) | None => break,
-                                }
-                            }
-                        }
-                    }
+                    // Park until the render thread asks to shut down (or drops
+                    // the command channel). This keeps the reactor driving the
+                    // net client's tasks.
+                    let _ = commands_rx.recv().await;
 
                     // Local farewell. The server frees the slot either on this
                     // datagram or on its timeout sweep; the client itself is
@@ -313,9 +305,10 @@ impl NetBridge {
     /// draining a queue of worlds that are already stale. Every pull that
     /// returns a snapshot counts in [`NetBridge::snapshots_seen`].
     ///
-    /// This slice only consumes it for the stats line — the loop draws its
-    /// own local scene. Rendering the server's world is the next slice, and
-    /// this is the exact handle it will read.
+    /// The main loop consumes the latest snapshot for world sync/rendering
+    /// (see `src/main.rs`, server-world apply path) and also uses bridge
+    /// stats for diagnostics. This returns the newest coalesced snapshot,
+    /// if any has arrived since the previous pull.
     pub fn take_latest_state(&mut self) -> Option<Arc<Snapshot>> {
         match self.client.take_latest_state() {
             Some(ClientEvent::StateUpdate { snapshot }) => {

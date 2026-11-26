@@ -7,8 +7,7 @@ use glam::{Vec2, Vec3, Vec4};
 use std::time::Duration;
 
 /// Emitter shape
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum EmitterShape {
     #[default]
     Point,
@@ -19,7 +18,6 @@ pub enum EmitterShape {
     Line,
     Circle,
 }
-
 
 /// Particle emitter configuration
 #[derive(Debug, Clone)]
@@ -110,7 +108,10 @@ static NEXT_EMITTER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 
 impl ParticleEmitter {
     pub fn new(config: ParticleEmitterConfig) -> Self {
-        Self::with_id(config, NEXT_EMITTER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        Self::with_id(
+            config,
+            NEXT_EMITTER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     fn with_id(config: ParticleEmitterConfig, emitter_id: u32) -> Self {
@@ -242,15 +243,14 @@ impl ParticleEmitter {
         // Remove dead particles and return them to the free list (the pool
         // must recycle, otherwise the emitter dies after max_particles).
         let mut died = Vec::new();
-        self.active_particles
-            .retain(|&index| {
-                if self.particles[index].is_alive() {
-                    true
-                } else {
-                    died.push(index);
-                    false
-                }
-            });
+        self.active_particles.retain(|&index| {
+            if self.particles[index].is_alive() {
+                true
+            } else {
+                died.push(index);
+                false
+            }
+        });
         self.free_particles.extend(died);
 
         // Emit new particles with fractional accumulator (small rates like
@@ -283,23 +283,22 @@ impl ParticleEmitter {
     }
 
     fn emit_particle(&mut self) {
-        if self.free_particles.is_empty() {
+        let Some(index) = self.free_particles.pop() else {
             return;
-        }
-
-        let index = self.free_particles.pop().unwrap();
+        };
+        let mut rng = rand::thread_rng();
 
         // Bug №234: `set_scale` wrote a value nothing read — the emission
         // volume never grew with the emitter. The random shape offset is a
         // local quantity and must scale with the emitter.
         // Compute values before taking a mutable borrow of `particles`
-        let position = self.position + self.scale * self.get_random_position_in_shape();
-        let velocity = self.config.particle_velocity + self.get_random_velocity();
-        let size = self.config.particle_size + self.get_random_size();
-        let color = self.config.particle_color + self.get_random_color();
-        let max_lifetime = self.config.particle_lifetime + self.get_random_lifetime();
+        let position = self.position + self.scale * self.get_random_position_in_shape(&mut rng);
+        let velocity = self.config.particle_velocity + self.get_random_velocity(&mut rng);
+        let size = self.config.particle_size + self.get_random_size(&mut rng);
+        let color = self.config.particle_color + self.get_random_color(&mut rng);
+        let max_lifetime = self.config.particle_lifetime + self.get_random_lifetime(&mut rng);
         let rotation = self.rotation.x;
-        let rotation_speed = self.config.rotation_speed + self.get_random_rotation_speed();
+        let rotation_speed = self.config.rotation_speed + self.get_random_rotation_speed(&mut rng);
         let texture_index = self.config.texture_index;
 
         let particle = &mut self.particles[index];
@@ -322,14 +321,10 @@ impl ParticleEmitter {
         self.particles_emitted += 1;
     }
 
-    fn get_random_position_in_shape(&self) -> Vec3 {
+    fn get_random_position_in_shape(&self, rng: &mut impl rand::Rng) -> Vec3 {
         match self.config.emitter_shape {
             EmitterShape::Point => Vec3::ZERO,
             EmitterShape::Sphere => {
-                
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
-
                 let radius = self.config.emitter_size.x;
                 let theta = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
                 let phi = rng.gen_range(0.0..std::f32::consts::PI);
@@ -341,9 +336,6 @@ impl ParticleEmitter {
                 )
             }
             EmitterShape::Box => {
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
-
                 // Bug №189: `gen_range(-s..s)` with s == 0.0 is an empty range
                 // that panics on a path the default configuration can reach. A
                 // zero extent must sample to (almost) zero, not abort.
@@ -358,8 +350,6 @@ impl ParticleEmitter {
             }
             EmitterShape::Cone => {
                 // Cone along +Y with base radius emitter_size.x, height emitter_size.y.
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
                 let h: f32 = rng.gen_range(0.0..self.config.emitter_size.y.max(0.001));
                 let r = self.config.emitter_size.x * (h / self.config.emitter_size.y.max(0.001));
                 let theta: f32 = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
@@ -367,8 +357,6 @@ impl ParticleEmitter {
                 Vec3::new(rr * theta.cos(), h, rr * theta.sin())
             }
             EmitterShape::Cylinder => {
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
                 let theta: f32 = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
                 let rr: f32 = rng.gen_range(0.0..self.config.emitter_size.x.max(0.001));
                 // Bug №189: the height range is empty when the extent is 0.0.
@@ -377,14 +365,10 @@ impl ParticleEmitter {
                 Vec3::new(rr * theta.cos(), h, rr * theta.sin())
             }
             EmitterShape::Line => {
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
                 let t: f32 = rng.gen_range(-1.0..1.0);
                 self.config.emitter_size * t
             }
             EmitterShape::Circle => {
-                use rand::Rng;
-                let mut rng = rand::thread_rng();
                 let theta: f32 = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
                 let rr: f32 = rng.gen_range(0.0..self.config.emitter_size.x.max(0.001));
                 Vec3::new(rr * theta.cos(), 0.0, rr * theta.sin())
@@ -392,43 +376,33 @@ impl ParticleEmitter {
         }
     }
 
-    fn get_random_velocity(&self) -> Vec3 {
-        let mut rng = rand::thread_rng();
-
-        let vx = Self::safe_range(&mut rng, self.config.particle_velocity_variation.x);
-        let vy = Self::safe_range(&mut rng, self.config.particle_velocity_variation.y);
-        let vz = Self::safe_range(&mut rng, self.config.particle_velocity_variation.z);
+    fn get_random_velocity(&self, rng: &mut impl rand::Rng) -> Vec3 {
+        let vx = Self::safe_range(rng, self.config.particle_velocity_variation.x);
+        let vy = Self::safe_range(rng, self.config.particle_velocity_variation.y);
+        let vz = Self::safe_range(rng, self.config.particle_velocity_variation.z);
         Vec3::new(vx, vy, vz)
     }
 
-    fn get_random_size(&self) -> Vec2 {
-        let mut rng = rand::thread_rng();
-
-        let sx = Self::safe_range(&mut rng, self.config.particle_size_variation.x);
-        let sy = Self::safe_range(&mut rng, self.config.particle_size_variation.y);
+    fn get_random_size(&self, rng: &mut impl rand::Rng) -> Vec2 {
+        let sx = Self::safe_range(rng, self.config.particle_size_variation.x);
+        let sy = Self::safe_range(rng, self.config.particle_size_variation.y);
         Vec2::new(sx, sy)
     }
 
-    fn get_random_color(&self) -> Vec4 {
-        let mut rng = rand::thread_rng();
-
-        let cx = Self::safe_range(&mut rng, self.config.particle_color_variation.x);
-        let cy = Self::safe_range(&mut rng, self.config.particle_color_variation.y);
-        let cz = Self::safe_range(&mut rng, self.config.particle_color_variation.z);
-        let cw = Self::safe_range(&mut rng, self.config.particle_color_variation.w);
+    fn get_random_color(&self, rng: &mut impl rand::Rng) -> Vec4 {
+        let cx = Self::safe_range(rng, self.config.particle_color_variation.x);
+        let cy = Self::safe_range(rng, self.config.particle_color_variation.y);
+        let cz = Self::safe_range(rng, self.config.particle_color_variation.z);
+        let cw = Self::safe_range(rng, self.config.particle_color_variation.w);
         Vec4::new(cx, cy, cz, cw)
     }
 
-    fn get_random_lifetime(&self) -> f32 {
-        let mut rng = rand::thread_rng();
-
-        Self::safe_range(&mut rng, self.config.particle_lifetime_variation)
+    fn get_random_lifetime(&self, rng: &mut impl rand::Rng) -> f32 {
+        Self::safe_range(rng, self.config.particle_lifetime_variation)
     }
 
-    fn get_random_rotation_speed(&self) -> f32 {
-        let mut rng = rand::thread_rng();
-
-        Self::safe_range(&mut rng, self.config.rotation_speed_variation)
+    fn get_random_rotation_speed(&self, rng: &mut impl rand::Rng) -> f32 {
+        Self::safe_range(rng, self.config.rotation_speed_variation)
     }
 
     fn safe_range(rng: &mut impl rand::Rng, variation: f32) -> f32 {
@@ -611,11 +585,7 @@ mod bug_234_235_236_189 {
         let live = emitter.live_particles();
         assert!(!live.is_empty(), "the default config must spawn particles");
         let ids: BTreeSet<u32> = live.iter().map(|p| p.emitter_id).collect();
-        assert_eq!(
-            ids.len(),
-            1,
-            "one emitter must own one id, got {ids:?}"
-        );
+        assert_eq!(ids.len(), 1, "one emitter must own one id, got {ids:?}");
         assert_eq!(*ids.iter().next().unwrap(), emitter.emitter_id);
     }
 
@@ -626,9 +596,17 @@ mod bug_234_235_236_189 {
         assert_eq!(emitter.particle_count(), 0);
 
         emitter.update(Duration::from_millis(100));
-        assert_eq!(emitter.particle_count(), 7, "the first interval fires a burst");
+        assert_eq!(
+            emitter.particle_count(),
+            7,
+            "the first interval fires a burst"
+        );
         emitter.update(Duration::from_millis(100));
-        assert_eq!(emitter.particle_count(), 14, "the second interval fires again");
+        assert_eq!(
+            emitter.particle_count(),
+            14,
+            "the second interval fires again"
+        );
     }
 
     #[test]
@@ -643,7 +621,11 @@ mod bug_234_235_236_189 {
         // Half an interval after the reset the schedule has not fired yet; a
         // carry-over timer from the old run would have.
         emitter.update(Duration::from_millis(95));
-        assert_eq!(emitter.particle_count(), 0, "the reset must clear the burst timer");
+        assert_eq!(
+            emitter.particle_count(),
+            0,
+            "the reset must clear the burst timer"
+        );
         emitter.update(Duration::from_millis(5));
         assert_eq!(emitter.particle_count(), 7, "then the next interval fires");
     }
@@ -656,7 +638,11 @@ mod bug_234_235_236_189 {
 
         emitter.set_emitting(false);
         emitter.update(Duration::from_millis(100));
-        assert_eq!(emitter.particle_count(), 0, "a stopped emitter must not burst");
+        assert_eq!(
+            emitter.particle_count(),
+            0,
+            "a stopped emitter must not burst"
+        );
     }
 
     // Bug №189: zero extents reached gen_range(-0..0), which panics.

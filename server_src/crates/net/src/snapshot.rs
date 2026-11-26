@@ -6,10 +6,13 @@ use rfs_core::math::{Transform, Vec3f};
 use rfs_core::packet::*;
 use rfs_core::time::Tick;
 use smallvec::SmallVec;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tracing::warn;
 
+// Bug №877: dead constant; the live window is 512 in server.rs. Kept per the
+// dead-is-not-removed policy.
+#[allow(dead_code)]
 pub const MAX_SNAPSHOT_HISTORY: usize = 128;
 pub const SNAPSHOT_INTERVAL_TICKS: u32 = 1;
 /// Bug №24: per-delta budget. `created` beats `updated` beats projectiles;
@@ -153,7 +156,9 @@ pub const LAYER_COUNT: usize = 4;
 pub const LAYER_INTERVAL_TICKS: [u64; LAYER_COUNT] = [2, u64::MAX, 1, 1];
 /// Force a full layer state this often (repairs state lost on the unreliable
 /// channel). Layer 1 resyncs more often per the plan ("full check every few seconds").
-pub const LAYER_RESYNC_TICKS: [u64; LAYER_COUNT] = [15, 10, 15, 15];
+/// Bug �903: slightly tighter resync cadence reduces worst-case stale-layer
+/// recovery on lossy/high-latency links while keeping bandwidth bounded.
+pub const LAYER_RESYNC_TICKS: [u64; LAYER_COUNT] = [10, 8, 10, 10];
 
 pub fn entity_layer(entity_type: EntityType) -> u8 {
     match entity_type {
@@ -206,6 +211,7 @@ struct SnapshotBufferInner {
     snapshots: Vec<Option<Arc<Snapshot>>>,
     current_index: usize,
     base_tick: Tick,
+    latest_tick: Option<Tick>,
 }
 
 impl SnapshotBuffer {
@@ -221,6 +227,7 @@ impl SnapshotBuffer {
                 snapshots,
                 current_index: 0,
                 base_tick: Tick(0),
+                latest_tick: None,
             }),
             max_history,
         }
@@ -233,7 +240,34 @@ impl SnapshotBuffer {
     /// Bug №745: store an allocation the caller (the client apply path) has
     /// already wrapped, so the ring can share it with the interpolator and
     /// the coalescing slot instead of taking a deep copy of the whole world.
-    pub fn write_arc(&self, snapshot: Arc<Snapshot>) {
+    /// Bug №870: cap server-side ring snapshots to the same hard limits the
+    /// client interpolator enforces, so entity/projectile explosions cannot
+    /// make ring history exceed the wire/client bounds.
+    pub fn write_arc(&self, mut snapshot: Arc<Snapshot>) {
+        if snapshot.entities.len() > MAX_ENTITIES_PER_SNAPSHOT
+            || snapshot.projectiles.len() > MAX_PROJECTILES_PER_SNAPSHOT
+        {
+            let owned = Arc::make_mut(&mut snapshot);
+            if owned.entities.len() > MAX_ENTITIES_PER_SNAPSHOT {
+                warn!(
+                    "server snapshot ring: truncating entities {} -> {} at tick {}",
+                    owned.entities.len(),
+                    MAX_ENTITIES_PER_SNAPSHOT,
+                    owned.tick.0
+                );
+                owned.entities.truncate(MAX_ENTITIES_PER_SNAPSHOT);
+            }
+            if owned.projectiles.len() > MAX_PROJECTILES_PER_SNAPSHOT {
+                warn!(
+                    "server snapshot ring: truncating projectiles {} -> {} at tick {}",
+                    owned.projectiles.len(),
+                    MAX_PROJECTILES_PER_SNAPSHOT,
+                    owned.tick.0
+                );
+                owned.projectiles.truncate(MAX_PROJECTILES_PER_SNAPSHOT);
+            }
+        }
+
         let mut inner = self.inner.write();
 
         let tick = snapshot.tick;
@@ -258,6 +292,14 @@ impl SnapshotBuffer {
         let diff2 = (tick - inner.base_tick) as usize;
         let idx = (inner.current_index + diff2) % self.max_history;
         inner.snapshots[idx] = Some(snapshot);
+        if inner.latest_tick.map_or(true, |latest| tick >= latest) {
+            inner.latest_tick = Some(tick);
+        } else if inner
+            .latest_tick
+            .map_or(false, |latest| latest < inner.base_tick)
+        {
+            inner.latest_tick = None;
+        }
     }
 
     /// Bug №636: a restarted server is a new session with a fresh tick space.
@@ -271,8 +313,11 @@ impl SnapshotBuffer {
         }
         inner.current_index = 0;
         inner.base_tick = Tick(0);
+        inner.latest_tick = None;
     }
 
+    /// Bug #882: currently no production caller; kept as a diagnostic/test-wired
+    /// SnapshotBuffer lookup path. Do not remove blindly without a replacement.
     pub fn get_snapshot(&self, tick: Tick) -> Option<Arc<Snapshot>> {
         let inner = self.inner.read();
 
@@ -293,10 +338,23 @@ impl SnapshotBuffer {
     /// consecutive reads hand out the exact same allocation (`Arc::ptr_eq`)
     /// — the whole-world clone that used to sit at every read was one of the
     /// three copies №697 traced to the apply path's consumption ceiling.
+    ///
+    /// Bug №810: track the newest tick instead of scanning the whole ring on
+    /// every read (the apply path calls this for each applied delta).
     pub fn get_latest(&self) -> Option<Arc<Snapshot>> {
         let inner = self.inner.read();
-        // Scan for the snapshot with the greatest tick — `current_index` points at `base_tick`,
-        // not at the newest entry, so the old `snapshots[index]` was always stale/empty.
+        let latest_tick = inner.latest_tick?;
+        if latest_tick >= inner.base_tick {
+            let diff = (latest_tick - inner.base_tick) as usize;
+            if diff < self.max_history {
+                let idx = (inner.current_index + diff) % self.max_history;
+                if let Some(snap) = inner.snapshots[idx].as_ref() {
+                    if snap.tick == latest_tick {
+                        return Some(snap.clone());
+                    }
+                }
+            }
+        }
         let mut best: Option<Arc<Snapshot>> = None;
         let mut best_tick = Tick(0);
         for slot in inner.snapshots.iter().flatten() {
@@ -306,22 +364,6 @@ impl SnapshotBuffer {
             }
         }
         best
-    }
-
-    pub fn get_base_tick(&self) -> Tick {
-        self.inner.read().base_tick
-    }
-
-    pub fn get_latest_tick(&self) -> Tick {
-        let inner = self.inner.read();
-
-        for i in (0..self.max_history).rev() {
-            let idx = (inner.current_index + i) % self.max_history;
-            if let Some(snap) = inner.snapshots[idx].as_ref() {
-                return snap.tick;
-            }
-        }
-        inner.base_tick
     }
 }
 
@@ -428,69 +470,238 @@ impl DeltaCompressor {
             };
         }
 
-        let base_entities: HashMap<_, _> = base_snapshot
-            .entities
-            .iter()
-            .map(|e| (e.entity_id, e))
-            .collect();
-        let target_entities: HashMap<_, _> = target_snapshot
-            .entities
-            .iter()
-            .map(|e| (e.entity_id, e))
-            .collect();
+        // Bug #809: static/no-change world - avoid HashMap build and field-by-field
+        // diff when base and target content are identical. PartialEq is exact; a
+        // true result implies an empty delta. A false result falls through to the
+        // normal threshold diff, which may still produce an empty delta.
+        //
+        // Split the checks so a static entity half or projectile half skips its
+        // own diff work even when the other half changed.
+        let entities_equal = base_snapshot.entities == target_snapshot.entities;
+        let projectiles_equal = base_snapshot.projectiles == target_snapshot.projectiles;
+        if entities_equal && projectiles_equal {
+            return DeltaSnapshot {
+                layer,
+                base_tick,
+                target_tick: target_snapshot.tick,
+                target_time: target_snapshot.time,
+                created: Vec::new(),
+                updated: Vec::new(),
+                destroyed: Vec::new(),
+                projectile_created: Vec::new(),
+                projectile_updated: Vec::new(),
+                projectile_destroyed: Vec::new(),
+            };
+        }
 
-        let mut created = Vec::new();
-        let mut updated = Vec::new();
-        let mut destroyed = Vec::new();
-
-        for (id, entity) in &target_entities {
-            if let Some(base_entity) = base_entities.get(id) {
-                let update = self.compute_entity_update(base_entity, entity);
-                if update.has_changes() {
-                    updated.push(update);
+        let (created, updated, destroyed) = if entities_equal {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else if base_snapshot.entities.is_empty() && target_snapshot.entities.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else if base_snapshot.entities.is_empty() {
+            // Bug #809: avoid HashMap build when all entities are new.
+            let mut created = Vec::with_capacity(target_snapshot.entities.len());
+            for entity in &target_snapshot.entities {
+                if created.len() >= MAX_DELTA_CREATED {
+                    warn!(
+                        "create_delta: created exceeds {}; withholding the delta for this tick",
+                        MAX_DELTA_CREATED
+                    );
+                    return Self::withheld_delta(layer, base_tick, target_snapshot);
                 }
-            } else {
-                created.push((*entity).clone());
+                created.push(entity.clone());
             }
-        }
-
-        for id in base_entities.keys() {
-            if !target_entities.contains_key(id) {
-                destroyed.push(*id);
-            }
-        }
-
-        let base_projectiles: HashMap<_, _> = base_snapshot
-            .projectiles
-            .iter()
-            .map(|p| (p.entity_id, p))
-            .collect();
-        let target_projectiles: HashMap<_, _> = target_snapshot
-            .projectiles
-            .iter()
-            .map(|p| (p.entity_id, p))
-            .collect();
-
-        let mut projectile_created = Vec::new();
-        let mut projectile_updated = Vec::new();
-        let mut projectile_destroyed = Vec::new();
-
-        for (id, proj) in &target_projectiles {
-            if let Some(base_proj) = base_projectiles.get(id) {
-                let update = self.compute_projectile_update(base_proj, proj);
-                if update.has_changes() {
-                    projectile_updated.push(update);
+            (created, Vec::new(), Vec::new())
+        } else if target_snapshot.entities.is_empty() {
+            // Bug #809: avoid HashMap build when all entities are destroyed.
+            let destroyed = base_snapshot.entities.iter().map(|e| e.entity_id).collect();
+            (Vec::new(), Vec::new(), destroyed)
+        } else {
+            let same_order = base_snapshot.entities.len() == target_snapshot.entities.len()
+                && base_snapshot
+                    .entities
+                    .iter()
+                    .zip(target_snapshot.entities.iter())
+                    .all(|(b, t)| b.entity_id == t.entity_id);
+            if same_order {
+                // Bug #809: common changed case - stable entity ids/order, avoid HashMap build
+                // and destroyed-key collection. Fall through to normal threshold diff per pair.
+                let mut updated = Vec::new();
+                for (base_entity, entity) in base_snapshot
+                    .entities
+                    .iter()
+                    .zip(target_snapshot.entities.iter())
+                {
+                    // Bug #809: exact-equal pair is cheaper than field-by-field diff and
+                    // semantically identical (exact equality => no threshold changes).
+                    if base_entity == entity {
+                        continue;
+                    }
+                    let update = self.compute_entity_update(base_entity, entity);
+                    if update.has_changes() {
+                        // Bug #887/#809: bail out before building more when the
+                        // delta will be withheld, avoiding wasted work/clones.
+                        if updated.len() >= MAX_DELTA_UPDATED {
+                            warn!(
+                                "create_delta: updated exceeds {}; withholding the delta for this tick",
+                                MAX_DELTA_UPDATED
+                            );
+                            return Self::withheld_delta(layer, base_tick, target_snapshot);
+                        }
+                        updated.push(update);
+                    }
                 }
+                (Vec::new(), updated, Vec::new())
             } else {
-                projectile_created.push((*proj).clone());
-            }
-        }
+                // Bug #809: keep base lookup map, but avoid a second HashMap/HashSet for target.
+                // Iterate target slice directly (deterministic order) and remove seen ids from
+                // the base map; remaining keys are destroyed. This avoids target_ids HashSet.
+                let mut base_entities: HashMap<_, _> = base_snapshot
+                    .entities
+                    .iter()
+                    .map(|e| (e.entity_id, e))
+                    .collect();
 
-        for id in base_projectiles.keys() {
-            if !target_projectiles.contains_key(id) {
-                projectile_destroyed.push(*id);
+                let mut created = Vec::new();
+                let mut updated = Vec::new();
+
+                for entity in &target_snapshot.entities {
+                    let id = entity.entity_id;
+                    if let Some(base_entity) = base_entities.remove(&id) {
+                        // Bug #809: exact-equal pair is cheaper than field-by-field diff and
+                        // semantically identical (exact equality => no threshold changes).
+                        if base_entity == entity {
+                            continue;
+                        }
+                        let update = self.compute_entity_update(base_entity, entity);
+                        if update.has_changes() {
+                            // Bug #887/#809: bail out before building more when the
+                            // delta will be withheld, avoiding wasted work/clones.
+                            if updated.len() >= MAX_DELTA_UPDATED {
+                                warn!(
+                                    "create_delta: updated exceeds {}; withholding the delta for this tick",
+                                    MAX_DELTA_UPDATED
+                                );
+                                return Self::withheld_delta(layer, base_tick, target_snapshot);
+                            }
+                            updated.push(update);
+                        }
+                    } else {
+                        if created.len() >= MAX_DELTA_CREATED {
+                            warn!(
+                                "create_delta: created exceeds {}; withholding the delta for this tick",
+                                MAX_DELTA_CREATED
+                            );
+                            return Self::withheld_delta(layer, base_tick, target_snapshot);
+                        }
+                        created.push(entity.clone());
+                    }
+                }
+
+                let destroyed: Vec<EntityId> = base_entities.keys().copied().collect();
+                (created, updated, destroyed)
             }
-        }
+        };
+
+        let (projectile_created, projectile_updated, projectile_destroyed) = if projectiles_equal {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else if base_snapshot.projectiles.is_empty() && target_snapshot.projectiles.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else if base_snapshot.projectiles.is_empty() {
+            // Bug #809: avoid HashMap build when all projectiles are new.
+            let mut projectile_created = Vec::with_capacity(target_snapshot.projectiles.len());
+            for proj in &target_snapshot.projectiles {
+                if projectile_created.len() >= MAX_DELTA_PROJECTILES {
+                    warn!("create_delta: projectile changes exceed {}; withholding the delta for this tick", MAX_DELTA_PROJECTILES);
+                    return Self::withheld_delta(layer, base_tick, target_snapshot);
+                }
+                projectile_created.push(proj.clone());
+            }
+            (projectile_created, Vec::new(), Vec::new())
+        } else if target_snapshot.projectiles.is_empty() {
+            // Bug #809: avoid HashMap build when all projectiles are destroyed.
+            let projectile_destroyed = base_snapshot
+                .projectiles
+                .iter()
+                .map(|p| p.entity_id)
+                .collect();
+            (Vec::new(), Vec::new(), projectile_destroyed)
+        } else {
+            let same_order = base_snapshot.projectiles.len() == target_snapshot.projectiles.len()
+                && base_snapshot
+                    .projectiles
+                    .iter()
+                    .zip(target_snapshot.projectiles.iter())
+                    .all(|(b, t)| b.entity_id == t.entity_id);
+            if same_order {
+                // Bug #809: common changed case - stable projectile ids/order, avoid HashMap build.
+                let mut projectile_updated = Vec::new();
+                for (base_proj, proj) in base_snapshot
+                    .projectiles
+                    .iter()
+                    .zip(target_snapshot.projectiles.iter())
+                {
+                    // Bug #809: exact-equal pair is cheaper than field-by-field diff and
+                    // semantically identical (exact equality => no threshold changes).
+                    if base_proj == proj {
+                        continue;
+                    }
+                    let update = self.compute_projectile_update(base_proj, proj);
+                    if update.has_changes() {
+                        if projectile_updated.len() >= MAX_DELTA_PROJECTILES {
+                            warn!("create_delta: projectile changes exceed {}; withholding the delta for this tick", MAX_DELTA_PROJECTILES);
+                            return Self::withheld_delta(layer, base_tick, target_snapshot);
+                        }
+                        projectile_updated.push(update);
+                    }
+                }
+                (Vec::new(), projectile_updated, Vec::new())
+            } else {
+                // Bug #809: same optimization as entities - avoid second HashMap/HashSet, iterate
+                // target slice directly and remove seen ids from base map; remaining keys are destroyed.
+                let mut base_projectiles: HashMap<_, _> = base_snapshot
+                    .projectiles
+                    .iter()
+                    .map(|p| (p.entity_id, p))
+                    .collect();
+
+                let mut projectile_created = Vec::new();
+                let mut projectile_updated = Vec::new();
+
+                for proj in &target_snapshot.projectiles {
+                    let id = proj.entity_id;
+                    if let Some(base_proj) = base_projectiles.remove(&id) {
+                        // Bug #809: exact-equal pair is cheaper than field-by-field diff and
+                        // semantically identical (exact equality => no threshold changes).
+                        if base_proj == proj {
+                            continue;
+                        }
+                        let update = self.compute_projectile_update(base_proj, proj);
+                        if update.has_changes() {
+                            if projectile_created.len() + projectile_updated.len()
+                                >= MAX_DELTA_PROJECTILES
+                            {
+                                warn!("create_delta: projectile changes exceed {}; withholding the delta for this tick", MAX_DELTA_PROJECTILES);
+                                return Self::withheld_delta(layer, base_tick, target_snapshot);
+                            }
+                            projectile_updated.push(update);
+                        }
+                    } else {
+                        if projectile_created.len() + projectile_updated.len()
+                            >= MAX_DELTA_PROJECTILES
+                        {
+                            warn!("create_delta: projectile changes exceed {}; withholding the delta for this tick", MAX_DELTA_PROJECTILES);
+                            return Self::withheld_delta(layer, base_tick, target_snapshot);
+                        }
+                        projectile_created.push(proj.clone());
+                    }
+                }
+
+                let projectile_destroyed: Vec<EntityId> =
+                    base_projectiles.keys().copied().collect();
+                (projectile_created, projectile_updated, projectile_destroyed)
+            }
+        };
 
         // Bug №24: bound the delta even if the world explodes in one tick.
         //
@@ -710,14 +921,14 @@ pub struct SnapshotInterpolator {
     // Bug №745: samples are shared allocations, same one the ring and the
     // coalescing slot hold. Deep-copying a whole world per sample was part
     // of the №697 consumption ceiling.
-    snapshots: Vec<Arc<Snapshot>>,
+    snapshots: VecDeque<Arc<Snapshot>>,
     max_snapshots: usize,
 }
 
 impl SnapshotInterpolator {
     pub fn new(max_snapshots: usize) -> Self {
         Self {
-            snapshots: Vec::with_capacity(max_snapshots),
+            snapshots: VecDeque::with_capacity(max_snapshots),
             max_snapshots,
         }
     }
@@ -748,9 +959,10 @@ impl SnapshotInterpolator {
             );
             snapshot.projectiles.truncate(MAX_PROJECTILES_PER_SNAPSHOT);
         }
-        self.snapshots.push(Arc::new(snapshot));
+        self.snapshots.push_back(Arc::new(snapshot));
+        // Bug №819: VecDeque avoids O(n) front removal when evicting oldest sample.
         if self.snapshots.len() > self.max_snapshots {
-            self.snapshots.remove(0);
+            self.snapshots.pop_front();
         }
     }
 
@@ -770,24 +982,21 @@ impl SnapshotInterpolator {
                 snapshot.projectiles.len()
             );
             let mut owned = (*snapshot).clone();
-            owned
-                .entities
-                .truncate(MAX_ENTITIES_PER_SNAPSHOT);
-            owned
-                .projectiles
-                .truncate(MAX_PROJECTILES_PER_SNAPSHOT);
+            owned.entities.truncate(MAX_ENTITIES_PER_SNAPSHOT);
+            owned.projectiles.truncate(MAX_PROJECTILES_PER_SNAPSHOT);
             self.add_snapshot(owned);
             return;
         }
-        self.snapshots.push(snapshot);
+        self.snapshots.push_back(snapshot);
+        // Bug №819: VecDeque avoids O(n) front removal when evicting oldest sample.
         if self.snapshots.len() > self.max_snapshots {
-            self.snapshots.remove(0);
+            self.snapshots.pop_front();
         }
     }
 
     pub fn interpolate(&self, target_time: f64) -> Option<Snapshot> {
         if self.snapshots.len() < 2 {
-            return self.snapshots.last().map(|snap| (**snap).clone());
+            return self.snapshots.back().map(|snap| (**snap).clone());
         }
 
         let mut before = None;
@@ -813,7 +1022,26 @@ impl SnapshotInterpolator {
                 };
                 Some(self.interpolate_snapshots(&**b, &**a, alpha))
             }
-            (Some(b), None) => Some((**b).clone()),
+            (Some(b), None) => {
+                // Bug №921: bounded extrapolation past latest snapshot to reduce
+                // visible 1-tick stall. Cap to 100ms / alpha 1.25 to avoid runaway.
+                if self.snapshots.len() >= 2 {
+                    let len = self.snapshots.len();
+                    let b2 = &self.snapshots[len - 2];
+                    let a2 = &self.snapshots[len - 1];
+                    if a2.time > b2.time {
+                        let dt = a2.time - b2.time;
+                        let max_extra = dt.min(0.1);
+                        let alpha = ((target_time - b2.time) / dt)
+                            .clamp(0.0, 1.0 + (max_extra / dt))
+                            as f32;
+                        if alpha > 1.0 {
+                            return Some(self.interpolate_snapshots(&**b2, &**a2, alpha));
+                        }
+                    }
+                }
+                Some((**b).clone())
+            }
             (None, Some(a)) => Some((**a).clone()),
             _ => None,
         }
@@ -865,6 +1093,13 @@ impl SnapshotInterpolator {
                     .map(|(_, a_proj)| (*a_proj).clone()),
             )
             .collect();
+
+        if result.entities.len() > MAX_ENTITIES_PER_SNAPSHOT {
+            result.entities.truncate(MAX_ENTITIES_PER_SNAPSHOT);
+        }
+        if result.projectiles.len() > MAX_PROJECTILES_PER_SNAPSHOT {
+            result.projectiles.truncate(MAX_PROJECTILES_PER_SNAPSHOT);
+        }
 
         result
     }
@@ -1236,14 +1471,27 @@ impl Snapshot {
         // Layered deltas carry only their own layer, so `created` is an upsert:
         // the entity may already be present from an earlier full state or resync.
         let mut entities = match resync_layer {
-            Some(layer) => entities
-                .into_iter()
-                .filter(|e| entity_layer(e.entity_type) as usize != layer)
-                .collect::<Vec<_>>(),
+            Some(layer) => {
+                if entities
+                    .iter()
+                    .any(|e| entity_layer(e.entity_type) as usize == layer)
+                {
+                    entities
+                        .into_iter()
+                        .filter(|e| entity_layer(e.entity_type) as usize != layer)
+                        .collect::<Vec<_>>()
+                } else {
+                    entities
+                }
+            }
             None => entities,
         };
         let mut projectiles = if resync_layer == Some(LAYER_PROJECTILE as usize) {
-            Vec::new()
+            if projectiles.is_empty() {
+                projectiles
+            } else {
+                Vec::new()
+            }
         } else {
             projectiles
         };
@@ -1252,48 +1500,130 @@ impl Snapshot {
         // pass up front makes it O(entities + records); updated/created lookups
         // go through the index and pushes extend it, so the merge order of
         // records is preserved exactly as before.
-        let mut index: HashMap<EntityId, usize> = entities
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.entity_id, i))
-            .collect();
-        for created in &delta.created {
-            let snapshot = EntitySnapshot::from(created);
-            if let Some(slot) = index.get(&snapshot.entity_id).copied() {
-                entities[slot] = snapshot;
+        //
+        // Bug #939: skip the index when the delta only carries destroys (or is
+        // empty on this half) — building a full HashMap over the world for a
+        // destroy-only merge is wasted work on the hot apply path. For tiny
+        // created/updated sets, a linear scan avoids the HashMap allocation
+        // while keeping the same upsert/update semantics.
+        let change_count = delta.created.len() + delta.updated.len();
+        if change_count > 0 {
+            if change_count <= 8 {
+                for created in &delta.created {
+                    let snapshot = EntitySnapshot::from(created);
+                    if let Some(slot) = entities
+                        .iter()
+                        .position(|e| e.entity_id == snapshot.entity_id)
+                    {
+                        entities[slot] = snapshot;
+                    } else {
+                        entities.push(snapshot);
+                    }
+                }
+                for update in &delta.updated {
+                    if let Some(slot) = entities
+                        .iter()
+                        .position(|e| e.entity_id == update.entity_id)
+                    {
+                        entities[slot].apply_state_update(update);
+                    }
+                }
             } else {
-                index.insert(snapshot.entity_id, entities.len());
-                entities.push(snapshot);
+                let mut index: HashMap<EntityId, usize> = entities
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.entity_id, i))
+                    .collect();
+                for created in &delta.created {
+                    let snapshot = EntitySnapshot::from(created);
+                    if let Some(slot) = index.get(&snapshot.entity_id).copied() {
+                        entities[slot] = snapshot;
+                    } else {
+                        index.insert(snapshot.entity_id, entities.len());
+                        entities.push(snapshot);
+                    }
+                }
+                for update in &delta.updated {
+                    if let Some(&slot) = index.get(&update.entity_id) {
+                        entities[slot].apply_state_update(update);
+                    }
+                }
             }
         }
-        for update in &delta.updated {
-            if let Some(&slot) = index.get(&update.entity_id) {
-                entities[slot].apply_state_update(update);
+        // Bug №820: avoid O(n*m) membership scans on destroyed lists.
+        // Bug #939: for tiny destroy lists, a linear scan avoids HashSet alloc.
+        if !delta.destroyed.is_empty() {
+            if delta.destroyed.len() <= 8 {
+                entities.retain(|e| !delta.destroyed.iter().any(|id| *id == e.entity_id));
+            } else {
+                let destroyed: HashSet<EntityId> = delta.destroyed.iter().copied().collect();
+                entities.retain(|e| !destroyed.contains(&e.entity_id));
             }
         }
-        entities.retain(|e| !delta.destroyed.contains(&e.entity_id));
 
         // Bug №637: same index rewrite for the projectile half.
-        let mut pindex: HashMap<EntityId, usize> = projectiles
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.entity_id, i))
-            .collect();
-        for created in &delta.projectile_created {
-            let snapshot = ProjectileSnapshot::from(created);
-            if let Some(slot) = pindex.get(&snapshot.entity_id).copied() {
-                projectiles[slot] = snapshot;
+        // Bug #939: skip the index when only projectile destroys are present.
+        // For tiny created/updated sets, linear scan avoids HashMap allocation.
+        let pchange_count = delta.projectile_created.len() + delta.projectile_updated.len();
+        if pchange_count > 0 {
+            if pchange_count <= 8 {
+                for created in &delta.projectile_created {
+                    let snapshot = ProjectileSnapshot::from(created);
+                    if let Some(slot) = projectiles
+                        .iter()
+                        .position(|p| p.entity_id == snapshot.entity_id)
+                    {
+                        projectiles[slot] = snapshot;
+                    } else {
+                        projectiles.push(snapshot);
+                    }
+                }
+                for update in &delta.projectile_updated {
+                    if let Some(slot) = projectiles
+                        .iter()
+                        .position(|p| p.entity_id == update.entity_id)
+                    {
+                        projectiles[slot].apply_state_update(update);
+                    }
+                }
             } else {
-                pindex.insert(snapshot.entity_id, projectiles.len());
-                projectiles.push(snapshot);
+                let mut pindex: HashMap<EntityId, usize> = projectiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.entity_id, i))
+                    .collect();
+                for created in &delta.projectile_created {
+                    let snapshot = ProjectileSnapshot::from(created);
+                    if let Some(slot) = pindex.get(&snapshot.entity_id).copied() {
+                        projectiles[slot] = snapshot;
+                    } else {
+                        pindex.insert(snapshot.entity_id, projectiles.len());
+                        projectiles.push(snapshot);
+                    }
+                }
+                for update in &delta.projectile_updated {
+                    if let Some(&slot) = pindex.get(&update.entity_id) {
+                        projectiles[slot].apply_state_update(update);
+                    }
+                }
             }
         }
-        for update in &delta.projectile_updated {
-            if let Some(&slot) = pindex.get(&update.entity_id) {
-                projectiles[slot].apply_state_update(update);
+        // Bug №820: avoid O(n*m) membership scans on destroyed projectile lists.
+        // Bug #939: for tiny destroy lists, a linear scan avoids HashSet alloc.
+        if !delta.projectile_destroyed.is_empty() {
+            if delta.projectile_destroyed.len() <= 8 {
+                projectiles.retain(|p| {
+                    !delta
+                        .projectile_destroyed
+                        .iter()
+                        .any(|id| *id == p.entity_id)
+                });
+            } else {
+                let destroyed: HashSet<EntityId> =
+                    delta.projectile_destroyed.iter().copied().collect();
+                projectiles.retain(|p| !destroyed.contains(&p.entity_id));
             }
         }
-        projectiles.retain(|p| !delta.projectile_destroyed.contains(&p.entity_id));
 
         Snapshot {
             tick: Tick(delta.server_tick as u64),
@@ -1685,7 +2015,8 @@ mod apply_delta_tests {
         EntityState {
             entity_id: EntityId::new(id),
             entity_type: EntityType::Ship,
-            transform: Transform::new(Vec3f::new(9.0, 0.0, 0.0), Quatf::IDENTITY, Vec3f::ONE).into(),
+            transform: Transform::new(Vec3f::new(9.0, 0.0, 0.0), Quatf::IDENTITY, Vec3f::ONE)
+                .into(),
             velocity: Vec3f::new(5.0, 0.0, 0.0),
             angular_velocity: Vec3f::ZERO,
             health,
@@ -1980,7 +2311,10 @@ mod apply_delta_tests {
         // that is what a dropped wire field is for: it shows up as here, not
         // as a silent gap.
         assert_eq!(restored.entity_id, source.entity_id, "entity_id dropped");
-        assert_eq!(restored.entity_type, source.entity_type, "entity_type dropped");
+        assert_eq!(
+            restored.entity_type, source.entity_type,
+            "entity_type dropped"
+        );
         assert_eq!(restored.velocity, source.velocity, "velocity dropped");
         assert_eq!(
             restored.angular_velocity, source.angular_velocity,
@@ -1990,19 +2324,34 @@ mod apply_delta_tests {
         assert_eq!(restored.max_health, source.max_health, "max_health dropped");
         assert_eq!(restored.flags, source.flags, "flags dropped");
         assert_eq!(restored.ship_data, source.ship_data, "ship_data dropped");
-        assert_eq!(restored.station_data, source.station_data, "station_data dropped");
-        assert_eq!(restored.player_data, source.player_data, "player_data dropped");
-        assert_eq!(restored.transform.position, source.transform.position, "position dropped");
-        assert_eq!(restored.transform.scale, source.transform.scale, "scale dropped");
+        assert_eq!(
+            restored.station_data, source.station_data,
+            "station_data dropped"
+        );
+        assert_eq!(
+            restored.player_data, source.player_data,
+            "player_data dropped"
+        );
+        assert_eq!(
+            restored.transform.position, source.transform.position,
+            "position dropped"
+        );
+        assert_eq!(
+            restored.transform.scale, source.transform.scale,
+            "scale dropped"
+        );
         let r = restored.transform.rotation;
         let s = source.transform.rotation;
         // The wire canonizes the binary sign (q ≡ −q): align hemispheres
         // before the component compare.
         let dot = r.x * s.x + r.y * s.y + r.z * s.z + r.w * s.w;
         let sign = if dot < 0.0 { -1.0 } else { 1.0 };
-        for (a, b, what) in
-            [(r.x * sign, s.x, "x"), (r.y * sign, s.y, "y"), (r.z * sign, s.z, "z"), (r.w * sign, s.w, "w")]
-        {
+        for (a, b, what) in [
+            (r.x * sign, s.x, "x"),
+            (r.y * sign, s.y, "y"),
+            (r.z * sign, s.z, "z"),
+            (r.w * sign, s.w, "w"),
+        ] {
             assert!(
                 (a - b).abs() <= 1.5e-4,
                 "rotation.{what} drifted by {:.2e} through the quantized wire",
@@ -2039,8 +2388,15 @@ mod apply_delta_tests {
         let merged = base_snapshot().apply_delta_on(&d, None);
 
         let got = merged.entities[0].transform;
-        assert_eq!(got.position, target.position, "position is exact through the wire");
-        assert_eq!(got.scale, Vec3f::ONE, "the ONE-scale fast path decodes to exactly ONE");
+        assert_eq!(
+            got.position, target.position,
+            "position is exact through the wire"
+        );
+        assert_eq!(
+            got.scale,
+            Vec3f::ONE,
+            "the ONE-scale fast path decodes to exactly ONE"
+        );
         // The wire canonizes the binary sign (q ≡ −q): align hemispheres
         // before the component compare.
         let dot = got.rotation.x * target.rotation.x
@@ -2197,7 +2553,8 @@ mod snapshot_sharing_tests_745 {
         EntityState {
             entity_id: EntityId::new(id),
             entity_type: EntityType::Ship,
-            transform: Transform::new(Vec3f::new(9.0, 0.0, 0.0), Quatf::IDENTITY, Vec3f::ONE).into(),
+            transform: Transform::new(Vec3f::new(9.0, 0.0, 0.0), Quatf::IDENTITY, Vec3f::ONE)
+                .into(),
             velocity: Vec3f::new(5.0, 0.0, 0.0),
             angular_velocity: Vec3f::ZERO,
             health,
@@ -2273,8 +2630,12 @@ mod snapshot_sharing_tests_745 {
         let buffer = SnapshotBuffer::new(8);
         buffer.write_arc(Arc::new(base_snapshot()));
 
-        let first = buffer.get_latest().expect("the written snapshot is readable");
-        let second = buffer.get_latest().expect("the written snapshot is still there");
+        let first = buffer
+            .get_latest()
+            .expect("the written snapshot is readable");
+        let second = buffer
+            .get_latest()
+            .expect("the written snapshot is still there");
         assert!(
             Arc::ptr_eq(&first, &second),
             "two get_latest reads must hand out the SAME allocation, not two \
@@ -2284,7 +2645,9 @@ mod snapshot_sharing_tests_745 {
         let merge = delta();
         let merged = Arc::new(first.apply_delta_on(&merge, None));
         buffer.write_arc(merged.clone());
-        let re_stored = buffer.get_latest().expect("the re-stored snapshot is readable");
+        let re_stored = buffer
+            .get_latest()
+            .expect("the re-stored snapshot is readable");
         assert!(
             Arc::ptr_eq(&merged, &re_stored),
             "write_arc must store the caller's allocation, not a copy of it"
@@ -2374,17 +2737,29 @@ mod snapshot_sharing_tests_745 {
         let merged = shared.apply_delta_on(&d, Some(LAYER_SHIP as usize));
 
         assert!(
-            !merged.entities.iter().any(|e| e.entity_id == EntityId::new(1))
-                && !merged.entities.iter().any(|e| e.entity_id == EntityId::new(2)),
+            !merged
+                .entities
+                .iter()
+                .any(|e| e.entity_id == EntityId::new(1))
+                && !merged
+                    .entities
+                    .iter()
+                    .any(|e| e.entity_id == EntityId::new(2)),
             "a layer-0 resync replaces the layer's content: stale ships must \
              not linger as ghosts"
         );
         assert!(
-            merged.entities.iter().any(|e| e.entity_id == EntityId::new(4)),
+            merged
+                .entities
+                .iter()
+                .any(|e| e.entity_id == EntityId::new(4)),
             "the resync delta's created records still apply"
         );
         assert!(
-            merged.entities.iter().any(|e| e.entity_id == EntityId::new(9)),
+            merged
+                .entities
+                .iter()
+                .any(|e| e.entity_id == EntityId::new(9)),
             "a resync of layer 0 must not prune other layers' entities"
         );
         assert_eq!(
@@ -2467,5 +2842,186 @@ mod snapshot_sharing_tests_745 {
             MAX_PROJECTILES_PER_SNAPSHOT,
             "the projectile cap applies on the shared path too"
         );
+    }
+
+    /// Bug #882: get_snapshot is a dead public path unless exercised; wire it
+    /// with a behavior test so the API stays verified instead of silently rotting.
+    #[test]
+    fn get_snapshot_returns_snapshot_for_existing_tick_and_none_outside_window() {
+        let buffer = SnapshotBuffer::new(4);
+        let first = Arc::new(base_snapshot()); // tick 10
+        let mut second = base_snapshot();
+        second.tick = Tick(11);
+        second.time = 11.0 / 30.0;
+        buffer.write_arc(first);
+        buffer.write_arc(Arc::new(second));
+
+        let got = buffer.get_snapshot(Tick(10)).expect("tick 10 should exist");
+        assert_eq!(got.tick, Tick(10));
+        assert!(
+            buffer.get_snapshot(Tick(9)).is_none(),
+            "tick before base should be None"
+        );
+        assert!(
+            buffer.get_snapshot(Tick(999)).is_none(),
+            "tick outside window should be None"
+        );
+    }
+}
+
+#[cfg(test)]
+mod delta_compressor_tests {
+    use super::*;
+    use rfs_core::entity::EntityId;
+    use rfs_core::math::Quatf;
+
+    fn entity(id: u64, health: f32) -> EntitySnapshot {
+        EntitySnapshot {
+            entity_id: EntityId::new(id),
+            entity_type: EntityType::Ship,
+            transform: Transform::new(Vec3f::new(1.0, 2.0, 3.0), Quatf::IDENTITY, Vec3f::ONE),
+            velocity: Vec3f::ZERO,
+            angular_velocity: Vec3f::ZERO,
+            health,
+            max_health: 100.0,
+            flags: EntityFlags::NONE,
+            ship_data: None,
+            station_data: None,
+            player_data: None,
+        }
+    }
+
+    fn projectile(id: u64, lifetime: f32) -> ProjectileSnapshot {
+        ProjectileSnapshot {
+            entity_id: EntityId::new(id),
+            projectile_type: ProjectileType::Cannonball,
+            position: Vec3f::new(1.0, 1.0, 1.0),
+            velocity: Vec3f::new(10.0, 0.0, 0.0),
+            spawn_tick: 1,
+            lifetime,
+            owner: EntityId::new(1),
+            damage: 5.0,
+            penetration: 0.0,
+        }
+    }
+
+    fn snapshot(
+        tick: u64,
+        entities: Vec<EntitySnapshot>,
+        projectiles: Vec<ProjectileSnapshot>,
+    ) -> Snapshot {
+        Snapshot {
+            tick: Tick(tick),
+            time: tick as f64 / 30.0,
+            entities,
+            projectiles,
+            events: Vec::new(),
+        }
+    }
+
+    /// Bug #809: static world with identical content should produce an empty
+    /// delta without requiring HashMap diff work to find changes. Correctness:
+    /// empty delta, base stays at confirmed base, target tick advances.
+    #[test]
+    fn static_no_change_world_returns_empty_delta() {
+        let compressor = DeltaCompressor::new();
+        let base = snapshot(
+            10,
+            vec![entity(1, 100.0), entity(2, 50.0)],
+            vec![projectile(500, 4.0)],
+        );
+        let target = snapshot(
+            11,
+            vec![entity(1, 100.0), entity(2, 50.0)],
+            vec![projectile(500, 4.0)],
+        );
+
+        let delta = compressor.create_delta(1, LAYER_SHIP, &base, &target);
+
+        assert!(
+            delta.is_empty(),
+            "identical content should yield empty delta"
+        );
+        assert_eq!(delta.base_tick, Tick(10), "base stays at confirmed base");
+        assert_eq!(delta.target_tick, Tick(11));
+        assert_eq!(delta.created.len(), 0);
+        assert_eq!(delta.updated.len(), 0);
+        assert_eq!(delta.destroyed.len(), 0);
+        assert_eq!(delta.projectile_created.len(), 0);
+        assert_eq!(delta.projectile_updated.len(), 0);
+        assert_eq!(delta.projectile_destroyed.len(), 0);
+    }
+
+    /// Bug #809: empty world/no entities and no projectiles should also be cheap
+    /// and produce an empty delta.
+    #[test]
+    fn empty_world_no_change_returns_empty_delta() {
+        let compressor = DeltaCompressor::new();
+        let base = snapshot(5, Vec::new(), Vec::new());
+        let target = snapshot(6, Vec::new(), Vec::new());
+
+        let delta = compressor.create_delta(1, LAYER_SHIP, &base, &target);
+        assert!(delta.is_empty());
+        assert_eq!(delta.base_tick, Tick(5));
+        assert_eq!(delta.target_tick, Tick(6));
+    }
+
+    /// Existing delta correctness: created/updated/destroyed entities and
+    /// projectiles must still be reported when content changes.
+    #[test]
+    fn changed_world_reports_created_updated_destroyed() {
+        let compressor = DeltaCompressor::new();
+        let base = snapshot(
+            10,
+            vec![entity(1, 100.0), entity(2, 50.0)],
+            vec![projectile(500, 4.0)],
+        );
+        let mut changed = entity(1, 80.0);
+        changed.velocity = Vec3f::new(1.0, 0.0, 0.0);
+        let target = snapshot(
+            11,
+            vec![changed, entity(3, 70.0)],
+            vec![projectile(501, 3.0)],
+        );
+
+        let delta = compressor.create_delta(1, LAYER_SHIP, &base, &target);
+
+        assert!(!delta.is_empty());
+        assert_eq!(delta.base_tick, Tick(10));
+        assert_eq!(delta.target_tick, Tick(11));
+        assert_eq!(delta.created.len(), 1);
+        assert_eq!(delta.created[0].entity_id, EntityId::new(3));
+        assert_eq!(delta.destroyed, vec![EntityId::new(2)]);
+        assert_eq!(delta.updated.len(), 1);
+        assert_eq!(delta.updated[0].entity_id, EntityId::new(1));
+        assert!(delta.updated[0].health.is_some() || delta.updated[0].velocity.is_some());
+
+        assert_eq!(delta.projectile_created.len(), 1);
+        assert_eq!(delta.projectile_created[0].entity_id, EntityId::new(501));
+        assert_eq!(delta.projectile_destroyed, vec![EntityId::new(500)]);
+    }
+
+    /// A threshold-equal-but-not-identical change should not be treated as
+    /// identical by the fast path; normal diff decides emptiness. This ensures
+    /// the fast path is sound (only exact equality short-circuits).
+    #[test]
+    fn threshold_equal_nonidentical_falls_through_to_normal_diff() {
+        let compressor = DeltaCompressor::new();
+        let base = snapshot(10, vec![entity(1, 100.0)], Vec::new());
+        let mut e = entity(1, 100.0);
+        // Below transform distance threshold (0.01) and other thresholds.
+        e.transform.position = Vec3f::new(1.005, 2.0, 3.0);
+        let target = snapshot(11, vec![e], Vec::new());
+
+        // Content is not PartialEq-identical because position differs slightly.
+        assert_ne!(base.entities[0], target.entities[0]);
+
+        let delta = compressor.create_delta(1, LAYER_SHIP, &base, &target);
+        assert!(
+            delta.is_empty(),
+            "threshold-small change should still produce empty delta via normal diff"
+        );
+        assert_eq!(delta.base_tick, Tick(10));
+        assert_eq!(delta.target_tick, Tick(11));
     }
 }

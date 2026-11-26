@@ -115,16 +115,24 @@ fn vulkan_compute_roundtrip() {
     let source_bytes: Vec<u8> = source.iter().flat_map(|v| v.to_le_bytes()).collect();
 
     let src = device
-        .create_buffer(byte_size, BufferUsage::STORAGE | BufferUsage::TRANSFER_DST, false)
+        .create_buffer(
+            byte_size,
+            BufferUsage::STORAGE | BufferUsage::TRANSFER_DST,
+            false,
+        )
         .expect("the source storage buffer must be created");
     let dst = device
-        .create_buffer(byte_size, BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC, false)
+        .create_buffer(
+            byte_size,
+            BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC,
+            false,
+        )
         .expect("the destination storage buffer must be created");
-    device
-        .upload_buffer(&src, &source_bytes)
-        .expect("the dispatch's input must be uploaded; a discarded error would \
+    device.upload_buffer(&src, &source_bytes).expect(
+        "the dispatch's input must be uploaded; a discarded error would \
                  run the shader against whatever was in the buffer and the result \
-                 would look like a shader bug");
+                 would look like a shader bug",
+    );
 
     let layout = device
         .create_descriptor_set_layout(&DescriptorSetLayoutDesc {

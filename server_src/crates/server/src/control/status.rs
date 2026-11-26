@@ -298,10 +298,21 @@ mod status_tests {
     fn the_world_refresh_sorts_the_players_and_carries_the_net_totals() {
         let handle = StatusHandle::new(ServerStatus::starting("m".into(), String::new(), 1));
         let list = vec![
-            PlayerStatus { connection_id: 9, name: "b".into(), ..Default::default() },
-            PlayerStatus { connection_id: 2, name: "a".into(), ..Default::default() },
+            PlayerStatus {
+                connection_id: 9,
+                name: "b".into(),
+                ..Default::default()
+            },
+            PlayerStatus {
+                connection_id: 2,
+                name: "a".into(),
+                ..Default::default()
+            },
         ];
-        let net = NetStatus { session_rejects: 5, ..Default::default() };
+        let net = NetStatus {
+            session_rejects: 5,
+            ..Default::default()
+        };
         handle.refresh_world(net, list, 2);
         let snap = handle.snapshot();
         let ids: Vec<u32> = snap.player_list.iter().map(|p| p.connection_id).collect();
@@ -313,8 +324,16 @@ mod status_tests {
     #[test]
     fn publish_perf_stores_the_window_and_the_entity_counts_untouched() {
         let handle = StatusHandle::new(ServerStatus::starting("m".into(), String::new(), 1));
-        let perf = PerfStatus { loop_avg_ms: 9.7, window_rounds: 5, ..Default::default() };
-        let entities = EntitiesStatus { ships: 4, projectiles: 7, ..Default::default() };
+        let perf = PerfStatus {
+            loop_avg_ms: 9.7,
+            window_rounds: 5,
+            ..Default::default()
+        };
+        let entities = EntitiesStatus {
+            ships: 4,
+            projectiles: 7,
+            ..Default::default()
+        };
         handle.publish_perf(perf, entities);
         let snap = handle.snapshot();
         assert_eq!(snap.perf.loop_avg_ms, 9.7);
@@ -330,7 +349,10 @@ mod status_tests {
         handle.update_tick(1, 1, 1, 1);
         let first = handle.snapshot();
         handle.update_tick(2, 2, 2, 2);
-        assert_eq!(first.tick, 1, "an earlier snapshot does not change behind the reader");
+        assert_eq!(
+            first.tick, 1,
+            "an earlier snapshot does not change behind the reader"
+        );
         assert_eq!(handle.snapshot().tick, 2);
     }
 }

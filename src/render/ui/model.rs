@@ -23,9 +23,9 @@
 use super::hud::HUD;
 use super::menu::Menu;
 use super::minimap::Minimap;
-use crate::rhi::Texture as RhiTexture;
 use crate::render::textures::Texture;
 use crate::rhi::ui::UiCommand;
+use crate::rhi::Texture as RhiTexture;
 use glam::Vec4;
 use std::sync::Arc;
 

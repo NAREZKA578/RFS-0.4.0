@@ -79,7 +79,11 @@ fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         out.push(ALPHABET[(n >> 18) as usize & 63] as char);
         out.push(ALPHABET[(n >> 12) as usize & 63] as char);
@@ -141,7 +145,11 @@ fn gltf_with_inline_data_uri_yields_the_real_triangle() {
     assert_eq!(mesh.name, "inline");
     assert_ne!(mesh.vertex_count, 24, "must not be the 24-vertex cube");
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -152,13 +160,21 @@ fn gltf_positions_survive_the_round_trip() {
         gltf_with_data_uri(&buffer, "positions").as_bytes(),
     );
     let mesh = gltf::load(&path).expect("gltf should load");
-    let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| v.position.to_array()).collect();
+    let positions: Vec<[f32; 3]> = mesh
+        .vertices
+        .iter()
+        .map(|v| v.position.to_array())
+        .collect();
 
     assert_eq!(positions[0], [0.0, 0.0, 0.0]);
     assert_eq!(positions[1], [1.0, 0.0, 0.0]);
     assert_eq!(positions[2], [0.0, 1.0, 0.0]);
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -167,7 +183,10 @@ fn glb_container_is_parsed_like_the_json_form() {
     let json = gltf_with_data_uri(&buffer, "container");
     // GLB buffers are the binary chunk, so the document must not carry a URI.
     let json = json.replace(
-        &format!("\"uri\": \"data:application/octet-stream;base64,{}\"", base64_encode(&buffer)),
+        &format!(
+            "\"uri\": \"data:application/octet-stream;base64,{}\"",
+            base64_encode(&buffer)
+        ),
         &format!("\"byteLength\": {}", buffer.len()),
     );
     let path = temp_file("container.glb", &glb(&json, &buffer));
@@ -176,7 +195,11 @@ fn glb_container_is_parsed_like_the_json_form() {
     assert_eq!(mesh.vertex_count, 3);
     assert_ne!(mesh.vertex_count, 24, "must not be the cube");
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -247,7 +270,11 @@ fn an_interleaved_buffer_is_read_with_its_stride() {
         "the third vertex must not be read from the wrong stride"
     );
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 /// A POSITION-only primitive — normals invented, because shipping the vertex
@@ -323,18 +350,38 @@ fn a_position_only_primitive_receives_generated_smooth_normals() {
     // normalize((0,-1,0) + (0,0,1)).
     check(
         0,
-        [0.0, -std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+        [
+            0.0,
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
         "a corner joining an XZ-plane and an XY-plane face must average them",
     );
     check(
         1,
-        [0.0, -std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2],
+        [
+            0.0,
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
         "the second shared corner must average the same two faces",
     );
-    check(2, [0.0, -1.0, 0.0], "an XZ-plane-only corner keeps that face");
-    check(3, [0.0, 0.0, 1.0], "an XY-plane-only corner keeps that face");
+    check(
+        2,
+        [0.0, -1.0, 0.0],
+        "an XZ-plane-only corner keeps that face",
+    );
+    check(
+        3,
+        [0.0, 0.0, 1.0],
+        "an XY-plane-only corner keeps that face",
+    );
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -344,7 +391,11 @@ fn a_gltf_without_buffers_is_an_error_not_a_cube() {
         br#"{ "asset": { "version": "2.0" }, "meshes": [] }"#,
     );
     assert_eq!(gltf::load(&path).err(), Some(GltfError::NoBuffers));
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -354,7 +405,11 @@ fn a_gltf_without_meshes_is_an_error() {
         br#"{ "asset": { "version": "2.0" }, "buffers": [] }"#,
     );
     assert_eq!(gltf::load(&path).err(), Some(GltfError::NoBuffers));
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -381,7 +436,7 @@ fn ascii_fbx() -> String {
      \t\tPolygonVertexIndex: *4 { a: 1,2,3,-4 }\n\
      \t}\n\
      }\n"
-        .to_string()
+    .to_string()
 }
 
 #[test]
@@ -393,7 +448,11 @@ fn ascii_fbx_yields_the_real_quad() {
     assert_eq!(mesh.index_count, 6, "a quad triangulates to 2 triangles");
     assert_ne!(mesh.vertex_count, 24, "must not be the cube");
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -410,7 +469,11 @@ fn ascii_fbx_face_normals_point_out_of_the_winding() {
         );
     }
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -423,14 +486,25 @@ fn a_degenerate_polygon_is_rejected() {
      }\n";
     let path = temp_file("degenerate.fbx", text.as_bytes());
     assert_eq!(fbx::load(&path).err(), Some(FbxError::DegeneratePolygon));
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
 fn fbx_without_vertices_is_an_error() {
-    let path = temp_file("noverts.fbx", b"FBXHeaderExtension:  { FBXVersion: 7400 }\n");
+    let path = temp_file(
+        "noverts.fbx",
+        b"FBXHeaderExtension:  { FBXVersion: 7400 }\n",
+    );
     assert_eq!(fbx::load(&path).err(), Some(FbxError::NoVertices));
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -445,7 +519,11 @@ fn an_index_past_the_vertex_buffer_is_refused() {
      }\n";
     let path = temp_file("outofrange.fbx", text.as_bytes());
     assert_eq!(fbx::load(&path).err(), Some(FbxError::IndexOutOfRange));
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -462,7 +540,11 @@ fn binary_fbx_is_refused_rather_than_answered_with_a_cube() {
     let loader = MeshLoader::new();
     assert!(loader.load(&path).is_none());
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 // ---------------------------------------------------------------- loader
@@ -479,7 +561,11 @@ fn the_loader_no_longer_substitutes_a_cube_for_broken_assets() {
         "and the reason must be reported"
     );
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -491,7 +577,11 @@ fn the_loader_still_reads_obj() {
     let mesh = loader.load(&path).expect("obj should still load");
     assert_eq!(mesh.index_count, 3);
 
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 #[test]
@@ -499,7 +589,11 @@ fn an_unknown_extension_loads_nothing() {
     let path = temp_file("thing.xyz", b"whatever");
     let loader = MeshLoader::new();
     assert!(loader.load(&path).is_none());
-    let _ = std::fs::remove_file(&path);
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            panic!("failed to remove {}: {e}", path.display());
+        }
+    }
 }
 
 // ------------------------------------------------------------ real assets
@@ -529,7 +623,9 @@ fn the_real_explosive_glb_loads_as_geometry() {
     // The path must be the asset this test is about: a mistyped root would
     // pick another file of a different size or none, and a vacuous skip below
     // would then hide the mistake.
-    let size = std::fs::metadata(&path).expect("the asset must be readable").len();
+    let size = std::fs::metadata(&path)
+        .expect("the asset must be readable")
+        .len();
     assert_eq!(
         size, 5_565_596,
         "Model/TestModel/EXPLOSIVE.glb changed size ({size}); if the asset was \
@@ -546,8 +642,14 @@ fn the_real_explosive_glb_loads_as_geometry() {
          POSITION and indices — every optional attribute the loader also reads \
          is simply absent",
     );
-    assert!(mesh.vertex_count() > 0, "the position accessor fed vertices");
-    assert!(mesh.index_count() > 0, "the indices accessor fed an index list");
+    assert!(
+        mesh.vertex_count() > 0,
+        "the position accessor fed vertices"
+    );
+    assert!(
+        mesh.index_count() > 0,
+        "the indices accessor fed an index list"
+    );
     assert_eq!(
         mesh.index_count() % 3,
         0,
@@ -559,10 +661,7 @@ fn the_real_explosive_glb_loads_as_geometry() {
     let mut non_default_normals = 0u32;
     for vertex in mesh.vertices.iter() {
         let n = vertex.normal.to_array();
-        if (n[0] - 0.0).abs() > 1e-6
-            || (n[1] - 0.0).abs() > 1e-6
-            || (n[2] - 1.0).abs() > 1e-6
-        {
+        if (n[0] - 0.0).abs() > 1e-6 || (n[1] - 0.0).abs() > 1e-6 || (n[2] - 1.0).abs() > 1e-6 {
             non_default_normals += 1;
         }
     }

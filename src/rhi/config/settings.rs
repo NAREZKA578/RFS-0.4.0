@@ -106,8 +106,7 @@ impl Default for ValidationConfig {
 }
 
 /// Validation severity levels
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ValidationSeverity {
     Info,
     Warning,
@@ -115,4 +114,3 @@ pub enum ValidationSeverity {
     Error,
     Verbose,
 }
-

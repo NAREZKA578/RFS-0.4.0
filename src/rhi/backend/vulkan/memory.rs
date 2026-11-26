@@ -7,26 +7,90 @@ use crate::core::MemoryProperties;
 use crate::error::*;
 use crate::types::MemoryPropertyFlags;
 use ash::vk;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
-/// Minimal Vulkan memory allocator. Every allocation gets its own dedicated
-/// `vk::DeviceMemory` object, memory is owned by the device and released when
-/// the logical device is destroyed. Type selection matches the RHI memory
-/// property flags against the physical device memory type table.
+/// A suballocation within a Vulkan device memory page.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VulkanAllocation {
+    pub memory: vk::DeviceMemory,
+    pub offset: u64,
+    pub size: u64,
+    pub memory_type_index: u32,
+    /// Host pointer to the start of this suballocation (0 if not mapped).
+    pub mapped_ptr: usize,
+}
+
+impl VulkanAllocation {
+    pub fn is_mapped(&self) -> bool {
+        self.mapped_ptr != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FreeRun {
+    offset: u64,
+    size: u64,
+}
+
+struct MemoryPage {
+    memory: vk::DeviceMemory,
+    size: u64,
+    memory_type_index: u32,
+    free_runs: Vec<FreeRun>,
+    live: HashMap<u64, u64>, // offset -> size
+    used_bytes: u64,
+    mapped_base: usize,
+}
+
+impl MemoryPage {
+    fn is_empty(&self) -> bool {
+        self.used_bytes == 0 && self.live.is_empty()
+    }
+}
+
+struct AllocatorState {
+    pages: Vec<MemoryPage>,
+    non_coherent_atom_size: u64,
+}
+
+impl AllocatorState {
+    fn new(non_coherent_atom_size: u64) -> Self {
+        Self {
+            pages: Vec::new(),
+            non_coherent_atom_size: non_coherent_atom_size.max(1),
+        }
+    }
+}
+
+/// Page-based Vulkan memory suballocator.
+///
+/// Bug #720: replaces dedicated 1:1 vkAllocateMemory with suballocation from
+/// large pages to avoid hitting maxMemoryAllocationCount. Host-visible pages
+/// are persistently mapped; suballocations return mapped_ptr = base + offset.
 pub(crate) struct MemoryAllocator {
     device: ash::Device,
     types: Vec<MemoryPropertyFlags>,
+    state: Mutex<AllocatorState>,
 }
 
+const DEFAULT_PAGE_SIZE_DEVICE_LOCAL: u64 = 64 * 1024 * 1024;
+const DEFAULT_PAGE_SIZE_HOST_VISIBLE: u64 = 16 * 1024 * 1024;
+const MIN_PAGE_SIZE: u64 = 1024 * 1024;
+
 impl MemoryAllocator {
-    pub(crate) fn new(device: ash::Device, memory: &MemoryProperties) -> Self {
+    pub(crate) fn new(
+        device: ash::Device,
+        memory: &MemoryProperties,
+        non_coherent_atom_size: u64,
+    ) -> Self {
         Self {
             device,
             types: memory.memory_types.iter().map(|mt| mt.flags).collect(),
+            state: Mutex::new(AllocatorState::new(non_coherent_atom_size)),
         }
     }
 
-    /// Pick a memory type index that satisfies `required` properties and is
-    /// allowed by `allowed_bits` (the `memoryTypeBits` from requirements).
     pub(crate) fn find_memory_type(
         &self,
         allowed_bits: u32,
@@ -35,15 +99,6 @@ impl MemoryAllocator {
         select_memory_type(&self.types, allowed_bits, required)
     }
 
-    /// Whether the memory type at `index` is host-coherent.
-    ///
-    /// Coherent memory needs neither [`flush`](Self::flush) nor
-    /// [`invalidate`](Self::invalidate) around host access; non-coherent memory
-    /// needs both, and skipping them is not a slow path but wrong data.
-    ///
-    /// Bug №788: no caller yet — the mapping paths flush unconditionally, which
-    /// is legal for coherent memory; the short-circuit is pending a
-    /// non-coherent platform. Kept per the dead-is-not-removed policy.
     #[allow(dead_code)]
     pub(crate) fn is_coherent(&self, index: u32) -> bool {
         self.types
@@ -51,121 +106,307 @@ impl MemoryAllocator {
             .is_some_and(|flags| flags.contains(MemoryPropertyFlags::HOST_COHERENT))
     }
 
-    /// Make host writes visible to the device.
-    ///
-    /// Required before the device reads a non-coherent mapped range. A no-op for
-    /// coherent memory, so it is always safe to call.
-    ///
-    /// `size` is the number of bytes the host wrote, but it is not passed through
-    /// as the range size. The spec requires a `VkMappedMemoryRange` size to be a
-    /// multiple of `nonCoherentAtomSize` (64 bytes on most desktop parts), and a
-    /// written size almost never is: the 112-byte uniform block here is a 64-byte
-    /// atom boundary violation. Leaving it unrounded made the tail of the block
-    /// invisible to the device, so the shader read a stale matrix.
-    ///
-    /// `VK_WHOLE_SIZE` is used instead of a rounded size because this allocator
-    /// gives every allocation its own dedicated `vk::DeviceMemory`. There is no
-    /// neighbouring live data to disturb, so the theoretical saving from a
-    /// narrower range does not exist, while a rounded-up range would still need
-    /// the limit plumbed in from the physical device.
-    pub(crate) fn flush(&self, memory: vk::DeviceMemory, _size: u64) -> RhiResult<()> {
-        let range = vk::MappedMemoryRange {
-            memory,
-            offset: 0,
-            size: vk::WHOLE_SIZE,
-            ..Default::default()
+    fn page_size_for(&self, memory_type_index: u32, request_size: u64) -> u64 {
+        let flags = self
+            .types
+            .get(memory_type_index as usize)
+            .copied()
+            .unwrap_or_else(MemoryPropertyFlags::empty);
+        let base = if flags.contains(MemoryPropertyFlags::HOST_VISIBLE) {
+            DEFAULT_PAGE_SIZE_HOST_VISIBLE
+        } else {
+            DEFAULT_PAGE_SIZE_DEVICE_LOCAL
         };
-        // SAFETY: device valid; `memory` is a valid allocation owned by this device and must be
-        // currently mapped by the caller (Vulkan requires the range to be host-mapped).
-        unsafe { self.device.flush_mapped_memory_ranges(&[range]) }
-            .map_err(|e| vk_fail(e, "flush mapped memory"))
+        base.max(request_size.next_power_of_two().max(MIN_PAGE_SIZE))
     }
 
-    /// Make device writes visible to the host.
-    ///
-    /// The read-side counterpart of [`flush`](Self::flush): needed before reading
-    /// a non-coherent mapped range the GPU has written. It carries the same
-    /// `VK_WHOLE_SIZE` reasoning for the same reason.
-    pub(crate) fn invalidate(&self, memory: vk::DeviceMemory, _size: u64) -> RhiResult<()> {
-        let range = vk::MappedMemoryRange {
-            memory,
-            offset: 0,
-            size: vk::WHOLE_SIZE,
-            ..Default::default()
-        };
-        // SAFETY: device valid; `memory` is a valid allocation owned by this device and must be
-        // currently mapped by the caller (Vulkan requires the range to be host-mapped).
-        unsafe { self.device.invalidate_mapped_memory_ranges(&[range]) }
-            .map_err(|e| vk_fail(e, "invalidate mapped memory"))
+    fn align_up(v: u64, a: u64) -> u64 {
+        if a <= 1 {
+            v
+        } else {
+            let r = v % a;
+            if r == 0 {
+                v
+            } else {
+                v.saturating_add(a - r)
+            }
+        }
     }
 
-    /// Allocate device memory of `size` bytes with the given props.
+    fn allocate_from_page(page: &mut MemoryPage, size: u64, alignment: u64) -> Option<u64> {
+        let align = alignment.max(1);
+        for i in 0..page.free_runs.len() {
+            let run = page.free_runs[i];
+            let start = Self::align_up(run.offset, align);
+            let end = start.checked_add(size)?;
+            let run_end = run.offset.checked_add(run.size)?;
+            if end > run_end {
+                continue;
+            }
+            let mut new_runs: Vec<FreeRun> = Vec::new();
+            if start > run.offset {
+                new_runs.push(FreeRun {
+                    offset: run.offset,
+                    size: start - run.offset,
+                });
+            }
+            if end < run_end {
+                new_runs.push(FreeRun {
+                    offset: end,
+                    size: run_end - end,
+                });
+            }
+            page.free_runs.remove(i);
+            for (j, nr) in new_runs.into_iter().enumerate() {
+                page.free_runs.insert(i + j, nr);
+            }
+            page.used_bytes = page.used_bytes.saturating_add(size);
+            page.live.insert(start, size);
+            return Some(start);
+        }
+        None
+    }
+
+    fn release_to_page(page: &mut MemoryPage, offset: u64, size: u64) -> bool {
+        match page.live.get(&offset) {
+            Some(&s) if s == size => {
+                page.live.remove(&offset);
+            }
+            _ => return false, // stale/double free - ignore
+        }
+        let mut runs = std::mem::take(&mut page.free_runs);
+        runs.push(FreeRun { offset, size });
+        runs.sort_by_key(|r| r.offset);
+        let mut merged: Vec<FreeRun> = Vec::with_capacity(runs.len());
+        for run in runs {
+            if let Some(last) = merged.last_mut() {
+                if last.offset.saturating_add(last.size) == run.offset {
+                    last.size = last.size.saturating_add(run.size);
+                    continue;
+                }
+            }
+            merged.push(run);
+        }
+        page.free_runs = merged;
+        page.used_bytes = page.used_bytes.saturating_sub(size);
+        true
+    }
+
+    fn create_page(&self, size: u64, memory_type_index: u32) -> RhiResult<MemoryPage> {
+        let allocate_info = vk::MemoryAllocateInfo {
+            allocation_size: size,
+            memory_type_index,
+            ..Default::default()
+        };
+        let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
+            .map_err(|e| vk_fail(e, "allocate device memory page"))?;
+
+        let flags = self
+            .types
+            .get(memory_type_index as usize)
+            .copied()
+            .unwrap_or_else(MemoryPropertyFlags::empty);
+        let mapped_base = if flags.contains(MemoryPropertyFlags::HOST_VISIBLE) {
+            let ptr = unsafe {
+                self.device
+                    .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
+            };
+            match ptr {
+                Ok(p) => p as usize,
+                Err(e) => {
+                    unsafe { self.device.free_memory(memory, None) };
+                    return Err(vk_fail(e, "map device memory page"));
+                }
+            }
+        } else {
+            0
+        };
+
+        Ok(MemoryPage {
+            memory,
+            size,
+            memory_type_index,
+            free_runs: vec![FreeRun { offset: 0, size }],
+            live: HashMap::new(),
+            used_bytes: 0,
+            mapped_base,
+        })
+    }
+
+    /// Allocate a suballocation. `alignment` must be a power-of-two or 1.
     pub(crate) fn allocate(
         &self,
         size: u64,
+        alignment: u64,
         allowed_bits: u32,
         required: MemoryPropertyFlags,
-    ) -> RhiResult<(vk::DeviceMemory, u32)> {
+    ) -> RhiResult<VulkanAllocation> {
         if size == 0 {
             return Err(RhiError::BackendError(
                 "cannot allocate zero sized device memory".into(),
             ));
         }
-        let index = self.find_memory_type(allowed_bits, required).ok_or_else(|| {
-            RhiError::BackendError(
-                "no memory type satisfies the requested properties on this device".into(),
-            )
+        let memory_type_index = self
+            .find_memory_type(allowed_bits, required)
+            .ok_or_else(|| {
+                RhiError::BackendError(
+                    "no memory type satisfies the requested properties on this device".into(),
+                )
+            })?;
+        let align = alignment.max(1);
+        let alloc_size = Self::align_up(size, align);
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| RhiError::BackendError("vulkan memory allocator lock poisoned".into()))?;
+
+        // Try existing pages of same memory type.
+        for page in state.pages.iter_mut() {
+            if page.memory_type_index != memory_type_index {
+                continue;
+            }
+            if let Some(offset) = Self::allocate_from_page(page, alloc_size, align) {
+                let mapped_ptr = if page.mapped_base != 0 {
+                    page.mapped_base + offset as usize
+                } else {
+                    0
+                };
+                return Ok(VulkanAllocation {
+                    memory: page.memory,
+                    offset,
+                    size: alloc_size,
+                    memory_type_index,
+                    mapped_ptr,
+                });
+            }
+        }
+
+        // Create a new page.
+        let page_size = self.page_size_for(memory_type_index, alloc_size);
+        let mut page = self.create_page(page_size, memory_type_index)?;
+        let offset = Self::allocate_from_page(&mut page, alloc_size, align).ok_or_else(|| {
+            RhiError::BackendError("fresh page could not satisfy allocation".into())
         })?;
-        let allocate_info = vk::MemoryAllocateInfo {
-            allocation_size: size,
-            memory_type_index: index,
-            ..Default::default()
+        let mapped_ptr = if page.mapped_base != 0 {
+            page.mapped_base + offset as usize
+        } else {
+            0
         };
-        // SAFETY: device valid; size > 0 (checked above) and index came from find_memory_type,
-        // so it names a memory type allowed by the caller's memory_type_bits.
-        let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
-            .map_err(|e| vk_fail(e, "allocate device memory"))?;
-        Ok((memory, index))
+        let memory = page.memory;
+        state.pages.push(page);
+
+        Ok(VulkanAllocation {
+            memory,
+            offset,
+            size: alloc_size,
+            memory_type_index,
+            mapped_ptr,
+        })
     }
 
-    /// Map device memory and return the host pointer.
-    ///
-    /// The mapping must be released with [`unmap`](Self::unmap) before the
-    /// memory is freed: Vulkan requires it, and freeing memory that is still
-    /// mapped is a validation error rather than a harmless shortcut.
-    pub(crate) fn map(
+    /// Free a suballocation. Frees the underlying page when it becomes empty.
+    pub(crate) fn free(&self, alloc: &VulkanAllocation) {
+        let mut state = match self.state.lock() {
+            Ok(s) => s,
+            Err(_) => return, // best-effort in drop paths
+        };
+        let page_idx = state.pages.iter().position(|p| {
+            p.memory == alloc.memory && p.memory_type_index == alloc.memory_type_index
+        });
+        let Some(idx) = page_idx else {
+            return;
+        };
+        let released = Self::release_to_page(&mut state.pages[idx], alloc.offset, alloc.size);
+        if !released {
+            return;
+        }
+        if state.pages[idx].is_empty() {
+            let page = state.pages.remove(idx);
+            unsafe {
+                if page.mapped_base != 0 {
+                    self.device.unmap_memory(page.memory);
+                }
+                self.device.free_memory(page.memory, None);
+            }
+        }
+    }
+
+    /// Flush host writes for a non-coherent suballocation.
+    pub(crate) fn flush(&self, alloc: &VulkanAllocation, size: u64) -> RhiResult<()> {
+        self.flush_range(alloc.memory, alloc.offset, size)
+    }
+
+    pub(crate) fn invalidate(&self, alloc: &VulkanAllocation, size: u64) -> RhiResult<()> {
+        self.invalidate_range(alloc.memory, alloc.offset, size)
+    }
+
+    fn aligned_non_coherent_range(
         &self,
         memory: vk::DeviceMemory,
+        offset: u64,
         size: u64,
-    ) -> RhiResult<*mut u8> {
-        // SAFETY: device valid; `memory` is valid, offset 0 + size is within the allocation (caller
-        // passes an allocation size it owns); memory must not already be mapped.
-        let ptr = unsafe { self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }
-            .map_err(|e| vk_fail(e, "map device memory"))?;
-        Ok(ptr as *mut u8)
+    ) -> (u64, u64) {
+        let (atom, page_size) = self
+            .state
+            .lock()
+            .map(|s| {
+                let atom = s.non_coherent_atom_size.max(1);
+                let page_size = s.pages.iter().find(|p| p.memory == memory).map(|p| p.size);
+                (atom, page_size)
+            })
+            .unwrap_or((64, None));
+        let aligned_offset = (offset / atom) * atom;
+        let end = offset.saturating_add(size);
+        let mut aligned_end =
+            Self::align_up(end.saturating_sub(aligned_offset), atom).saturating_add(aligned_offset);
+        if let Some(ps) = page_size {
+            // Bug #1011: Vulkan mapped ranges must stay within the mapped memory object.
+            // If alignment would overflow page, clamp to page end (VK allows end==memory size).
+            if aligned_end > ps {
+                aligned_end = ps;
+            }
+        }
+        let aligned_size = aligned_end.saturating_sub(aligned_offset);
+        (aligned_offset, aligned_size)
     }
 
-    /// Release a mapping taken by [`map`](Self::map).
-    ///
-    /// Infallible in practice: `vkUnmapMemory` has no return value, so there is
-    /// nothing here to report and nothing to get wrong.
-    pub(crate) fn unmap(&self, memory: vk::DeviceMemory) {
-        // SAFETY: device valid; `memory` is a valid allocation owned by this device that was
-        // previously mapped by `map` and has not yet been unmapped or freed.
-        unsafe { self.device.unmap_memory(memory) }
+    pub(crate) fn flush_range(
+        &self,
+        memory: vk::DeviceMemory,
+        offset: u64,
+        size: u64,
+    ) -> RhiResult<()> {
+        let (aligned_offset, aligned_size) = self.aligned_non_coherent_range(memory, offset, size);
+        let range = vk::MappedMemoryRange {
+            memory,
+            offset: aligned_offset,
+            size: aligned_size,
+            ..Default::default()
+        };
+        unsafe { self.device.flush_mapped_memory_ranges(&[range]) }
+            .map_err(|e| vk_fail(e, "flush mapped memory"))
+    }
+
+    pub(crate) fn invalidate_range(
+        &self,
+        memory: vk::DeviceMemory,
+        offset: u64,
+        size: u64,
+    ) -> RhiResult<()> {
+        let (aligned_offset, aligned_size) = self.aligned_non_coherent_range(memory, offset, size);
+        let range = vk::MappedMemoryRange {
+            memory,
+            offset: aligned_offset,
+            size: aligned_size,
+            ..Default::default()
+        };
+        unsafe { self.device.invalidate_mapped_memory_ranges(&[range]) }
+            .map_err(|e| vk_fail(e, "invalidate mapped memory"))
     }
 }
 
 /// Choose a memory type from a property table, preferring a coherent one.
-///
-/// Nothing in Vulkan forces a host-visible allocation to be host-coherent, and a
-/// non-coherent range only becomes visible to the device after a flush. Taking
-/// the coherent type when one is on offer removes a whole class of
-/// correct-on-integrated, wrong-on-discrete bugs, and costs nothing when it is
-/// available: `find_memory_type` used to return the first match, which on some
-/// devices was the non-coherent one.
-///
-/// Kept free of `ash::Device` so the choice can be tested without a GPU.
 fn select_memory_type(
     types: &[MemoryPropertyFlags],
     allowed_bits: u32,
@@ -192,7 +433,6 @@ mod tests {
 
     #[test]
     fn a_coherent_type_is_preferred_over_an_earlier_visible_one() {
-        // Discrete-card ordering: index 0 is visible but not coherent.
         let types = [VISIBLE, VISIBLE | COHERENT];
         assert_eq!(select_memory_type(&types, 0b11, VISIBLE), Some(1));
     }
@@ -205,7 +445,6 @@ mod tests {
 
     #[test]
     fn a_type_outside_the_allowed_mask_is_never_chosen() {
-        // Only the coherent type is allowed, so it must win over the plain one.
         let types = [VISIBLE, VISIBLE | COHERENT];
         assert_eq!(select_memory_type(&types, 0b10, VISIBLE), Some(1));
     }
@@ -226,10 +465,90 @@ mod tests {
 
     #[test]
     fn a_required_coherent_allocation_is_not_silently_downgraded() {
-        // The staging path used to hard-require coherence and fail outright.
-        // It now falls back, so the check has to be that asking for coherence
-        // explicitly still refuses the non-coherent type.
         let types = [VISIBLE, DEVICE_LOCAL];
         assert_eq!(select_memory_type(&types, 0b11, VISIBLE | COHERENT), None);
+    }
+
+    fn test_page(size: u64) -> MemoryPage {
+        MemoryPage {
+            memory: vk::DeviceMemory::null(),
+            size,
+            memory_type_index: 0,
+            free_runs: vec![FreeRun { offset: 0, size }],
+            live: HashMap::new(),
+            used_bytes: 0,
+            mapped_base: 0,
+        }
+    }
+
+    #[test]
+    fn suballocation_reuses_freed_space() {
+        let mut page = test_page(1024);
+        let a = MemoryAllocator::allocate_from_page(&mut page, 128, 64).expect("a");
+        let b = MemoryAllocator::allocate_from_page(&mut page, 128, 64).expect("b");
+        assert_eq!(a, 0);
+        assert_eq!(b, 128);
+        MemoryAllocator::release_to_page(&mut page, a, 128);
+        let c = MemoryAllocator::allocate_from_page(&mut page, 64, 64).expect("c");
+        assert_eq!(c, 0, "freed run should be reused");
+        assert!(!page.is_empty());
+    }
+
+    #[test]
+    fn page_becomes_empty_after_all_frees() {
+        let mut page = test_page(256);
+        let a = MemoryAllocator::allocate_from_page(&mut page, 64, 64).expect("a");
+        let b = MemoryAllocator::allocate_from_page(&mut page, 64, 64).expect("b");
+        assert!(!page.is_empty());
+        MemoryAllocator::release_to_page(&mut page, a, 64);
+        assert!(!page.is_empty());
+        MemoryAllocator::release_to_page(&mut page, b, 64);
+        assert!(page.is_empty());
+        assert_eq!(page.free_runs.len(), 1);
+        assert_eq!(page.free_runs[0].offset, 0);
+        assert_eq!(page.free_runs[0].size, 256);
+    }
+
+    #[test]
+    fn suballocation_respects_alignment() {
+        let mut page = test_page(1024);
+        let a = MemoryAllocator::allocate_from_page(&mut page, 13, 1).expect("a");
+        assert_eq!(a, 0);
+        let b = MemoryAllocator::allocate_from_page(&mut page, 64, 64).expect("b");
+        assert_eq!(b % 64, 0);
+        assert!(b >= 13);
+    }
+
+    #[test]
+    fn release_coalesces_neighbors() {
+        let mut page = test_page(256);
+        let a = MemoryAllocator::allocate_from_page(&mut page, 64, 1).expect("a");
+        let b = MemoryAllocator::allocate_from_page(&mut page, 64, 1).expect("b");
+        let c = MemoryAllocator::allocate_from_page(&mut page, 64, 1).expect("c");
+        assert!(MemoryAllocator::release_to_page(&mut page, b, 64));
+        assert!(MemoryAllocator::release_to_page(&mut page, a, 64));
+        assert!(MemoryAllocator::release_to_page(&mut page, c, 64));
+        assert!(page.is_empty());
+        assert_eq!(page.free_runs.len(), 1);
+        assert_eq!(page.free_runs[0].size, 256);
+    }
+
+    #[test]
+    fn stale_or_double_free_is_rejected() {
+        let mut page = test_page(256);
+        let a = MemoryAllocator::allocate_from_page(&mut page, 64, 1).expect("a");
+        assert!(MemoryAllocator::release_to_page(&mut page, a, 64));
+        assert!(
+            !MemoryAllocator::release_to_page(&mut page, a, 64),
+            "double free must be rejected"
+        );
+        let b = MemoryAllocator::allocate_from_page(&mut page, 32, 1).expect("b");
+        assert_eq!(b, a, "reused same slot start");
+        assert!(
+            !MemoryAllocator::release_to_page(&mut page, a, 64),
+            "stale larger size must be rejected"
+        );
+        assert!(MemoryAllocator::release_to_page(&mut page, b, 32));
+        assert!(page.is_empty());
     }
 }

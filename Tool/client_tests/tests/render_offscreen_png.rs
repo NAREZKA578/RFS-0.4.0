@@ -28,15 +28,18 @@ use rhi::{
     AttachmentDescription, AttachmentReference, Backend, ClearValue, ColorBlendAttachment,
     ColorBlendState, ColorComponentFlags, ColorTargetDesc, Format, FramebufferAttachment,
     FramebufferDesc, GraphicsPipelineDesc, InputAssemblyState, LoadOp, MultisampleState,
-    PipelineBindPoint, PipelineShaderStage, RasterizerState, RenderPassDesc, SampleCount,
-    StoreOp, SubpassDescription, TextureLayout, TextureUsage,
+    PipelineBindPoint, PipelineShaderStage, RasterizerState, RenderPassDesc, SampleCount, StoreOp,
+    SubpassDescription, TextureLayout, TextureUsage,
 };
 use std::path::PathBuf;
 
 const EXTENT: u32 = 128;
 
 fn shader_spv() -> Vec<u8> {
+    // Canonical shader location per AGENTS.md: repo-root assets/shaders/.
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
         .join("assets")
         .join("shaders")
         .join("fullscreen.spv");
@@ -52,7 +55,10 @@ fn open_vulkan_device() -> Option<Device> {
     let config = RhiConfig::default();
     let backend = VulkanBackend::new(&config).ok()?;
     let devices = backend.enumerate_physical_devices().ok()?;
-    let desc = DeviceDesc { features: Features::default(), ..Default::default() };
+    let desc = DeviceDesc {
+        features: Features::default(),
+        ..Default::default()
+    };
     backend.create_device(devices.first()?, &desc).ok()
 }
 
@@ -116,7 +122,11 @@ fn renders_a_frame_and_writes_a_png() {
     let framebuffer = device
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
-            attachments: vec![FramebufferAttachment { texture_view: view, layer: 0, mip_level: 0 }],
+            attachments: vec![FramebufferAttachment {
+                texture_view: view,
+                layer: 0,
+                mip_level: 0,
+            }],
             width: EXTENT,
             height: EXTENT,
             layers: 1,
@@ -173,8 +183,6 @@ fn renders_a_frame_and_writes_a_png() {
         .expect("graphics pipeline");
 
     // 3 vertices, no vertex buffer: the shader generates the triangle.
-    // The 5th/6th arguments are `vertex_count` and `first_vertex` — there is
-    // no instance count in this signature.
     device
         .draw_framebuffer(
             &framebuffer,
@@ -182,6 +190,8 @@ fn renders_a_frame_and_writes_a_png() {
             &[],
             None,
             3,
+            1,
+            0,
             0,
             &[ClearValue::color(0.0, 1.0, 0.0, 1.0)],
         )
@@ -237,5 +247,9 @@ fn renders_a_frame_and_writes_a_png() {
     }
     std::fs::write(&out, &png).expect("write PNG");
     println!("wrote {} ({} bytes)", out.display(), png.len());
-    assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A], "PNG signature");
+    assert_eq!(
+        &png[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        "PNG signature"
+    );
 }

@@ -2,8 +2,8 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use crate::rhi::ui::UiCommand;
 use crate::render::textures::Texture;
+use crate::rhi::ui::UiCommand;
 use glam::{Vec2, Vec3, Vec4};
 use std::sync::Arc;
 
@@ -196,16 +196,16 @@ impl Minimap {
         }
 
         if let Some(texture) = &self.background_texture {
-            push_image(batch, texture, self.position, self.size, [1.0, 1.0, 1.0, 1.0]);
-        }
-        if let Some(texture) = &self.fog_of_war_texture {
             push_image(
                 batch,
                 texture,
                 self.position,
                 self.size,
-                FOG_OF_WAR_TINT,
+                [1.0, 1.0, 1.0, 1.0],
             );
+        }
+        if let Some(texture) = &self.fog_of_war_texture {
+            push_image(batch, texture, self.position, self.size, FOG_OF_WAR_TINT);
         }
 
         let mut order: Vec<&MinimapElement> = self.elements.iter().filter(|e| e.visible).collect();
@@ -235,13 +235,7 @@ impl Minimap {
 /// Emits one full-UV image command and registers the texture behind it. The
 /// texture id is the `Arc`'s address, so the same texture shared by the
 /// background and an icon carries one stable id.
-fn push_image(
-    batch: &mut UiBatch,
-    texture: &Arc<Texture>,
-    at: Vec2,
-    size: Vec2,
-    color: [f32; 4],
-) {
+fn push_image(batch: &mut UiBatch, texture: &Arc<Texture>, at: Vec2, size: Vec2, color: [f32; 4]) {
     let id = batch.push_texture(texture);
     batch.commands.push(UiCommand::Image {
         texture_id: id,
@@ -262,8 +256,7 @@ impl Default for Minimap {
 }
 
 /// Minimap element type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MinimapElementType {
     #[default]
     Ship,
@@ -271,7 +264,6 @@ pub enum MinimapElementType {
     Marker,
     Area,
 }
-
 
 /// Minimap element
 #[derive(Debug, Clone)]

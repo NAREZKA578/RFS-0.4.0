@@ -41,8 +41,7 @@ pub fn apply_input(sim: &TickSystem, ship: &Ship, player_id: EntityId, input: &I
         if (previous - applied).abs() > f32::EPSILON {
             info!(
                 "helm write: player {:?} input tick {} throttle {previous:+.3} -> {applied:+.3}",
-                player_id.0,
-                input.tick
+                player_id.0, input.tick
             );
         }
         ship.set_throttle(applied);

@@ -31,10 +31,10 @@
 //! its own boundary is broken authoring data; quietly clamping it hides the
 //! mistake until someone wonders why the asteroid is the wrong shape.
 
-use std::collections::HashMap;
 use rfs_core::entity::EntityId;
 use rfs_core::math::{Bounds, Vec3f};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Largest number of obstacles a single map may declare.
 ///
@@ -329,7 +329,7 @@ impl WorldMap {
 
     /// Builds an open-sea map: no obstacles at all, at any seed.
     ///
-    /// `TODO.md` part G, «Погода, мир, обнаружение»: the map is 50×50 km of
+    /// Part G «Погода, мир, обнаружение»: the map is 50×50 km of
     /// open sea with no land. Structures exist because the same section says
     /// hard obstacles cast a radar shadow, and a mechanism with no content is
     /// not a reason to invent content. The seed is still part of the signature
@@ -629,12 +629,13 @@ impl ObstacleGrid {
                 prev.y
             } else {
                 prev.z
-            }) as f64 / cell;
+            }) as f64
+                / cell;
             let into_cell = position - position.floor(); // 0..1
-            // Exactly on a boundary (`into_cell == 0`) the negative direction
-            // steps immediately into the cell behind, which is correct: the
-            // start cell was registered below, and what the walk visits now
-            // is the other side of that boundary.
+                                                         // Exactly on a boundary (`into_cell == 0`) the negative direction
+                                                         // steps immediately into the cell behind, which is correct: the
+                                                         // start cell was registered below, and what the walk visits now
+                                                         // is the other side of that boundary.
             t_next[axis] = (if steps[axis] > 0 {
                 1.0 - into_cell
             } else {
@@ -648,11 +649,10 @@ impl ObstacleGrid {
         // candidates before the walk moves anywhere. (NCGRID-731-TEMP proved
         // the parity test reacts: without this block the zero-length segment
         // inside a rock returned None while the full scan found it.)
-        if let Some(bucket) = self.cells.get(&[
-            cell_at[0] as i32,
-            cell_at[1] as i32,
-            cell_at[2] as i32,
-        ]) {
+        if let Some(bucket) =
+            self.cells
+                .get(&[cell_at[0] as i32, cell_at[1] as i32, cell_at[2] as i32])
+        {
             indices.extend_from_slice(bucket);
         }
         // Seat belt: on a validated map the per-axis spans bound the walk, so
@@ -667,11 +667,10 @@ impl ObstacleGrid {
             }
             cell_at[axis] += steps[axis] as f64;
             t_next[axis] += t_delta[axis];
-            if let Some(bucket) = self.cells.get(&[
-                cell_at[0] as i32,
-                cell_at[1] as i32,
-                cell_at[2] as i32,
-            ]) {
+            if let Some(bucket) =
+                self.cells
+                    .get(&[cell_at[0] as i32, cell_at[1] as i32, cell_at[2] as i32])
+            {
                 indices.extend_from_slice(bucket);
             }
         }
@@ -1124,10 +1123,7 @@ mod tests {
             let x = *x;
             obstacles.push(MapObstacle {
                 id: 900_001 + n as u64,
-                bounds: Bounds::new(
-                    Vec3f::new(x, -6.0, -6.0),
-                    Vec3f::new(x + 12.0, 6.0, 6.0),
-                ),
+                bounds: Bounds::new(Vec3f::new(x, -6.0, -6.0), Vec3f::new(x + 12.0, 6.0, 6.0)),
                 kind: ObstacleKind::Structure,
             });
         }

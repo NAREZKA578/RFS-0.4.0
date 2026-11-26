@@ -4,8 +4,8 @@
 //!
 //! Layout management for UI elements with constraints and anchoring.
 
-use super::UiAlignment;
 use super::elements::{UiElement, UiElementId};
+use super::UiAlignment;
 use std::collections::{HashMap, HashSet};
 
 /// An absolute rectangle: x, y, width, height.
@@ -111,7 +111,10 @@ pub fn resolve_one(element: &UiElement, parent: UiRect) -> UiRect {
 /// A malformed tree can point an element at one of its own ancestors. That is
 /// not refused, because refusing it would drop elements the caller asked for,
 /// but it must not become an infinite loop - hence the visited set.
-pub fn resolve_rects(elements: &HashMap<UiElementId, UiElement>, root: UiRect) -> HashMap<UiElementId, UiRect> {
+pub fn resolve_rects(
+    elements: &HashMap<UiElementId, UiElement>,
+    root: UiRect,
+) -> HashMap<UiElementId, UiRect> {
     let mut parent_of: HashMap<UiElementId, UiElementId> = HashMap::new();
     for element in elements.values() {
         for &child in &element.children {
@@ -191,8 +194,11 @@ fn drain_subtrees(
             .with_padding(pad_l, pad_t, pad_r, pad_b)
             .with_margin(mar_l, mar_t, mar_r, mar_b)
             .with_spacing(parent.layout_spacing);
-        let children: Vec<&UiElement> =
-            parent.children.iter().filter_map(|c| elements.get(c)).collect();
+        let children: Vec<&UiElement> = parent
+            .children
+            .iter()
+            .filter_map(|c| elements.get(c))
+            .collect();
         let sizes: Vec<(f32, f32)> = children.iter().map(|c| resolved_size(c, rect)).collect();
         let placed = if parent.layout == UiLayoutMode::Row {
             layout.place_row(&sizes)
@@ -237,8 +243,7 @@ pub struct UiLayoutResult {
 }
 
 /// Layout constraints for UI elements
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct UiConstraints {
     /// Minimum width
     pub min_width: Option<f32>,
@@ -259,7 +264,6 @@ pub struct UiConstraints {
     /// Aspect ratio (width / height)
     pub aspect_ratio: Option<f32>,
 }
-
 
 impl UiConstraints {
     /// Create constraints with minimum size
@@ -332,47 +336,47 @@ impl UiAnchor {
         let (x, y) = alignment.to_anchor();
         Self { x, y }
     }
-    
+
     /// Top-left anchor
     pub fn top_left() -> Self {
         Self { x: 0.0, y: 0.0 }
     }
-    
+
     /// Top-center anchor
     pub fn top_center() -> Self {
         Self { x: 0.5, y: 0.0 }
     }
-    
+
     /// Top-right anchor
     pub fn top_right() -> Self {
         Self { x: 1.0, y: 0.0 }
     }
-    
+
     /// Center-left anchor
     pub fn center_left() -> Self {
         Self { x: 0.0, y: 0.5 }
     }
-    
+
     /// Center anchor
     pub fn center() -> Self {
         Self { x: 0.5, y: 0.5 }
     }
-    
+
     /// Center-right anchor
     pub fn center_right() -> Self {
         Self { x: 1.0, y: 0.5 }
     }
-    
+
     /// Bottom-left anchor
     pub fn bottom_left() -> Self {
         Self { x: 0.0, y: 1.0 }
     }
-    
+
     /// Bottom-center anchor
     pub fn bottom_center() -> Self {
         Self { x: 0.5, y: 1.0 }
     }
-    
+
     /// Bottom-right anchor
     pub fn bottom_right() -> Self {
         Self { x: 1.0, y: 1.0 }
@@ -413,25 +417,25 @@ impl UiLayout {
             ..Default::default()
         }
     }
-    
+
     /// Set padding
     pub fn with_padding(mut self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
         self.padding = [left, top, right, bottom];
         self
     }
-    
+
     /// Set uniform padding
     pub fn with_uniform_padding(mut self, padding: f32) -> Self {
         self.padding = [padding, padding, padding, padding];
         self
     }
-    
+
     /// Set margin
     pub fn with_margin(mut self, left: f32, top: f32, right: f32, bottom: f32) -> Self {
         self.margin = [left, top, right, bottom];
         self
     }
-    
+
     /// Set spacing
     pub fn with_spacing(mut self, spacing: f32) -> Self {
         self.spacing = spacing;

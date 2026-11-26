@@ -37,7 +37,10 @@ impl std::fmt::Display for FbxError {
             FbxError::NoVertices => write!(f, "no Geometry/Vertices block"),
             FbxError::NoIndices => write!(f, "no Geometry/PolygonVertexIndex block"),
             FbxError::IndexOutOfRange => {
-                write!(f, "a polygon references a vertex that the file does not define")
+                write!(
+                    f,
+                    "a polygon references a vertex that the file does not define"
+                )
             }
             FbxError::DegeneratePolygon => write!(f, "a polygon has fewer than three corners"),
             FbxError::EmptyGeometry => write!(f, "no triangles were produced"),

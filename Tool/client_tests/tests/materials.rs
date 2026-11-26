@@ -43,10 +43,19 @@ fn material_parameter_roundtrip() {
     material.set_vector("offset", [1.0, 2.0, 3.0, 4.0]);
     material.set_color("tint", [0.1, 0.2, 0.3, 0.4]);
 
-    assert_eq!(material.get_float("intensity"), Some(0.75));
-    assert_eq!(material.get_vector("offset"), Some([1.0, 2.0, 3.0, 4.0]));
-    assert_eq!(material.get_color("tint"), Some([0.1, 0.2, 0.3, 0.4]));
-    assert_eq!(material.get_float("missing"), None);
+    assert_eq!(
+        material.parameters().floats.get("intensity").copied(),
+        Some(0.75)
+    );
+    assert_eq!(
+        material.parameters().vectors.get("offset").copied(),
+        Some([1.0, 2.0, 3.0, 4.0])
+    );
+    assert_eq!(
+        material.parameters().colors.get("tint").copied(),
+        Some([0.1, 0.2, 0.3, 0.4])
+    );
+    assert_eq!(material.parameters().floats.get("missing").copied(), None);
 }
 
 #[test]
@@ -69,8 +78,14 @@ fn material_builder_builds_material() {
     assert!(!material.depth_write);
     assert!(material.two_sided);
     assert!(material.wireframe);
-    assert_eq!(material.get_float("roughness"), Some(0.3));
-    assert_eq!(material.get_color("tint"), Some([1.0, 0.0, 0.0, 1.0]));
+    assert_eq!(
+        material.parameters().floats.get("roughness").copied(),
+        Some(0.3)
+    );
+    assert_eq!(
+        material.parameters().colors.get("tint").copied(),
+        Some([1.0, 0.0, 0.0, 1.0])
+    );
 }
 
 #[test]

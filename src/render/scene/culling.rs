@@ -162,9 +162,21 @@ impl Frustum {
     pub fn is_visible(&self, aabb: &Aabb) -> bool {
         for plane in &self.planes {
             // True p-vertex: pick max/min per axis by normal sign.
-            let px = if plane.normal.x >= 0.0 { aabb.max.x } else { aabb.min.x };
-            let py = if plane.normal.y >= 0.0 { aabb.max.y } else { aabb.min.y };
-            let pz = if plane.normal.z >= 0.0 { aabb.max.z } else { aabb.min.z };
+            let px = if plane.normal.x >= 0.0 {
+                aabb.max.x
+            } else {
+                aabb.min.x
+            };
+            let py = if plane.normal.y >= 0.0 {
+                aabb.max.y
+            } else {
+                aabb.min.y
+            };
+            let pz = if plane.normal.z >= 0.0 {
+                aabb.max.z
+            } else {
+                aabb.min.z
+            };
             if plane.distance_to_point(Vec3::new(px, py, pz)) < 0.0 {
                 return false;
             }

@@ -221,12 +221,7 @@ impl UiTextLayout {
     ///   one of those exists. It also keeps this loop from failing to terminate.
     /// * A space at a break point is consumed rather than drawn, so a wrapped
     ///   line does not start with a gap.
-    pub fn layout(
-        text: &str,
-        font: &dyn UiFont,
-        style: &UiTextStyle,
-        origin: [f32; 2],
-    ) -> Self {
+    pub fn layout(text: &str, font: &dyn UiFont, style: &UiTextStyle, origin: [f32; 2]) -> Self {
         let scale = scale_for(font, style.size);
         let lh = line_height(font, style);
         let ascent = font.ascent() * scale;
@@ -250,31 +245,19 @@ impl UiTextLayout {
             measured_width = measured_width.max(width);
 
             let offset_x = match style.align {
-                UiAlignment::TopLeft
-                | UiAlignment::CenterLeft
-                | UiAlignment::BottomLeft => 0.0,
-                UiAlignment::TopCenter
-                | UiAlignment::Center
-                | UiAlignment::BottomCenter => {
+                UiAlignment::TopLeft | UiAlignment::CenterLeft | UiAlignment::BottomLeft => 0.0,
+                UiAlignment::TopCenter | UiAlignment::Center | UiAlignment::BottomCenter => {
                     let available = style.max_width.unwrap_or(width);
                     (available - width) * 0.5
                 }
-                UiAlignment::TopRight
-                | UiAlignment::CenterRight
-                | UiAlignment::BottomRight => {
+                UiAlignment::TopRight | UiAlignment::CenterRight | UiAlignment::BottomRight => {
                     let available = style.max_width.unwrap_or(width);
                     available - width
                 }
             };
 
             let y = origin[1] + i as f32 * lh;
-            let glyphs = place_line(
-                trimmed,
-                font,
-                scale,
-                ascent,
-                [origin[0] + offset_x, y],
-            );
+            let glyphs = place_line(trimmed, font, scale, ascent, [origin[0] + offset_x, y]);
 
             lines.push(UiTextLine {
                 text: trimmed.to_string(),
@@ -335,12 +318,7 @@ impl UiTextLayout {
 ///
 /// Runs of spaces collapse to one, so a line is never padded by trailing
 /// whitespace and a break point never leaves a leading gap.
-fn break_lines(
-    text: &str,
-    font: &dyn UiFont,
-    style: &UiTextStyle,
-    limit: f32,
-) -> Vec<String> {
+fn break_lines(text: &str, font: &dyn UiFont, style: &UiTextStyle, limit: f32) -> Vec<String> {
     let mut out = Vec::new();
 
     for paragraph in text.split('\n') {
@@ -463,10 +441,7 @@ impl Default for UiBlockFont {
 impl UiBlockFont {
     /// Atlas cell for `ch`, if covered.
     fn cell(&self, ch: char) -> Option<f32> {
-        self.covered
-            .iter()
-            .position(|c| *c == ch)
-            .map(|i| i as f32)
+        self.covered.iter().position(|c| *c == ch).map(|i| i as f32)
     }
 }
 
@@ -574,10 +549,7 @@ mod tests {
         // position, which renders nothing and reports nothing.
         let f = font();
         for size in [0.0, -8.0, f32::NAN, f32::INFINITY] {
-            let s = UiTextStyle {
-                size,
-                ..style()
-            };
+            let s = UiTextStyle { size, ..style() };
             let layout = UiTextLayout::layout("abc", &f, &s, [0.0, 0.0]);
             for g in layout.glyphs() {
                 assert!(
@@ -712,10 +684,7 @@ mod tests {
         let layout = UiTextLayout::layout("abcdefgh", &f, &s, [0.0, 0.0]);
         assert_eq!(layout.line_count(), 1);
         assert_eq!(layout.lines()[0].text, "abcdefgh");
-        assert!(
-            layout.lines()[0].width > 8.0,
-            "the overflow was hidden"
-        );
+        assert!(layout.lines()[0].width > 8.0, "the overflow was hidden");
     }
 
     #[test]
@@ -840,7 +809,10 @@ mod tests {
         assert_eq!(glyphs.len(), 3, "expected A, space, V");
         // A at 0, then one advance for the space, then V at 16. A -100 kern
         // would have pulled V back to -84.
-        assert_eq!(glyphs[2].position[0], 16.0, "kerning leaked across the space");
+        assert_eq!(
+            glyphs[2].position[0], 16.0,
+            "kerning leaked across the space"
+        );
     }
 
     #[test]
@@ -906,7 +878,10 @@ mod tests {
             }
         }
 
-        let s = UiTextStyle { size: 32.0, ..style() };
+        let s = UiTextStyle {
+            size: 32.0,
+            ..style()
+        };
         let layout = UiTextLayout::layout("ab", &Scaling, &s, [0.0, 0.0]);
         let glyphs: Vec<_> = layout.glyphs().collect();
         // The metrics double (advance 8 -> 16), and the drawn ink doubles
@@ -924,7 +899,10 @@ mod tests {
         // blocks are drawn at their natural texel size — the retro look
         // the shipped menus show, which a layout fix must not disturb.
         let f = font();
-        let s = UiTextStyle { size: 32.0, ..style() };
+        let s = UiTextStyle {
+            size: 32.0,
+            ..style()
+        };
         let layout = UiTextLayout::layout("ab", &f, &s, [0.0, 0.0]);
         let glyphs: Vec<_> = layout.glyphs().collect();
         // The drawn block stays at its natural texel size...

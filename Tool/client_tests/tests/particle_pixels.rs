@@ -58,7 +58,7 @@ use rhi::types::{Extent2D, Features};
 use rhi::RhiConfig;
 
 const EXTENT: u32 = 64;
-const PARTICLE_SHADER: &[u8] = include_bytes!("../assets/shaders/particle.spv");
+const PARTICLE_SHADER: &[u8] = include_bytes!("../../../assets/shaders/particle.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -223,7 +223,12 @@ fn the_pass_draws_the_live_particles_as_a_soft_billboard() {
     // past half the quad's edge, so nothing but the clear colour may be
     // there. A square without the falloff (or without the blend) would put
     // the quad's corners here.
-    for (x, y) in [(0u32, 0u32), (EXTENT - 1, 0u32), (0u32, EXTENT - 1), (EXTENT - 1, EXTENT - 1)] {
+    for (x, y) in [
+        (0u32, 0u32),
+        (EXTENT - 1, 0u32),
+        (0u32, EXTENT - 1),
+        (EXTENT - 1, EXTENT - 1),
+    ] {
         let corner = pixel(&bytes, x, y);
         assert!(
             corner.iter().all(|channel| *channel == 0),

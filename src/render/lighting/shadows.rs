@@ -2,13 +2,18 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use crate::rhi::resource::{Texture, TextureDesc, TextureView, TextureViewDesc, TextureViewType};
-use crate::rhi::types::{
-    Format, SampleCount, TextureAspectFlags, TextureDimensions, TextureUsage,
-};
+use crate::rhi::core::Device;
+use crate::rhi::resource::{Texture, TextureView, TextureViewDesc, TextureViewType};
+use crate::rhi::types::{Format, TextureAspectFlags, TextureUsage};
 use glam::{Mat4, Vec3};
 
-/// Shadow configuration
+/// Shadow configuration for the lighting module.
+///
+/// Bug #129: this is a separate representation from
+/// [`crate::render::passes::shadow::ShadowConfig`], which is the config the
+/// shadow render pass actually consumes. The two share `resolution`, `bias`, and
+/// `normal_bias` but differ in cascade/quality fields; do not assume they are
+/// interchangeable.
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
     pub enabled: bool,
@@ -31,8 +36,7 @@ impl Default for ShadowConfig {
 }
 
 /// Shadow quality
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ShadowQuality {
     Off,
     Low,
@@ -41,7 +45,6 @@ pub enum ShadowQuality {
     High,
     Ultra,
 }
-
 
 /// Cascaded shadow configuration
 #[derive(Debug, Clone)]
@@ -181,9 +184,19 @@ impl CascadedShadowMap {
             light_view_proj_matrices.push(Mat4::IDENTITY);
         }
 
+        let direction = light_direction.normalize();
+        let light_direction = if direction.is_finite() && direction.length_squared() > 0.0 {
+            direction
+        } else {
+            // Bug #129/184 guardrail: a zero or non-finite direction cannot form
+            // a stable light basis; fall back to a sane default instead of
+            // propagating NaN into cascade matrices.
+            Vec3::NEG_Y
+        };
+
         Self {
             config,
-            light_direction: light_direction.normalize(),
+            light_direction,
             light_view_matrices,
             light_proj_matrices,
             light_view_proj_matrices,
@@ -235,14 +248,8 @@ impl CascadedShadowMap {
             // cascade's own depth slice: an orthographic light has no frustum
             // corner to fit, so the box itself defines the covered depth, and
             // it must reach past the slice on both sides.
-            let proj = Mat4::orthographic_rh_gl(
-                -half_x,
-                half_x,
-                -half_y,
-                half_y,
-                -half * 2.0,
-                half * 4.0,
-            );
+            let proj =
+                Mat4::orthographic_rh_gl(-half_x, half_x, -half_y, half_y, -half * 2.0, half * 4.0);
 
             // Create view matrix (looking in light direction).
             //
@@ -303,35 +310,38 @@ pub struct OmnidirectionalShadowMap {
 }
 
 impl OmnidirectionalShadowMap {
-    pub fn new(resolution: u32, near: f32, far: f32) -> Self {
-        // Create cube map
-        let cube_map = Texture::new(TextureDesc {
-            width: resolution,
-            height: resolution,
-            depth: 1,
-            mip_levels: 1,
-            array_layers: 6,
-            format: Format::D32_SFLOAT,
-            usage: TextureUsage::DEPTH_STENCIL_ATTACHMENT | TextureUsage::SAMPLED,
-            sample_count: SampleCount::X1,
-            dimensions: TextureDimensions::Cube,
-            sharing_mode: Default::default(),
-            queue_family_indices: vec![],
-        });
+    pub fn new(
+        device: &Device,
+        resolution: u32,
+        near: f32,
+        far: f32,
+    ) -> crate::rhi::error::RhiResult<Self> {
+        // Create cube map through device (Bug №262 class: no CPU-only RHI resource stubs).
+        let cube_map = device.create_texture(
+            resolution,
+            resolution,
+            1,
+            Format::D32_SFLOAT,
+            TextureUsage::DEPTH_STENCIL_ATTACHMENT | TextureUsage::SAMPLED,
+            1,
+        )?;
 
         // Create views for each face
-        let mut cube_views = Vec::new();
-        for face in 0..6 {
-            let view = cube_map.create_view(TextureViewDesc {
-                texture: cube_map.clone(),
-                format: None,
-                view_type: TextureViewType::Cube,
-                aspects: TextureAspectFlags::DEPTH,
-                base_mip_level: 0,
-                mip_level_count: 1,
-                base_array_layer: face,
-                array_layer_count: 1,
-            });
+        let mut cube_views = Vec::with_capacity(6);
+        for face in 0..6u32 {
+            let view = device.create_texture_view(
+                &cube_map,
+                &TextureViewDesc {
+                    texture: cube_map.clone(),
+                    format: None,
+                    view_type: TextureViewType::Cube,
+                    aspects: TextureAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    mip_level_count: 1,
+                    base_array_layer: face,
+                    array_layer_count: 1,
+                },
+            )?;
             cube_views.push(view);
         }
 
@@ -353,7 +363,7 @@ impl OmnidirectionalShadowMap {
             far,
         );
 
-        Self {
+        Ok(Self {
             resolution,
             near_plane: near,
             far_plane: far,
@@ -361,7 +371,7 @@ impl OmnidirectionalShadowMap {
             cube_views,
             view_matrices,
             proj_matrix,
-        }
+        })
     }
 
     pub fn get_view_matrix(&self, face: usize) -> Mat4 {
@@ -405,35 +415,40 @@ pub struct SpotLightShadowMap {
 }
 
 impl SpotLightShadowMap {
-    pub fn new(resolution: u32, fov: f32, aspect_ratio: f32, near: f32, far: f32) -> Self {
-        let texture = Texture::new(TextureDesc {
-            width: resolution,
-            height: resolution,
-            depth: 1,
-            mip_levels: 1,
-            array_layers: 1,
-            format: Format::D32_SFLOAT,
-            usage: TextureUsage::DEPTH_STENCIL_ATTACHMENT | TextureUsage::SAMPLED,
-            sample_count: SampleCount::X1,
-            dimensions: TextureDimensions::D2,
-            sharing_mode: Default::default(),
-            queue_family_indices: vec![],
-        });
+    pub fn new(
+        device: &Device,
+        resolution: u32,
+        fov: f32,
+        aspect_ratio: f32,
+        near: f32,
+        far: f32,
+    ) -> crate::rhi::error::RhiResult<Self> {
+        let texture = device.create_texture(
+            resolution,
+            resolution,
+            1,
+            Format::D32_SFLOAT,
+            TextureUsage::DEPTH_STENCIL_ATTACHMENT | TextureUsage::SAMPLED,
+            1,
+        )?;
 
-        let view = texture.create_view(TextureViewDesc {
-            texture: texture.clone(),
-            format: None,
-            view_type: TextureViewType::D2,
-            aspects: TextureAspectFlags::DEPTH,
-            base_mip_level: 0,
-            mip_level_count: 1,
-            base_array_layer: 0,
-            array_layer_count: 1,
-        });
+        let view = device.create_texture_view(
+            &texture,
+            &TextureViewDesc {
+                texture: texture.clone(),
+                format: None,
+                view_type: TextureViewType::D2,
+                aspects: TextureAspectFlags::DEPTH,
+                base_mip_level: 0,
+                mip_level_count: 1,
+                base_array_layer: 0,
+                array_layer_count: 1,
+            },
+        )?;
 
         let proj_matrix = Mat4::perspective_rh_gl(fov, aspect_ratio, near, far);
 
-        Self {
+        Ok(Self {
             resolution,
             near_plane: near,
             far_plane: far,
@@ -444,7 +459,7 @@ impl SpotLightShadowMap {
             view_matrix: Mat4::IDENTITY,
             proj_matrix,
             view_proj_matrix: Mat4::IDENTITY,
-        }
+        })
     }
 
     pub fn update(&mut self, position: Vec3, direction: Vec3, up: Vec3) {

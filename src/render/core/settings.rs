@@ -103,7 +103,6 @@ pub enum RenderApi {
     Vulkan,
     Direct3D12,
     Direct3D11,
-    OpenGL,
 }
 
 /// MSAA samples
@@ -117,8 +116,7 @@ pub enum MsaaSamples {
 }
 
 /// Post-process settings
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PostProcessSettings {
     pub bloom: BloomSettings,
     pub motion_blur: MotionBlurSettings,
@@ -325,7 +323,6 @@ impl Default for GraphicsSettings {
     }
 }
 
-
 impl Default for BloomSettings {
     fn default() -> Self {
         Self {
@@ -490,7 +487,42 @@ impl GraphicsSettingsManager {
     }
 
     pub fn load(&mut self, data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        let prev_resolution = self.current.resolution;
         self.current = serde_json::from_slice(data)?;
+        // `resolution` is runtime/display state and is skipped during
+        // (de)serialization. Serde default gives (0,0); keep the previous
+        // runtime resolution when loading persisted settings (#1013).
+        if !self.current.resolution.x.is_finite()
+            || !self.current.resolution.y.is_finite()
+            || self.current.resolution.x <= 0.0
+            || self.current.resolution.y <= 0.0
+        {
+            self.current.resolution = if prev_resolution.x.is_finite()
+                && prev_resolution.y.is_finite()
+                && prev_resolution.x > 0.0
+                && prev_resolution.y > 0.0
+            {
+                prev_resolution
+            } else {
+                self.default.resolution
+            };
+        }
+        // `shadow_resolution` is skipped during (de)serialization (Vec2 is not
+        // serde-compatible here), so a loaded state would keep the default zero
+        // size and break shadow rendering. Restore a consistent resolution from
+        // the persisted shadow quality instead of leaving it lossy.
+        if !self.current.shadow_resolution.x.is_finite()
+            || !self.current.shadow_resolution.y.is_finite()
+            || self.current.shadow_resolution.x <= 0.0
+            || self.current.shadow_resolution.y <= 0.0
+        {
+            self.current.shadow_resolution = match self.current.shadow_quality {
+                ShadowQuality::Off | ShadowQuality::Low => Vec2::new(1024.0, 1024.0),
+                ShadowQuality::Medium => Vec2::new(1536.0, 1536.0),
+                ShadowQuality::High => Vec2::new(2048.0, 2048.0),
+                ShadowQuality::Ultra => Vec2::new(4096.0, 4096.0),
+            };
+        }
         self.changed = true;
         Ok(())
     }

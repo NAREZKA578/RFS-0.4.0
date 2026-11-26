@@ -18,10 +18,10 @@
 //! is neutral here.
 
 use crate::ash::vk;
-use ash::vk::Handle;
 use crate::backend::vulkan::present as vulkan_present;
 use crate::error::{RhiError, RhiResult};
 use crate::types::{Extent2D, Format};
+use ash::vk::Handle;
 
 /// Which present mode the swapchain should use.
 ///
@@ -96,7 +96,7 @@ pub struct AcquiredImage {
 /// The surface keeps its backend state (loaders, the owning instance) inside
 /// the variant, so the neutral type is still an owner: dropping it destroys
 /// the surface, in whatever way the backend does that. A
-/// [`WindowSurfaceSource::NotSupported`] surface is a tombstone and never
+/// `WindowSurfaceSource::NotSupported` surface is a tombstone and never
 /// reads into anything useful — `create_swapchain` on it fails with
 /// `NotSupported`.
 pub struct WindowSurface {
@@ -205,9 +205,9 @@ impl Swapchain {
     pub fn present(&self, image_index: u32, render_finished: vk::Semaphore) -> RhiResult<()> {
         match &self.source {
             SwapchainSource::Vulkan(chain) => chain.present(image_index, render_finished),
-            SwapchainSource::NotSupported => Err(RhiError::NotSupported(
-                "this backend cannot present".into(),
-            )),
+            SwapchainSource::NotSupported => {
+                Err(RhiError::NotSupported("this backend cannot present".into()))
+            }
         }
     }
 
@@ -243,11 +243,9 @@ impl Swapchain {
     /// gaining a second owner.
     pub fn images(&self) -> Vec<u64> {
         match &self.source {
-            SwapchainSource::Vulkan(chain) => chain
-                .images
-                .iter()
-                .map(|image| image.as_raw())
-                .collect(),
+            SwapchainSource::Vulkan(chain) => {
+                chain.images.iter().map(|image| image.as_raw()).collect()
+            }
             SwapchainSource::NotSupported => Vec::new(),
         }
     }
@@ -258,11 +256,9 @@ impl Swapchain {
     /// Like the images above, the views stay owned by the chain.
     pub fn image_views(&self) -> Vec<u64> {
         match &self.source {
-            SwapchainSource::Vulkan(chain) => chain
-                .image_views
-                .iter()
-                .map(|view| view.as_raw())
-                .collect(),
+            SwapchainSource::Vulkan(chain) => {
+                chain.image_views.iter().map(|view| view.as_raw()).collect()
+            }
             SwapchainSource::NotSupported => Vec::new(),
         }
     }
@@ -316,7 +312,10 @@ mod neutrality {
             PresentMode::FifoRelaxed.as_vulkan(),
             vk::PresentModeKHR::FIFO_RELAXED
         );
-        assert_eq!(PresentMode::Mailbox.as_vulkan(), vk::PresentModeKHR::MAILBOX);
+        assert_eq!(
+            PresentMode::Mailbox.as_vulkan(),
+            vk::PresentModeKHR::MAILBOX
+        );
         assert_eq!(
             PresentMode::Immediate.as_vulkan(),
             vk::PresentModeKHR::IMMEDIATE

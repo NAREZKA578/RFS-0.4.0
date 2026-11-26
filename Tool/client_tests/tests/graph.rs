@@ -90,12 +90,7 @@ fn the_graph_sizes_its_targets_from_the_presentation_extent() {
     renderer.initialize(&mut scene);
 
     // Every screen-sized resource the graph declares.
-    for name in [
-        "depth",
-        "postprocess_bloom",
-        "final",
-        "swapchain",
-    ] {
+    for name in ["depth", "postprocess_bloom", "final", "swapchain"] {
         let resource = renderer
             .render_graph_mut()
             .get_resource(name)
@@ -243,8 +238,14 @@ fn a_resource_a_pass_declares_becomes_a_real_gpu_object() {
 #[test]
 fn add_pass_increases_pass_count() {
     let mut graph = RenderGraph::new();
-    graph.add_pass(RenderPassNode::new("pass_a", Box::new(MockPass::new("pass_a"))));
-    graph.add_pass(RenderPassNode::new("pass_b", Box::new(MockPass::new("pass_b"))));
+    graph.add_pass(RenderPassNode::new(
+        "pass_a",
+        Box::new(MockPass::new("pass_a")),
+    ));
+    graph.add_pass(RenderPassNode::new(
+        "pass_b",
+        Box::new(MockPass::new("pass_b")),
+    ));
     assert_eq!(graph.passes().len(), 2);
     assert_eq!(graph.passes()[0].name, "pass_a");
     assert_eq!(graph.passes()[1].pass.name(), "pass_b");
@@ -263,10 +264,11 @@ fn render_pass_node_defaults() {
 #[test]
 fn get_pass_mut_allows_changes() {
     let mut graph = RenderGraph::new();
-    graph.add_pass(RenderPassNode::new("target", Box::new(MockPass::new("target"))));
-    let node = graph
-        .get_pass_mut("target")
-        .expect("pass 'target' exists");
+    graph.add_pass(RenderPassNode::new(
+        "target",
+        Box::new(MockPass::new("target")),
+    ));
+    let node = graph.get_pass_mut("target").expect("pass 'target' exists");
     node.enabled = false;
     node.outputs.push("color".to_string());
     let node = graph.get_pass_mut("target").unwrap();
@@ -349,7 +351,10 @@ fn graph_resource_set_transient_and_lifetime() {
     resource.increment_lifetime();
     assert!(resource.transient);
     assert_eq!(resource.lifetime, 1);
-    assert!(!resource.should_destroy(), "lifetime must exceed 1 to destroy");
+    assert!(
+        !resource.should_destroy(),
+        "lifetime must exceed 1 to destroy"
+    );
     resource.increment_lifetime();
     assert_eq!(resource.lifetime, 2);
     assert!(resource.should_destroy());
@@ -398,18 +403,15 @@ fn resource_usage_union_keeps_every_bit_in_any_order() {
         (ResourceUsage::COLOR_ATTACHMENT | ResourceUsage::SAMPLED).contains(ResourceUsage::SAMPLED),
         "SAMPLED must survive the union"
     );
-    assert!(
-        (ResourceUsage::COLOR_ATTACHMENT | ResourceUsage::SAMPLED)
-            .contains(ResourceUsage::COLOR_ATTACHMENT)
-    );
+    assert!((ResourceUsage::COLOR_ATTACHMENT | ResourceUsage::SAMPLED)
+        .contains(ResourceUsage::COLOR_ATTACHMENT));
     assert!(
         (ResourceUsage::DEPTH_STENCIL | ResourceUsage::SAMPLED).contains(ResourceUsage::SAMPLED)
     );
 
     // Three usages at once, which no single `match` arm could ever describe.
-    let three = ResourceUsage::RENDER_TARGET
-        | ResourceUsage::DEPTH_STENCIL
-        | ResourceUsage::STORAGE;
+    let three =
+        ResourceUsage::RENDER_TARGET | ResourceUsage::DEPTH_STENCIL | ResourceUsage::STORAGE;
     assert_eq!(three.iter().count(), 3);
 
     // The alias spellings must still work, because the passes use them.
@@ -442,7 +444,10 @@ fn topological_sort_executes_dependencies_first() {
     let order = graph.execution_order();
     assert_eq!(order.len(), 2);
     assert_eq!(order[0], 0, "pass 'pass_b' (index 0) must run first");
-    assert_eq!(order[1], 1, "dependent pass 'pass_a' (index 1) must run second");
+    assert_eq!(
+        order[1], 1,
+        "dependent pass 'pass_a' (index 1) must run second"
+    );
 }
 
 #[test]
@@ -467,4 +472,121 @@ fn graph_resource_lifetime_helpers() {
     assert_eq!(resource.lifetime, 1);
     resource.set_transient(false);
     assert!(!resource.should_destroy());
+}
+
+/// Bug №682: screen-sized graph resources must be recreated after resize.
+///
+/// The original defect: graph screen-sized targets (depth/gbuffer/lit-era targets)
+/// were created once in initialize and never recreated on resize. RenderGraph::resize
+/// only forwarded size to passes. The deferred-chain passes named in the report are
+/// gone, but the graph-level contract remains: a screen-sized graph resource dropped
+/// by resize must be recreated at the new extent on the next execute.
+#[test]
+fn screen_sized_graph_resources_are_recreated_after_resize() {
+    let backend = rhi::backend::create_backend(&RhiConfig::default()).expect("create backend");
+    let devices = backend.enumerate_physical_devices().expect("enumerate");
+    assert!(!devices.is_empty(), "no Vulkan device available");
+    let device = std::sync::Arc::new(
+        backend
+            .create_device(
+                &devices[0],
+                &rhi::core::device::DeviceDesc {
+                    features: rhi::types::Features::default(),
+                    ..Default::default()
+                },
+            )
+            .expect("create device"),
+    );
+
+    let mut graph = RenderGraph::new();
+    // A producer declares "depth" as output so the graph treats it as a wanted
+    // screen-sized resource and creates it on initialize.
+    graph.add_pass(RenderPassNode {
+        name: "producer".into(),
+        pass: Box::new(MockPass {
+            name: "producer".into(),
+            deps: Vec::new(),
+            outputs: vec!["depth".to_string()],
+        }),
+        dependencies: Vec::new(),
+        outputs: vec!["depth".to_string()],
+        enabled: true,
+        execution_order: 0,
+    });
+    graph.add_pass(RenderPassNode {
+        name: "consumer".into(),
+        pass: Box::new(MockPass {
+            name: "consumer".into(),
+            deps: vec![PassDependency::new(
+                "producer",
+                "depth",
+                ResourceUsage::DEPTH_STENCIL,
+            )],
+            outputs: Vec::new(),
+        }),
+        dependencies: vec![PassDependency::new(
+            "producer",
+            "depth",
+            ResourceUsage::DEPTH_STENCIL,
+        )],
+        outputs: Vec::new(),
+        enabled: true,
+        execution_order: 0,
+    });
+    graph.mark_dirty();
+
+    let mut context = RenderContext::headless(device.clone());
+    context.resolution = Extent2D::new(640, 360);
+    context.presentation_extent = Extent2D::new(640, 360);
+    let mut scene = Scene::new("resize-682");
+
+    graph.initialize(&device, &mut context, &mut scene);
+    let before = graph
+        .get_resource("depth")
+        .expect("depth resource declared");
+    assert_eq!((before.width, before.height), (640, 360));
+    assert!(
+        before.texture().is_some(),
+        "depth must be created on initialize"
+    );
+
+    // Resize with device: stale screen-sized handles are released and resource is marked dirty.
+    graph.resize(800, 450, Some(&device));
+    let after_resize = graph.get_resource("depth").expect("depth resource remains");
+    assert_eq!(
+        (after_resize.width, after_resize.height),
+        (800, 450),
+        "resize must update screen-sized resource dimensions"
+    );
+    assert!(
+        after_resize.texture().is_none(),
+        "resize must drop stale screen-sized texture handle before recreation"
+    );
+
+    // Execute recreates dropped screen-sized resources.
+    context.resolution = Extent2D::new(800, 450);
+    context.presentation_extent = Extent2D::new(800, 450);
+    graph.execute(&device, &mut context, &mut scene);
+    device.wait_idle().expect("wait idle after resized execute");
+
+    let recreated = graph
+        .get_resource("depth")
+        .expect("depth resource after execute");
+    assert_eq!(
+        (recreated.width, recreated.height),
+        (800, 450),
+        "recreated depth must have new extent"
+    );
+    let texture = recreated
+        .texture()
+        .expect("depth must be recreated on execute after resize");
+    assert!(
+        texture.has_gpu_backing(),
+        "recreated depth must be a real GPU object"
+    );
+    assert_eq!(
+        (texture.width(), texture.height()),
+        (800, 450),
+        "recreated GPU texture must match resized extent"
+    );
 }

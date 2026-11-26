@@ -72,9 +72,11 @@ fn vulkan_buffer_host_upload_roundtrip() {
 
     device
         .upload_buffer(&buffer, &[1u32, 2, 3, 4, 5, 6, 7, 8])
-        .expect("the first upload must succeed; without this a failed write is \
+        .expect(
+            "the first upload must succeed; without this a failed write is \
                  indistinguishable from a successful one, and the readback below \
-                 would be asserting against memory nobody wrote");
+                 would be asserting against memory nobody wrote",
+        );
 
     let data = device.buffer_data(&buffer).unwrap();
     assert_eq!(data.len(), 64);
@@ -139,14 +141,7 @@ fn vulkan_texture_image_creation() {
         return;
     };
     let texture = device
-        .create_texture(
-            256,
-            256,
-            1,
-            Format::RGBA8_UNORM,
-            TextureUsage::SAMPLED,
-            1,
-        )
+        .create_texture(256, 256, 1, Format::RGBA8_UNORM, TextureUsage::SAMPLED, 1)
         .expect("the sampled texture must be created");
     assert!(texture.has_gpu_backing());
     assert!(texture.is_sampled());
@@ -252,9 +247,11 @@ fn vulkan_buffer_upload_to_device_local_buffer_via_staging() {
     assert!(buffer.supports_transfer());
     device
         .upload_buffer(&buffer, &[1, 2, 3, 4, 5, 6, 7, 8])
-        .expect("a device-local buffer upload goes through staging; if that path \
+        .expect(
+            "a device-local buffer upload goes through staging; if that path \
                  failed the test would still pass, because nothing here reads the \
-                 data back — it would only be asserting that creation succeeded");
+                 data back — it would only be asserting that creation succeeded",
+        );
 }
 
 #[test]
@@ -276,11 +273,11 @@ fn vulkan_texture_upload_with_mip_chain() {
     assert_eq!(texture.mip_size(3), (8, 8, 1));
     let data: Vec<u8> = (0..total).map(|i| (i & 0xff) as u8).collect();
 
-    device
-        .upload_texture(&texture, &data)
-        .expect("uploading a full mip chain must succeed; this test asserts nothing \
+    device.upload_texture(&texture, &data).expect(
+        "uploading a full mip chain must succeed; this test asserts nothing \
                  about the contents, so a discarded error here would leave it green \
-                 while the upload did nothing at all");
+                 while the upload did nothing at all",
+    );
     let view_desc = TextureViewDesc {
         texture: texture.clone(),
         format: None,
@@ -490,29 +487,32 @@ fn vulkan_texture_barrier_uses_the_aspect_the_image_actually_has() {
     assert!(!color.is_depth_stencil());
     assert!(depth.is_depth_stencil());
 
-    let commands = [Command::PipelineBarrier {
-        src_stage: PipelineStage::TOP_OF_PIPE,
-        dst_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT
-            | PipelineStage::EARLY_FRAGMENT_TESTS,
-        memory_barriers: vec![],
-        buffer_barriers: vec![],
-        texture_barriers: vec![
-            TextureBarrier {
-                texture: color,
-                src_access: AccessFlags::empty(),
-                dst_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
-                old_layout: TextureLayout::Undefined,
-                new_layout: TextureLayout::ColorAttachmentOptimal,
-            },
-            TextureBarrier {
-                texture: depth,
-                src_access: AccessFlags::empty(),
-                dst_access: AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                old_layout: TextureLayout::Undefined,
-                new_layout: TextureLayout::DepthStencilAttachmentOptimal,
-            },
-        ],
-    }];
+    let commands = [Command::PipelineBarrier(
+        rhi::sync::barrier::PipelineBarrier {
+            src_stage: PipelineStage::TOP_OF_PIPE,
+            dst_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT | PipelineStage::EARLY_FRAGMENT_TESTS,
+            memory_barriers: vec![],
+            buffer_barriers: vec![],
+            texture_barriers: vec![
+                TextureBarrier {
+                    texture: color,
+                    src_access: AccessFlags::empty(),
+                    dst_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    old_layout: TextureLayout::Undefined,
+                    new_layout: TextureLayout::ColorAttachmentOptimal,
+                    ..Default::default()
+                },
+                TextureBarrier {
+                    texture: depth,
+                    src_access: AccessFlags::empty(),
+                    dst_access: AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    old_layout: TextureLayout::Undefined,
+                    new_layout: TextureLayout::DepthStencilAttachmentOptimal,
+                    ..Default::default()
+                },
+            ],
+        },
+    )];
 
     device
         .submit_recorded(&commands)
@@ -556,19 +556,22 @@ fn vulkan_depth_barrier_transitions_to_read_only_layout() {
         .expect("the read-only depth texture must be created");
     let before_errors = rhi::validation_error_count();
 
-    let commands = [Command::PipelineBarrier {
-        src_stage: PipelineStage::TOP_OF_PIPE,
-        dst_stage: PipelineStage::FRAGMENT_SHADER,
-        memory_barriers: vec![],
-        buffer_barriers: vec![],
-        texture_barriers: vec![TextureBarrier {
-            texture: depth,
-            src_access: AccessFlags::empty(),
-            dst_access: AccessFlags::SHADER_READ,
-            old_layout: TextureLayout::Undefined,
-            new_layout: TextureLayout::DepthStencilReadOnlyOptimal,
-        }],
-    }];
+    let commands = [Command::PipelineBarrier(
+        rhi::sync::barrier::PipelineBarrier {
+            src_stage: PipelineStage::TOP_OF_PIPE,
+            dst_stage: PipelineStage::FRAGMENT_SHADER,
+            memory_barriers: vec![],
+            buffer_barriers: vec![],
+            texture_barriers: vec![TextureBarrier {
+                texture: depth,
+                src_access: AccessFlags::empty(),
+                dst_access: AccessFlags::SHADER_READ,
+                old_layout: TextureLayout::Undefined,
+                new_layout: TextureLayout::DepthStencilReadOnlyOptimal,
+                ..Default::default()
+            }],
+        },
+    )];
 
     device
         .submit_recorded(&commands)
@@ -872,10 +875,10 @@ fn vulkan_the_tracker_learns_where_an_upload_left_the_image() {
     );
 
     let data: Vec<u8> = (0..64 * 64 * 4).map(|i| (i & 0xff) as u8).collect();
-    device
-        .upload_texture(&texture, &data)
-        .expect("the upload must succeed; a discarded error here would leave the \
-                 readback below asserting against memory nobody wrote");
+    device.upload_texture(&texture, &data).expect(
+        "the upload must succeed; a discarded error here would leave the \
+                 readback below asserting against memory nobody wrote",
+    );
 
     assert_eq!(
         device.texture_layout(&texture),
@@ -889,7 +892,11 @@ fn vulkan_the_tracker_learns_where_an_upload_left_the_image() {
     let read_back = device
         .download_texture(&texture, 0, 0)
         .expect("the readback must succeed");
-    assert_eq!(read_back.len(), data.len(), "the readback is a different size");
+    assert_eq!(
+        read_back.len(),
+        data.len(),
+        "the readback is a different size"
+    );
     assert_eq!(
         read_back, data,
         "the bytes that were uploaded must come back; a readback of zeros is a \
@@ -962,11 +969,11 @@ fn vulkan_depth_stencil_upload_takes_the_plane_contiguous_contract() {
          stencil plane at all"
     );
 
-    device
-        .upload_texture(&texture, &data)
-        .expect("the plane-contiguous upload must reach both aspects; an error \
+    device.upload_texture(&texture, &data).expect(
+        "the plane-contiguous upload must reach both aspects; an error \
                  here means the buffer and the copy regions disagree about the \
-                 layout");
+                 layout",
+    );
 
     let read_back = device
         .download_texture(&texture, 0, 0)
@@ -1010,11 +1017,11 @@ fn a_vulkan_upload_missing_the_stencil_plane_states_what_is_missing() {
         .expect("the depth/stencil texture must be created");
 
     let depth_plane: Vec<u8> = (0..64 * 64 * 4).map(|i| (i * 31 + 7) as u8).collect();
-    let error = device
-        .upload_texture(&texture, &depth_plane)
-        .expect_err("a buffer holding only the DEPTH plane does not satisfy the \
+    let error = device.upload_texture(&texture, &depth_plane).expect_err(
+        "a buffer holding only the DEPTH plane does not satisfy the \
                      dual-aspect contract; accepting it silently would leave \
-                     the stencil aspect unwritten forever");
+                     the stencil aspect unwritten forever",
+    );
     let message = error.to_string();
     assert!(
         message.contains("20480 needed"),
@@ -1083,9 +1090,11 @@ fn vulkan_a_created_framebuffer_has_a_native_handle() {
 
     let framebuffer = device
         .create_framebuffer(&render_pass, vec![view], 64, 64)
-        .expect("the framebuffer must reach the backend: a description with no \
+        .expect(
+            "the framebuffer must reach the backend: a description with no \
                  native handle cannot be bound to, and the pass fails at the \
-                 render pass rather than here");
+                 render pass rather than here",
+        );
     assert!(
         framebuffer.has_gpu_backing(),
         "a framebuffer with no native handle cannot be bound to anything, and the \
@@ -1244,5 +1253,203 @@ fn vulkan_bytes_that_are_not_spirv_are_refused() {
     assert!(
         text.contains("SPIR-V"),
         "the refusal should say what is wrong with the bytes, got: {text}"
+    );
+}
+
+#[test]
+fn ownership_transfer_barrier_rejected_by_single_queue_recorder() {
+    let Some(device) = open_vulkan_device(Features::default()) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+    let texture = device
+        .create_texture(
+            4,
+            4,
+            1,
+            Format::RGBA8_UNORM,
+            TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST,
+            1,
+        )
+        .expect("create texture");
+
+    let barrier = TextureBarrier {
+        texture: texture.clone(),
+        src_access: AccessFlags::NONE,
+        dst_access: AccessFlags::SHADER_READ,
+        old_layout: TextureLayout::Undefined,
+        new_layout: TextureLayout::ShaderReadOnlyOptimal,
+        src_queue_family_index: 0,
+        dst_queue_family_index: 1,
+        ..Default::default()
+    };
+    assert!(barrier.is_ownership_transfer());
+
+    let cmd = Command::PipelineBarrier(rhi::sync::barrier::PipelineBarrier {
+        src_stage: PipelineStage::TOP_OF_PIPE,
+        dst_stage: PipelineStage::FRAGMENT_SHADER,
+        memory_barriers: vec![],
+        buffer_barriers: vec![],
+        texture_barriers: vec![barrier],
+    });
+
+    let err = device
+        .submit_recorded(&[cmd])
+        .expect_err("ownership transfer must be rejected by single-queue Vulkan recorder");
+    let msg = format!("{err}");
+    assert!(
+        matches!(err, rhi::RhiError::NotSupported(_))
+            || msg.to_lowercase().contains("ownership transfer"),
+        "expected NotSupported ownership-transfer rejection, got: {err:?}"
+    );
+}
+
+/// #125 runtime/GPU parity: explicit subresource range (single mip+layer) must be
+/// accepted by Vulkan recorder and produce no validation errors.
+#[test]
+fn vulkan_texture_barrier_explicit_subresource_range_is_validation_clean() {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+
+    let texture = device
+        .create_texture(
+            8,
+            8,
+            1,
+            Format::RGBA8_UNORM,
+            TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST,
+            4,
+        )
+        .expect("mipmapped texture must be created");
+
+    let before_errors = rhi::validation_error_count();
+    let barrier = TextureBarrier {
+        texture,
+        src_access: AccessFlags::NONE,
+        dst_access: AccessFlags::SHADER_READ,
+        old_layout: TextureLayout::Undefined,
+        new_layout: TextureLayout::ShaderReadOnlyOptimal,
+        subresource_range: rhi::sync::barrier::TextureSubresourceRange::single_mip_layer(
+            TextureAspectFlags::COLOR,
+            1,
+            0,
+        ),
+        ..Default::default()
+    };
+    assert!(barrier.validate().is_ok(), "barrier must be CPU-valid");
+
+    let cmd = Command::PipelineBarrier(rhi::sync::barrier::PipelineBarrier {
+        src_stage: PipelineStage::TOP_OF_PIPE,
+        dst_stage: PipelineStage::FRAGMENT_SHADER,
+        memory_barriers: vec![],
+        buffer_barriers: vec![],
+        texture_barriers: vec![barrier],
+    });
+    device
+        .submit_recorded(&[cmd])
+        .expect("explicit subresource-range barrier submit should succeed");
+    assert_eq!(
+        rhi::validation_error_count(),
+        before_errors,
+        "validation reported errors for explicit TextureSubresourceRange barrier"
+    );
+}
+
+/// #125 runtime parity: buffer ownership transfer is also rejected by single-queue Vulkan recorder.
+#[test]
+fn ownership_transfer_buffer_barrier_rejected_by_single_queue_recorder() {
+    let Some(device) = open_vulkan_device(Features::default()) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+    let buffer = device
+        .create_buffer(64, BufferUsage::STORAGE | BufferUsage::TRANSFER_DST, false)
+        .expect("create buffer");
+
+    let barrier = rhi::sync::barrier::BufferBarrier {
+        buffer: buffer.clone(),
+        src_access: AccessFlags::NONE,
+        dst_access: AccessFlags::SHADER_READ,
+        src_queue_family_index: 0,
+        dst_queue_family_index: 1,
+        ..Default::default()
+    };
+    assert!(barrier.is_ownership_transfer());
+
+    let cmd = Command::PipelineBarrier(rhi::sync::barrier::PipelineBarrier {
+        src_stage: PipelineStage::TOP_OF_PIPE,
+        dst_stage: PipelineStage::FRAGMENT_SHADER,
+        memory_barriers: vec![],
+        buffer_barriers: vec![barrier],
+        texture_barriers: vec![],
+    });
+
+    let err = device
+        .submit_recorded(&[cmd])
+        .expect_err("buffer ownership transfer must be rejected by single-queue Vulkan recorder");
+    let msg = format!("{err}");
+    assert!(
+        matches!(err, rhi::RhiError::NotSupported(_))
+            || msg.to_lowercase().contains("ownership transfer"),
+        "expected NotSupported ownership-transfer rejection, got: {err:?}"
+    );
+}
+
+/// #125 runtime parity: remaining-sentinel subresource range must be validation-clean on Vulkan.
+#[test]
+fn vulkan_texture_barrier_remaining_subresource_range_is_validation_clean() {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+
+    let texture = device
+        .create_texture(
+            16,
+            16,
+            1,
+            Format::RGBA8_UNORM,
+            TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST,
+            4,
+        )
+        .expect("mipmapped texture must be created");
+
+    let before_errors = rhi::validation_error_count();
+    let barrier = TextureBarrier {
+        texture,
+        src_access: AccessFlags::NONE,
+        dst_access: AccessFlags::SHADER_READ,
+        old_layout: TextureLayout::Undefined,
+        new_layout: TextureLayout::ShaderReadOnlyOptimal,
+        subresource_range: rhi::sync::barrier::TextureSubresourceRange {
+            aspects: TextureAspectFlags::COLOR,
+            base_mip_level: 1,
+            mip_level_count: rhi::sync::barrier::SUBRESOURCE_REMAINING,
+            base_array_layer: 0,
+            layer_count: rhi::sync::barrier::SUBRESOURCE_REMAINING,
+        },
+        ..Default::default()
+    };
+    assert!(
+        barrier.validate().is_ok(),
+        "remaining-sentinel barrier must be CPU-valid"
+    );
+
+    let cmd = Command::PipelineBarrier(rhi::sync::barrier::PipelineBarrier {
+        src_stage: PipelineStage::TOP_OF_PIPE,
+        dst_stage: PipelineStage::FRAGMENT_SHADER,
+        memory_barriers: vec![],
+        buffer_barriers: vec![],
+        texture_barriers: vec![barrier],
+    });
+    device
+        .submit_recorded(&[cmd])
+        .expect("remaining-sentinel subresource-range barrier submit should succeed");
+    assert_eq!(
+        rhi::validation_error_count(),
+        before_errors,
+        "validation reported errors for remaining-sentinel TextureSubresourceRange barrier"
     );
 }

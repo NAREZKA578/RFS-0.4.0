@@ -2,17 +2,16 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use crate::rhi::ui::UiCommand;
 use crate::render::meshes::Mesh;
 use crate::render::textures::Texture;
+use crate::rhi::ui::UiCommand;
 use glam::{Vec2, Vec4};
 use std::sync::Arc;
 
 use super::model::{rgba, UiBatch};
 
 /// HUD element alignment
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum HUDAlignment {
     TopLeft,
     TopCenter,
@@ -25,7 +24,6 @@ pub enum HUDAlignment {
     BottomCenter,
     BottomRight,
 }
-
 
 /// HUD element
 #[derive(Debug, Clone)]
@@ -96,35 +94,34 @@ impl HUDElement {
         self
     }
 
-    /// Calculate final position based on alignment
+    /// Calculate top-left position based on alignment.
+    /// `position` is an inset/offset from the alignment anchor (preserving
+    /// legacy semantics: right/bottom anchors subtract position.x/y). Size is
+    /// applied so returned coords are top-left for UiCommand rect/image.
     pub fn calculate_position(&self, screen_size: Vec2) -> Vec2 {
-        match self.alignment {
-            HUDAlignment::TopLeft => self.position,
-            HUDAlignment::TopCenter => {
-                Vec2::new(screen_size.x / 2.0 + self.position.x, self.position.y)
+        let (ax, px, sx) = match self.alignment {
+            HUDAlignment::TopLeft | HUDAlignment::CenterLeft | HUDAlignment::BottomLeft => {
+                (0.0, self.position.x, 0.0)
             }
-            HUDAlignment::TopRight => Vec2::new(screen_size.x - self.position.x, self.position.y),
-            HUDAlignment::CenterLeft => {
-                Vec2::new(self.position.x, screen_size.y / 2.0 + self.position.y)
+            HUDAlignment::TopCenter | HUDAlignment::Center | HUDAlignment::BottomCenter => {
+                (screen_size.x / 2.0, self.position.x, -self.size.x / 2.0)
             }
-            HUDAlignment::Center => Vec2::new(
-                screen_size.x / 2.0 + self.position.x,
-                screen_size.y / 2.0 + self.position.y,
-            ),
-            HUDAlignment::CenterRight => Vec2::new(
-                screen_size.x - self.position.x,
-                screen_size.y / 2.0 + self.position.y,
-            ),
-            HUDAlignment::BottomLeft => Vec2::new(self.position.x, screen_size.y - self.position.y),
-            HUDAlignment::BottomCenter => Vec2::new(
-                screen_size.x / 2.0 + self.position.x,
-                screen_size.y - self.position.y,
-            ),
-            HUDAlignment::BottomRight => Vec2::new(
-                screen_size.x - self.position.x,
-                screen_size.y - self.position.y,
-            ),
-        }
+            HUDAlignment::TopRight | HUDAlignment::CenterRight | HUDAlignment::BottomRight => {
+                (screen_size.x, -self.position.x, -self.size.x)
+            }
+        };
+        let (ay, py, sy) = match self.alignment {
+            HUDAlignment::TopLeft | HUDAlignment::TopCenter | HUDAlignment::TopRight => {
+                (0.0, self.position.y, 0.0)
+            }
+            HUDAlignment::CenterLeft | HUDAlignment::Center | HUDAlignment::CenterRight => {
+                (screen_size.y / 2.0, self.position.y, -self.size.y / 2.0)
+            }
+            HUDAlignment::BottomLeft | HUDAlignment::BottomCenter | HUDAlignment::BottomRight => {
+                (screen_size.y, -self.position.y, -self.size.y)
+            }
+        };
+        Vec2::new(ax + px + sx, ay + py + sy)
     }
 }
 

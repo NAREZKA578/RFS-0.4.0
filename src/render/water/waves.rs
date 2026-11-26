@@ -17,8 +17,7 @@ pub const GERSTNER_CHOPPINESS: f32 = 1.8;
 const MAX_HORIZONTAL_STEEPNESS: f32 = 0.22;
 
 /// Wave method
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WaveMethod {
     Flat,
     Simple,
@@ -27,6 +26,57 @@ pub enum WaveMethod {
     FFT,
 }
 
+impl WaveMethod {
+    /// Canonical index for cross-module interchange (#122 migration).
+    pub const fn as_index(self) -> u32 {
+        match self {
+            Self::Flat => 0,
+            Self::Simple => 1,
+            Self::Gerstner => 2,
+            Self::FFT => 3,
+        }
+    }
+
+    /// Parse from legacy/index representation (#122 migration).
+    pub const fn from_index(v: u32) -> Self {
+        match v {
+            0 => Self::Flat,
+            1 => Self::Simple,
+            3 => Self::FFT,
+            _ => Self::Gerstner,
+        }
+    }
+}
+
+// WaveMethod conversions to/from `render::passes::water::WaveMethod` are not needed:
+// passes re-exports the canonical type from this module (#122).
+impl From<WaveMethod> for u32 {
+    fn from(value: WaveMethod) -> Self {
+        value.as_index()
+    }
+}
+
+impl From<crate::render::core::settings::WaveMethod> for WaveMethod {
+    fn from(value: crate::render::core::settings::WaveMethod) -> Self {
+        match value {
+            crate::render::core::settings::WaveMethod::Flat => Self::Flat,
+            crate::render::core::settings::WaveMethod::Simple => Self::Simple,
+            crate::render::core::settings::WaveMethod::Gerstner => Self::Gerstner,
+            crate::render::core::settings::WaveMethod::FFT => Self::FFT,
+        }
+    }
+}
+
+impl From<WaveMethod> for crate::render::core::settings::WaveMethod {
+    fn from(value: WaveMethod) -> Self {
+        match value {
+            WaveMethod::Flat => Self::Flat,
+            WaveMethod::Simple => Self::Simple,
+            WaveMethod::Gerstner => Self::Gerstner,
+            WaveMethod::FFT => Self::FFT,
+        }
+    }
+}
 
 /// Wave configuration
 #[derive(Debug, Clone)]
@@ -52,6 +102,19 @@ impl Default for WaveConfig {
     }
 }
 
+/// Precomputed per-wave Gerstner parameters, rebuilt when waves or height
+/// scale change. Avoids repeating amplitude/steepness/qa math for every
+/// vertex sample in the hot ocean fill path.
+#[derive(Clone, Copy, Debug)]
+struct GerstnerDerived {
+    dx: f32,
+    dz: f32,
+    k: f32,
+    speed: f32,
+    amplitude: f32,
+    qa: f32,
+}
+
 /// Wave system
 pub struct WaveSystem {
     config: WaveConfig,
@@ -62,6 +125,7 @@ pub struct WaveSystem {
     /// change the water the ship floats on and the water that is drawn with
     /// one value — two independent knobs would drift apart immediately.
     height_scale: f32,
+    derived: Vec<GerstnerDerived>,
 }
 
 impl WaveSystem {
@@ -100,12 +164,10 @@ impl WaveSystem {
                 // `get_horizontal_displacement`, which keeps the mesh from
                 // folding over.
                 waves.push(
-                    Wave::new(4.00, 0.0524, 0.717, Vec3::new(1.0, 0.0, 0.0))
-                        .with_steepness(0.80),
+                    Wave::new(4.00, 0.0524, 0.717, Vec3::new(1.0, 0.0, 0.0)).with_steepness(0.80),
                 );
                 waves.push(
-                    Wave::new(2.60, 0.0967, 0.974, Vec3::new(0.88, 0.0, 0.48))
-                        .with_steepness(0.84),
+                    Wave::new(2.60, 0.0967, 0.974, Vec3::new(0.88, 0.0, 0.48)).with_steepness(0.84),
                 );
                 waves.push(
                     Wave::new(1.70, 0.1653, 1.274, Vec3::new(0.94, 0.0, -0.34))
@@ -119,7 +181,7 @@ impl WaveSystem {
             _ => {}
         }
 
-        Self {
+        let mut system = Self {
             config: WaveConfig {
                 method,
                 ..Default::default()
@@ -127,7 +189,10 @@ impl WaveSystem {
             time: 0.0,
             waves,
             height_scale: 1.0,
-        }
+            derived: Vec::new(),
+        };
+        system.recompute_derived();
+        system
     }
 
     pub fn config(&self) -> &WaveConfig {
@@ -136,6 +201,19 @@ impl WaveSystem {
 
     pub fn config_mut(&mut self) -> &mut WaveConfig {
         &mut self.config
+    }
+
+    /// Change wave method and rebuild default waves for that method.
+    /// Preserves simulation time and height scale.
+    pub fn set_method(&mut self, method: WaveMethod) {
+        if self.config.method == method {
+            return;
+        }
+        let time = self.time;
+        let height_scale = self.height_scale;
+        *self = Self::new(method);
+        self.time = time;
+        self.set_height_scale(height_scale);
     }
 
     /// The multiplier that turns the authored waves into the current sea.
@@ -151,6 +229,25 @@ impl WaveSystem {
         } else {
             0.0
         };
+        self.recompute_derived();
+    }
+
+    fn recompute_derived(&mut self) {
+        self.derived.clear();
+        self.derived.reserve(self.waves.len());
+        for wave in &self.waves {
+            let k = wave.frequency;
+            let amplitude = wave.amplitude * wave.steepness.powi(2) * self.height_scale;
+            let qa = (amplitude * GERSTNER_CHOPPINESS).min(MAX_HORIZONTAL_STEEPNESS / k.max(1e-4));
+            self.derived.push(GerstnerDerived {
+                dx: wave.direction.x,
+                dz: wave.direction.z,
+                k,
+                speed: wave.speed,
+                amplitude,
+                qa,
+            });
+        }
     }
 
     /// The largest absolute height the current sea can reach, for colouring
@@ -244,6 +341,26 @@ impl WaveSystem {
         }
     }
 
+    /// Sample height, surface normal and horizontal displacement at a position
+    /// in one pass.
+    ///
+    /// For Gerstner waves this shares the per-wave trigonometry that the three
+    /// separate getters would recompute, which matters because the ocean grid
+    /// samples every vertex every frame. The returned tuple is `(height,
+    /// normal, horizontal_displacement)`.
+    pub fn sample(&self, position: Vec3) -> (f32, Vec3, Vec2) {
+        match self.config.method {
+            WaveMethod::Flat => (0.0, Vec3::Y, Vec2::ZERO),
+            WaveMethod::Simple => (
+                self.get_simple_height(position),
+                self.get_simple_normal(position),
+                Vec2::ZERO,
+            ),
+            WaveMethod::Gerstner => self.sample_gerstner(position),
+            WaveMethod::FFT => (0.0, Vec3::Y, Vec2::ZERO),
+        }
+    }
+
     fn get_simple_height(&self, position: Vec3) -> f32 {
         let mut height = 0.0;
         for wave in &self.waves {
@@ -273,12 +390,11 @@ impl WaveSystem {
     }
 
     fn get_gerstner_height(&self, position: Vec3) -> f32 {
+        let pos = Vec2::new(position.x, position.z);
         let mut height = 0.0;
-        for wave in &self.waves {
-            let dir = Vec2::new(wave.direction.x, wave.direction.z);
-            let pos = Vec2::new(position.x, position.z);
-            let theta = dir.dot(pos) * wave.frequency + self.time * wave.speed;
-            height += wave.amplitude * wave.steepness.powi(2) * theta.sin() * self.height_scale;
+        for wave in &self.derived {
+            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            height += wave.amplitude * theta.sin();
         }
         height
     }
@@ -296,15 +412,12 @@ impl WaveSystem {
             return Vec2::ZERO;
         }
 
+        let pos = Vec2::new(position.x, position.z);
         let mut offset = Vec2::ZERO;
-        for wave in &self.waves {
-            let dir = Vec2::new(wave.direction.x, wave.direction.z);
-            let pos = Vec2::new(position.x, position.z);
-            let theta = dir.dot(pos) * wave.frequency + self.time * wave.speed;
-            let amplitude = wave.amplitude * wave.steepness.powi(2) * self.height_scale;
-            let displacement = (amplitude * GERSTNER_CHOPPINESS)
-                .min(MAX_HORIZONTAL_STEEPNESS / wave.frequency.max(1e-4));
-            offset -= dir * (displacement * theta.cos());
+        for wave in &self.derived {
+            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            offset.x -= wave.dx * (wave.qa * theta.cos());
+            offset.y -= wave.dz * (wave.qa * theta.cos());
         }
         offset
     }
@@ -316,19 +429,16 @@ impl WaveSystem {
         // product of the true tangents is the only correct normal.
         let mut tangent_x = Vec3::X;
         let mut tangent_z = Vec3::Z;
+        let pos = Vec2::new(position.x, position.z);
 
-        for wave in &self.waves {
-            let dir = Vec2::new(wave.direction.x, wave.direction.z);
-            let pos = Vec2::new(position.x, position.z);
-            let theta = dir.dot(pos) * wave.frequency + self.time * wave.speed;
-            let s = theta.sin();
-            let c = theta.cos();
-            let k = wave.frequency;
-            let amplitude = wave.amplitude * wave.steepness.powi(2) * self.height_scale;
-            let qa = (amplitude * GERSTNER_CHOPPINESS)
-                .min(MAX_HORIZONTAL_STEEPNESS / k.max(1e-4));
-            let dx = dir.x;
-            let dz = dir.y;
+        for wave in &self.derived {
+            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            let (s, c) = theta.sin_cos();
+            let amplitude = wave.amplitude;
+            let qa = wave.qa;
+            let dx = wave.dx;
+            let dz = wave.dz;
+            let k = wave.k;
 
             // dP/dx0 and dP/dz0 for
             //   P = (x0 - qa*dx*cos(theta), A*sin(theta),
@@ -356,6 +466,54 @@ impl WaveSystem {
         }
     }
 
+    fn sample_gerstner(&self, position: Vec3) -> (f32, Vec3, Vec2) {
+        let mut height = 0.0;
+        let mut offset = Vec2::ZERO;
+        let mut tangent_x = Vec3::X;
+        let mut tangent_z = Vec3::Z;
+        let pos = Vec2::new(position.x, position.z);
+
+        for wave in &self.derived {
+            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            let (s, c) = theta.sin_cos();
+            let amplitude = wave.amplitude;
+            let qa = wave.qa;
+            let dx = wave.dx;
+            let dz = wave.dz;
+            let k = wave.k;
+
+            height += amplitude * s;
+            offset.x -= dx * (qa * c);
+            offset.y -= dz * (qa * c);
+
+            // dP/dx0 and dP/dz0 for
+            //   P = (x0 - qa*dx*cos(theta), A*sin(theta),
+            //        z0 - qa*dz*cos(theta)).
+            tangent_x += Vec3::new(
+                -qa * dx * dx * k * s,
+                amplitude * k * dx * c,
+                -qa * dx * dz * k * s,
+            );
+            tangent_z += Vec3::new(
+                -qa * dx * dz * k * s,
+                amplitude * k * dz * c,
+                -qa * dz * dz * k * s,
+            );
+        }
+
+        let normal = tangent_z.cross(tangent_x);
+        // A flat sea has a zero gradient; `normalize` would answer NaN and the
+        // NaN would reach the vertex buffer. This is not hypothetical — the
+        // settings slider can set the scale to exactly zero.
+        let normal = if normal.length_squared() < 1e-12 || !normal.is_finite() {
+            Vec3::Y
+        } else {
+            normal.normalize()
+        };
+
+        (height, normal, offset)
+    }
+
     fn get_fft_height(&self, _position: Vec3) -> f32 {
         // FFT-based wave simulation would go here
         0.0
@@ -368,10 +526,12 @@ impl WaveSystem {
 
     pub fn add_wave(&mut self, wave: Wave) {
         self.waves.push(wave);
+        self.recompute_derived();
     }
 
     pub fn clear_waves(&mut self) {
         self.waves.clear();
+        self.recompute_derived();
     }
 }
 
@@ -456,8 +616,7 @@ mod tests {
             let c = theta.cos();
             let k = wave[2];
             let amplitude = wave[3];
-            let qa = (amplitude * GERSTNER_CHOPPINESS)
-                .min(MAX_HORIZONTAL_STEEPNESS / k.max(1e-4));
+            let qa = (amplitude * GERSTNER_CHOPPINESS).min(MAX_HORIZONTAL_STEEPNESS / k.max(1e-4));
             let dx = wave[0];
             let dz = wave[1];
             tangent_x += Vec3::new(

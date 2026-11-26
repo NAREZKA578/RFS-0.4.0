@@ -37,11 +37,10 @@ name = "rhi"
 path = "lib.rs"
 
 [features]
-default = ["vulkan", "d3d12", "d3d11", "opengl"]
+default = ["vulkan", "d3d12", "d3d11"]
 vulkan = []
 d3d12 = []
 d3d11 = []
-opengl = []
 ray_tracing = []
 
 [profile.dev]

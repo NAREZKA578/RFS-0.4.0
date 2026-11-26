@@ -107,6 +107,11 @@ pub struct ParticleCompositePassState {
     /// must not blend a texture the particle pass drew nothing into, and the
     /// count is the particle pass's own skip condition.
     pub particle_state: Arc<Mutex<ParticlePassState>>,
+    /// Optional graph resource name for offscreen composition target.
+    offscreen_color_target: Option<String>,
+    offscreen_color_view: Option<crate::rhi::TextureView>,
+    offscreen_framebuffer: Option<Framebuffer>,
+    offscreen_extent: Option<(u32, u32)>,
 }
 
 /// The handle the caller keeps.
@@ -116,6 +121,8 @@ pub type SharedState = Arc<Mutex<ParticleCompositePassState>>;
 pub struct ParticleCompositePass {
     base: BaseRenderPass,
     state: Option<SharedState>,
+    /// Reused command buffer to avoid per-frame allocation in execute (#813).
+    command_scratch: Vec<Command>,
 }
 
 impl ParticleCompositePass {
@@ -139,6 +146,7 @@ impl ParticleCompositePass {
         Self {
             base: Self::base(),
             state: None,
+            command_scratch: Vec::new(),
         }
     }
 
@@ -148,6 +156,7 @@ impl ParticleCompositePass {
         let pass = Self {
             base: Self::base(),
             state: Some(shared.clone()),
+            command_scratch: Vec::new(),
         };
         (pass, shared)
     }
@@ -204,7 +213,9 @@ impl ParticleCompositePass {
                 }],
                 dependencies: vec![],
             })
-            .map_err(|e| RhiError::BackendError(format!("the composite overlay render pass: {e}")))?;
+            .map_err(|e| {
+                RhiError::BackendError(format!("the composite overlay render pass: {e}"))
+            })?;
 
         // Over a pinned target: the same Load, but the image is a colour
         // attachment at both ends, so the result is readable — and the fact
@@ -311,8 +322,11 @@ impl ParticleCompositePass {
         // compatible with it (same formats, same subpass layouts — load ops
         // and end layouts are not part of compatibility), so the same
         // pipeline records into either target.
-        let pipeline =
-            device.create_gpu_graphics_pipeline(&desc, &render_pass_offscreen, &[&descriptor_layout])?;
+        let pipeline = device.create_gpu_graphics_pipeline(
+            &desc,
+            &render_pass_offscreen,
+            &[&descriptor_layout],
+        )?;
         // №642: an Ok pipeline is one the backend built — the refusal is an Err.
 
         Ok(Self::with_state(ParticleCompositePassState {
@@ -327,7 +341,24 @@ impl ParticleCompositePass {
             framebuffer_pinned: None,
             source_texture: None,
             particle_state,
+            offscreen_color_target: None,
+            offscreen_color_view: None,
+            offscreen_framebuffer: None,
+            offscreen_extent: None,
         }))
+    }
+
+    /// Configure offscreen graph-resource target for composition.
+    pub fn set_offscreen_target(state: &SharedState, color_target: Option<String>) {
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        if state.offscreen_color_target != color_target {
+            state.offscreen_color_target = color_target;
+            state.offscreen_color_view = None;
+            state.offscreen_framebuffer = None;
+            state.offscreen_extent = None;
+        }
     }
 
     /// Pin the framebuffer the composite lands in, instead of the acquired
@@ -349,9 +380,44 @@ impl ParticleCompositePass {
         state: &mut ParticleCompositePassState,
         context: &RenderContext,
         device: &crate::rhi::Device,
+        resources: &HashMap<String, GraphResource>,
     ) -> Option<(Framebuffer, crate::rhi::RenderPass)> {
         if let Some(pinned) = state.framebuffer_pinned.as_ref() {
             return Some((pinned.clone(), state.render_pass_offscreen.clone()));
+        }
+        if let Some(color_name) = state.offscreen_color_target.clone() {
+            let color_res = resources.get(&color_name)?;
+            let color_view = color_res.view.clone()?;
+            let (width, height) = (color_res.width, color_res.height);
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let same = state.offscreen_extent == Some((width, height))
+                && state.offscreen_color_view.as_ref() == Some(&color_view);
+            if same {
+                if let Some(fb) = state.offscreen_framebuffer.clone() {
+                    return Some((fb, state.render_pass_offscreen.clone()));
+                }
+            }
+            let framebuffer = device
+                .create_gpu_framebuffer(&FramebufferDesc {
+                    render_pass: state.render_pass_offscreen.clone(),
+                    attachments: vec![FramebufferAttachment {
+                        texture_view: color_view.clone(),
+                        layer: 0,
+                        mip_level: 0,
+                    }],
+                    width,
+                    height,
+                    layers: 1,
+                })
+                .ok()?;
+            if let Some(old) = state.offscreen_framebuffer.replace(framebuffer.clone()) {
+                device.release_framebuffer(&old);
+            }
+            state.offscreen_color_view = Some(color_view);
+            state.offscreen_extent = Some((width, height));
+            return Some((framebuffer, state.render_pass_offscreen.clone()));
         }
         let index = context.swapchain_image_index;
         let Some(view) = context.presentation_texture_views.get(index as usize) else {
@@ -371,11 +437,15 @@ impl ParticleCompositePass {
         // the old views are destroyed with it (the resolve pass's key; the
         // lesson is №681 — the extent alone does not guard freed memory).
         if state.framebuffer_generation != Some(context.swapchain_generation) {
-            state.framebuffers.clear();
+            for (_, fb) in state.framebuffers.drain() {
+                device.release_framebuffer(&fb);
+            }
             state.framebuffer_generation = Some(context.swapchain_generation);
         }
         if state.framebuffer_extent != Some((width, height)) {
-            state.framebuffers.clear();
+            for (_, fb) in state.framebuffers.drain() {
+                device.release_framebuffer(&fb);
+            }
             state.framebuffer_extent = Some((width, height));
         }
         if let Some(existing) = state.framebuffers.get(&index) {
@@ -398,7 +468,10 @@ impl ParticleCompositePass {
         }) {
             Ok(framebuffer) => framebuffer,
             Err(e) => {
-                crate::error!("particles_composite", "the framebuffer could not be created: {e}");
+                crate::error!(
+                    "particles_composite",
+                    "the framebuffer could not be created: {e}"
+                );
                 return None;
             }
         };
@@ -408,7 +481,10 @@ impl ParticleCompositePass {
 
     /// The image the composite reads: the particle pass's own image.
     pub fn output_texture(state: &SharedState) -> Option<Texture> {
-        state.lock().ok().and_then(|state| state.source_texture.clone())
+        state
+            .lock()
+            .ok()
+            .and_then(|state| state.source_texture.clone())
     }
 }
 
@@ -446,7 +522,9 @@ impl RenderPass for ParticleCompositePass {
                 "particles_composite",
                 "the particle pass's state lock is poisoned; the pass will not draw"
             );
-            state.descriptor_set = None;
+            if let Some(old) = state.descriptor_set.take() {
+                device.release_descriptor_set(&old);
+            }
             return;
         };
         let Some(texture) = particle.output_texture.clone() else {
@@ -455,7 +533,9 @@ impl RenderPass for ParticleCompositePass {
                 "the particle pass has no image; the pass will not draw"
             );
             drop(particle);
-            state.descriptor_set = None;
+            if let Some(old) = state.descriptor_set.take() {
+                device.release_descriptor_set(&old);
+            }
             return;
         };
         let Some(view) = particle.output_view.clone() else {
@@ -464,16 +544,23 @@ impl RenderPass for ParticleCompositePass {
                 "the particle pass's image has no view; the pass will not draw"
             );
             drop(particle);
-            state.descriptor_set = None;
+            if let Some(old) = state.descriptor_set.take() {
+                device.release_descriptor_set(&old);
+            }
             return;
         };
         drop(particle);
 
+        if let Some(old) = state.descriptor_set.take() {
+            device.release_descriptor_set(&old);
+        }
         let set = match device.create_descriptor_set(&state.descriptor_layout) {
             Ok(set) => set,
             Err(e) => {
-                crate::error!("particles_composite", "the descriptor set could not be created: {e}");
-                state.descriptor_set = None;
+                crate::error!(
+                    "particles_composite",
+                    "the descriptor set could not be created: {e}"
+                );
                 return;
             }
         };
@@ -486,8 +573,11 @@ impl RenderPass for ParticleCompositePass {
                 descriptors: vec![DescriptorInfo::Texture(view, None)],
             }],
         ) {
-            crate::error!("particles_composite", "the descriptors could not be written: {e}");
-            state.descriptor_set = None;
+            crate::error!(
+                "particles_composite",
+                "the descriptors could not be written: {e}"
+            );
+            device.release_descriptor_set(&set);
             return;
         }
         state.descriptor_set = Some(set);
@@ -501,7 +591,7 @@ impl RenderPass for ParticleCompositePass {
         encoder: &mut CommandEncoder,
         context: &mut RenderContext,
         _scene: &mut Scene,
-        _resources: &HashMap<String, GraphResource>,
+        resources: &HashMap<String, GraphResource>,
     ) -> PassOutcome {
         if !self.base.is_enabled() {
             return PassOutcome::skipped("disabled");
@@ -537,7 +627,8 @@ impl RenderPass for ParticleCompositePass {
             return PassOutcome::skipped("no live particles");
         }
 
-        let Some((framebuffer, render_pass)) = Self::target(&mut state, context, device.as_ref())
+        let Some((framebuffer, render_pass)) =
+            Self::target(&mut state, context, device.as_ref(), resources)
         else {
             return PassOutcome::skipped("no target for the frame");
         };
@@ -552,7 +643,9 @@ impl RenderPass for ParticleCompositePass {
         let framebuffer_width = framebuffer.desc().width.max(1);
         let framebuffer_height = framebuffer.desc().height.max(1);
         let (width, height) = (framebuffer_width, framebuffer_height);
-        let mut commands: Vec<Command> = Vec::with_capacity(11);
+        let mut commands = std::mem::take(&mut self.command_scratch);
+        commands.clear();
+        commands.reserve(11);
 
         // The source read: the same barrier the mirror pass puts in front of
         // the water's reflection read — the graph's order is not a memory
@@ -561,19 +654,22 @@ impl RenderPass for ParticleCompositePass {
         // pass's `final_layout` — a fact from the pass's own description, not
         // the tracker, which cannot see a render pass boundary.
         if let Some(texture) = state.source_texture.as_ref() {
-            commands.push(Command::PipelineBarrier {
-                src_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
-                dst_stage: PipelineStage::FRAGMENT_SHADER,
-                memory_barriers: vec![],
-                buffer_barriers: vec![],
-                texture_barriers: vec![TextureBarrier {
-                    texture: texture.clone(),
-                    src_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    dst_access: AccessFlags::SHADER_READ,
-                    old_layout: TextureLayout::ColorAttachmentOptimal,
-                    new_layout: TextureLayout::ShaderReadOnlyOptimal,
-                }],
-            });
+            commands.push(Command::PipelineBarrier(
+                crate::rhi::sync::barrier::PipelineBarrier {
+                    src_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
+                    dst_stage: PipelineStage::FRAGMENT_SHADER,
+                    memory_barriers: vec![],
+                    buffer_barriers: vec![],
+                    texture_barriers: vec![TextureBarrier {
+                        texture: texture.clone(),
+                        src_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        dst_access: AccessFlags::SHADER_READ,
+                        old_layout: TextureLayout::ColorAttachmentOptimal,
+                        new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                        ..Default::default()
+                    }],
+                },
+            ));
         }
 
         // The target read: the Load must see the previous pass's writes, and
@@ -581,16 +677,18 @@ impl RenderPass for ParticleCompositePass {
         // barrier, because the swapchain image has no typed texture handle in
         // the context — and the layouts do not change, so no texture barrier
         // is needed.
-        commands.push(Command::PipelineBarrier {
-            src_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
-            dst_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
-            memory_barriers: vec![crate::rhi::sync::barrier::MemoryBarrier {
-                src_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
-                dst_access: AccessFlags::COLOR_ATTACHMENT_READ,
-            }],
-            buffer_barriers: vec![],
-            texture_barriers: vec![],
-        });
+        commands.push(Command::PipelineBarrier(
+            crate::rhi::sync::barrier::PipelineBarrier {
+                src_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
+                dst_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
+                memory_barriers: vec![crate::rhi::sync::barrier::MemoryBarrier {
+                    src_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    dst_access: AccessFlags::COLOR_ATTACHMENT_READ,
+                }],
+                buffer_barriers: vec![],
+                texture_barriers: vec![],
+            },
+        ));
 
         commands.push(Command::BeginRenderPass(
             crate::rhi::command::pass::render::RenderPassBeginInfo {
@@ -632,15 +730,23 @@ impl RenderPass for ParticleCompositePass {
         });
         commands.push(Command::EndRenderPass);
 
-        for command in commands {
+        let mut record_failed = false;
+        for command in commands.drain(..) {
             if !encoder.record(command) {
                 crate::error!(
                     "particles_composite",
                     "a command was rejected: the encoder is not recording"
                 );
-                return PassOutcome::skipped("the encoder rejected a command");
+                record_failed = true;
+                break;
             }
         }
+        if record_failed {
+            commands.clear();
+            self.command_scratch = commands;
+            return PassOutcome::skipped("the encoder rejected a command");
+        }
+        self.command_scratch = commands;
         PassOutcome::recorded()
     }
 

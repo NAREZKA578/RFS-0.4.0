@@ -57,23 +57,29 @@ impl LinearAllocator {
     }
 }
 
-fn align_up(offset: u64, alignment: u64) -> u64 {
+fn align_up(offset: u64, alignment: u64) -> Option<u64> {
     if alignment <= 1 {
-        return offset;
+        return Some(offset);
     }
     let remainder = offset % alignment;
     if remainder == 0 {
-        offset
+        Some(offset)
     } else {
-        offset + (alignment - remainder)
+        offset.checked_add(alignment - remainder)
     }
 }
 
 impl MemoryAllocator for LinearAllocator {
     fn allocate(&mut self, desc: &AllocationDesc) -> RhiResult<Allocation> {
-        let alignment = if desc.alignment == 0 { 1 } else { desc.alignment };
-        let aligned = align_up(self.current_offset, alignment);
-        let end = aligned.checked_add(desc.size).ok_or(RhiError::OutOfMemory)?;
+        let alignment = if desc.alignment == 0 {
+            1
+        } else {
+            desc.alignment
+        };
+        let aligned = align_up(self.current_offset, alignment).ok_or(RhiError::OutOfMemory)?;
+        let end = aligned
+            .checked_add(desc.size)
+            .ok_or(RhiError::OutOfMemory)?;
         if end > self.heap_size {
             return Err(RhiError::OutOfMemory);
         }
@@ -213,5 +219,21 @@ mod tests {
     fn an_oversized_request_is_refused() {
         let mut a = LinearAllocator::new(0, 256);
         assert!(a.allocate(&desc(1024, 16)).is_err());
+    }
+
+    /// Bug №812: aligning a high offset to a large alignment could overflow in
+    /// release builds and wrap to a low address, passing the bounds check and
+    /// handing out memory that overlaps live allocations.
+    #[test]
+    fn alignment_overflow_is_rejected() {
+        let mut a = LinearAllocator::new(0, u64::MAX);
+        let first = a.allocate(&desc(u64::MAX - 5, 1)).unwrap();
+        assert_eq!(first.offset, 0);
+
+        let err = a.allocate(&desc(1, 16));
+        assert!(
+            err.is_err(),
+            "alignment overflow must be refused, not wrapped into live memory"
+        );
     }
 }

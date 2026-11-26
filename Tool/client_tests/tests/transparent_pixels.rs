@@ -19,7 +19,9 @@ use rfs_client::render::graph::node::RenderPassNode;
 use rfs_client::render::graph::RenderGraph;
 use rfs_client::render::meshes::{Mesh, Vertex};
 use rfs_client::render::passes::geometry::GeometryItem;
-use rfs_client::render::passes::transparent::{BlendMode, TransparentConfig, TransparentItem, TransparentPass};
+use rfs_client::render::passes::transparent::{
+    BlendMode, TransparentConfig, TransparentItem, TransparentPass,
+};
 use rfs_client::render::scene::Scene;
 use rfs_client::render::RenderContext;
 use rhi::core::device::DeviceDesc;
@@ -27,7 +29,7 @@ use rhi::types::{Extent2D, Features};
 use rhi::{Format, FramebufferAttachment, FramebufferDesc, RhiConfig, TextureUsage};
 
 const EXTENT: u32 = 64;
-const SHADER: &[u8] = include_bytes!("../assets/shaders/transparent.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/transparent.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -41,7 +43,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -57,7 +62,9 @@ fn quad(device: &rhi::Device) -> Mesh {
         Vertex::new(Vec3::new(-0.5, 0.5, 0.0)).with_color(colour),
     ];
     let indices = vec![0, 1, 2, 0, 2, 3];
-    let mut mesh = Mesh::new("quad").with_vertices(vertices).with_indices(indices);
+    let mut mesh = Mesh::new("quad")
+        .with_vertices(vertices)
+        .with_indices(indices);
     mesh.create_buffers(device).expect("quad buffers");
     mesh
 }
@@ -149,8 +156,16 @@ fn the_transparent_pass_blends_what_it_draws() {
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: state.lock().expect("state").render_pass.clone(),
             attachments: vec![
-                FramebufferAttachment { texture_view: colour_view, layer: 0, mip_level: 0 },
-                FramebufferAttachment { texture_view: depth_view, layer: 0, mip_level: 0 },
+                FramebufferAttachment {
+                    texture_view: colour_view,
+                    layer: 0,
+                    mip_level: 0,
+                },
+                FramebufferAttachment {
+                    texture_view: depth_view,
+                    layer: 0,
+                    mip_level: 0,
+                },
             ],
             width: EXTENT,
             height: EXTENT,

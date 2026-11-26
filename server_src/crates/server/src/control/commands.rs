@@ -12,11 +12,11 @@
 //! execution sits in main.rs. The split follows А.2 item 1: the queue
 //! belongs to the loop, the door only decides.
 
-use crate::config::{ControlConfig, MatchConfig, VoteKickConfig};
 use super::banlist::BanList;
 use super::journal::{ActionJournal, Entry};
 use super::ring::{level_rank, LogEvent, LogRing};
 use super::status::{PlayerStatus, ServerStatus};
+use crate::config::{ControlConfig, MatchConfig, VoteKickConfig};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -26,13 +26,27 @@ use serde_json::{json, Map, Value};
 /// appends the mutating set and the `audit` read (plan section 6.1: the
 /// journal's own command, etapa 2 row).
 pub const COMMANDS: &[&str] = &[
-    "status", "perf", "net", "players", "config", "log", "watch",
+    "status",
+    "perf",
+    "net",
+    "players",
+    "config",
+    "log",
+    "watch",
     // stage 2
-    "say", "kick", "stop", "reload", "audit",
+    "say",
+    "kick",
+    "stop",
+    "reload",
+    "audit",
     // stage 3
-    "ban", "unban", "banlist",
+    "ban",
+    "unban",
+    "banlist",
     // stage 4
-    "end_match", "start_match", "restart_match",
+    "end_match",
+    "start_match",
+    "restart_match",
 ];
 
 /// The topics a `watch` subscription may name. The journal (the ring exists)
@@ -171,7 +185,9 @@ fn parse_log(args: Option<&Value>) -> Result<Request, Refusal> {
             // difference between "no such field" (fine) and "nonsense value"
             // (not fine) — the plan's refactor of silent reconfiguration.
             if raw == 0 {
-                return Err(bad_arguments("log.tail of 0 asks for nothing; omit the field or ask for 1"));
+                return Err(bad_arguments(
+                    "log.tail of 0 asks for nothing; omit the field or ask for 1",
+                ));
             }
             tail = raw as usize;
         }
@@ -180,10 +196,11 @@ fn parse_log(args: Option<&Value>) -> Result<Request, Refusal> {
                 .as_str()
                 .ok_or_else(|| bad_arguments("log.level must be a string level name"))?
                 .to_uppercase();
-            min_rank = Some(
-                level_rank(&raw)
-                    .ok_or_else(|| bad_arguments(format!("log.level {raw:?} is not a level name (TRACE..ERROR)")))?,
-            );
+            min_rank = Some(level_rank(&raw).ok_or_else(|| {
+                bad_arguments(format!(
+                    "log.level {raw:?} is not a level name (TRACE..ERROR)"
+                ))
+            })?);
         }
     }
     Ok(Request::Log { tail, min_rank })
@@ -198,7 +215,9 @@ fn parse_watch(args: Option<&Value>) -> Result<Request, Refusal> {
                 .as_array()
                 .ok_or_else(|| bad_arguments("watch.topics must be an array of topic names"))?;
             if list.is_empty() {
-                return Err(bad_arguments("watch.topics of [] subscribes to nothing; omit the field for all topics"));
+                return Err(bad_arguments(
+                    "watch.topics of [] subscribes to nothing; omit the field for all topics",
+                ));
             }
             topics = list
                 .iter()
@@ -243,7 +262,9 @@ fn parse_say(args: Option<&Value>) -> Result<Request, Refusal> {
             text.len()
         )));
     }
-    Ok(Request::Say { text: text.to_string() })
+    Ok(Request::Say {
+        text: text.to_string(),
+    })
 }
 
 /// `kick` addresses the connection number (`player`, the id the `players`
@@ -253,7 +274,8 @@ fn parse_say(args: Option<&Value>) -> Result<Request, Refusal> {
 /// boot.
 fn parse_kick(args: Option<&Value>) -> Result<Request, Refusal> {
     let map = args_map(args)?;
-    let map = map.ok_or_else(|| bad_arguments("kick needs args {\"player\": 17, \"reason\": \"…\"}"))?;
+    let map =
+        map.ok_or_else(|| bad_arguments("kick needs args {\"player\": 17, \"reason\": \"…\"}"))?;
     let player = map
         .get("player")
         .ok_or_else(|| bad_arguments("kick needs the \"player\" connection id"))?;
@@ -280,19 +302,27 @@ fn parse_kick(args: Option<&Value>) -> Result<Request, Refusal> {
     Ok(Request::Kick { player, reason })
 }
 
+/// Maximum operator-approved soft-stop delay (seconds). Prevents a remote
+/// control request from scheduling an effectively infinite stop or overflowing
+/// `Instant + Duration` in the main loop.
+pub const MAX_STOP_DELAY_S: u64 = 86_400; // 1 day
+
 /// `stop` takes an optional `delay_s`: 0 (or no field) — the immediate stop;
-/// N — the soft-stop with its 60/30/10 s announcements. No upper cap: the
-/// wait is the operator's stated intent and the journal records it — a
-/// delay the operator asked for is not a defect the door should silently
-/// shorten.
+/// N — the soft-stop with its 60/30/10 s announcements, capped at
+/// `MAX_STOP_DELAY_S`. Values above the cap are refused, not silently shortened.
 fn parse_stop(args: Option<&Value>) -> Result<Request, Refusal> {
     let map = args_map(args)?;
     let mut delay_s = 0u64;
     if let Some(map) = map {
         if let Some(raw) = map.get("delay_s") {
-            delay_s = raw
-                .as_u64()
-                .ok_or_else(|| bad_arguments("stop \"delay_s\" must be a non-negative integer (seconds)"))?;
+            delay_s = raw.as_u64().ok_or_else(|| {
+                bad_arguments("stop \"delay_s\" must be a non-negative integer (seconds)")
+            })?;
+            if delay_s > MAX_STOP_DELAY_S {
+                return Err(bad_arguments(format!(
+                    "stop \"delay_s\" must be <= {MAX_STOP_DELAY_S} seconds"
+                )));
+            }
         }
     }
     Ok(Request::Stop { delay_s })
@@ -310,7 +340,9 @@ fn parse_audit(args: Option<&Value>) -> Result<Request, Refusal> {
                 .as_u64()
                 .ok_or_else(|| bad_arguments("audit.tail must be a non-negative integer"))?;
             if raw == 0 {
-                return Err(bad_arguments("audit.tail of 0 asks for nothing; omit the field or ask for 1"));
+                return Err(bad_arguments(
+                    "audit.tail of 0 asks for nothing; omit the field or ask for 1",
+                ));
             }
             tail = raw as usize;
         }
@@ -322,14 +354,17 @@ fn parse_audit(args: Option<&Value>) -> Result<Request, Refusal> {
 /// reason shares `say`'s byte cap — one event, one budget.
 fn parse_ban(args: Option<&Value>) -> Result<Request, Refusal> {
     let map = args_map(args)?;
-    let map = map.ok_or_else(|| bad_arguments("ban needs args {\"target\": \"…\", \"reason\": \"…\"}"))?;
+    let map =
+        map.ok_or_else(|| bad_arguments("ban needs args {\"target\": \"…\", \"reason\": \"…\"}"))?;
     let target = map
         .get("target")
         .ok_or_else(|| bad_arguments("ban needs a \"target\" (Steam ID or address)"))?
         .as_str()
         .ok_or_else(|| bad_arguments("ban \"target\" must be a string"))?;
     if target.trim().is_empty() {
-        return Err(bad_arguments("ban: the target is empty; there is no one to ban"));
+        return Err(bad_arguments(
+            "ban: the target is empty; there is no one to ban",
+        ));
     }
     let reason = match map.get("reason") {
         None | Some(Value::Null) => String::new(),
@@ -362,7 +397,9 @@ fn parse_unban(args: Option<&Value>) -> Result<Request, Refusal> {
         .as_str()
         .ok_or_else(|| bad_arguments("unban \"target\" must be a string"))?;
     if target.trim().is_empty() {
-        return Err(bad_arguments("unban: the target is empty; there is no one to unban"));
+        return Err(bad_arguments(
+            "unban: the target is empty; there is no one to unban",
+        ));
     }
     Ok(Request::Unban {
         target: target.to_string(),
@@ -370,18 +407,20 @@ fn parse_unban(args: Option<&Value>) -> Result<Request, Refusal> {
 }
 
 /// `banlist` takes an optional `tail` — the same rule as `audit`.
+/// `tail` is accepted for forward compatibility but currently returns the full list.
 fn parse_banlist(args: Option<&Value>) -> Result<Request, Refusal> {
     let map = args_map(args)?;
-    let mut tail = 50usize;
     if let Some(map) = map {
         if let Some(tail_value) = map.get("tail") {
             let raw = tail_value
                 .as_u64()
                 .ok_or_else(|| bad_arguments("banlist.tail must be a non-negative integer"))?;
             if raw == 0 {
-                return Err(bad_arguments("banlist.tail of 0 asks for nothing; omit the field or ask for 1"));
+                return Err(bad_arguments(
+                    "banlist.tail of 0 asks for nothing; omit the field or ask for 1",
+                ));
             }
-            tail = raw as usize;
+            let _tail = raw as usize;
         }
     }
     Ok(Request::BanList)
@@ -411,12 +450,14 @@ pub fn dispatch(
         }),
         Request::Audit { tail } => Ok(Reply::Data(audit_data(actions, *tail))),
         Request::BanList => Ok(Reply::Data(banlist_data(ban_list))),
-        Request::Say { .. } | Request::Kick { .. } | Request::Stop { .. } | Request::Reload
-        | Request::Ban { .. } | Request::Unban { .. } => {
-            Err(bad_arguments(
-                "a mutating command reached the read path; the listener must route it first",
-            ))
-        }
+        Request::Say { .. }
+        | Request::Kick { .. }
+        | Request::Stop { .. }
+        | Request::Reload
+        | Request::Ban { .. }
+        | Request::Unban { .. } => Err(bad_arguments(
+            "a mutating command reached the read path; the listener must route it first",
+        )),
         Request::EndMatch { .. } | Request::StartMatch { .. } | Request::RestartMatch { .. } => {
             Err(bad_arguments(
                 "a match-lifecycle command reached the read path; the listener must route it first",
@@ -659,8 +700,8 @@ pub fn reload_decide(
 #[cfg(test)]
 mod commands_tests {
     use super::*;
-    use crate::control::status::PlayerStatus;
     use crate::control::ring::LogRing;
+    use crate::control::status::PlayerStatus;
 
     fn fixture_status() -> ServerStatus {
         ServerStatus {
@@ -676,8 +717,22 @@ mod commands_tests {
             players: 2,
             connections: 2,
             player_list: vec![
-                PlayerStatus { connection_id: 2, name: "player".into(), addr: "127.0.0.1:11".into(), ship_id: 1001, ping_ms: 41.0, age_s: 5 },
-                PlayerStatus { connection_id: 7, name: "player".into(), addr: "127.0.0.1:12".into(), ship_id: 1002, ping_ms: 180.0, age_s: 60 },
+                PlayerStatus {
+                    connection_id: 2,
+                    name: "player".into(),
+                    addr: "127.0.0.1:11".into(),
+                    ship_id: 1001,
+                    ping_ms: 41.0,
+                    age_s: 5,
+                },
+                PlayerStatus {
+                    connection_id: 7,
+                    name: "player".into(),
+                    addr: "127.0.0.1:12".into(),
+                    ship_id: 1002,
+                    ping_ms: 180.0,
+                    age_s: 60,
+                },
             ],
             ..ServerStatus::default()
         }
@@ -762,12 +817,26 @@ mod commands_tests {
         let journal = stage2_journal();
         for cmd in ["status", "perf", "net", "players", "config"] {
             let request = parse_request(cmd, None).unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
-            dispatch(&request, &status, &ring, &config, &journal, &BanList::default())
-                .unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
+            dispatch(
+                &request,
+                &status,
+                &ring,
+                &config,
+                &journal,
+                &BanList::default(),
+            )
+            .unwrap_or_else(|e| panic!("{cmd}: {e:?}"));
         }
         let request = parse_request("audit", None).expect("audit reads the journal");
-        dispatch(&request, &status, &ring, &config, &journal, &BanList::default())
-            .expect("audit answers from the journal handle");
+        dispatch(
+            &request,
+            &status,
+            &ring,
+            &config,
+            &journal,
+            &BanList::default(),
+        )
+        .expect("audit answers from the journal handle");
         assert!(parse_request("status", None).is_ok());
         assert!(parse_request("log", None).is_ok());
         assert!(parse_request("watch", None).is_ok());
@@ -783,11 +852,23 @@ mod commands_tests {
     #[test]
     fn log_defaults_to_the_tail_of_100_and_takes_tail_and_level() {
         let request = parse_request("log", None).expect("no args is fine");
-        assert_eq!(request, Request::Log { tail: 100, min_rank: None });
+        assert_eq!(
+            request,
+            Request::Log {
+                tail: 100,
+                min_rank: None
+            }
+        );
 
         let request = parse_request("log", Some(&json!({"tail": 7, "level": "warn"})))
             .expect("both fields parse");
-        assert_eq!(request, Request::Log { tail: 7, min_rank: Some(3) });
+        assert_eq!(
+            request,
+            Request::Log {
+                tail: 7,
+                min_rank: Some(3)
+            }
+        );
 
         let (code, text) =
             parse_request("log", Some(&json!({"tail": 0}))).expect_err("zero tail refuses");
@@ -804,25 +885,45 @@ mod commands_tests {
         let request = parse_request("watch", None).expect("no args means all topics");
         assert_eq!(
             request,
-            Request::Watch { topics: vec!["log".into(), "conn".into(), "state".into()] }
+            Request::Watch {
+                topics: vec!["log".into(), "conn".into(), "state".into()]
+            }
         );
 
         let request = parse_request("watch", Some(&json!({"topics": ["log"]})))
             .expect("an explicit known topic is fine");
-        assert_eq!(request, Request::Watch { topics: vec!["log".into()] });
+        assert_eq!(
+            request,
+            Request::Watch {
+                topics: vec!["log".into()]
+            }
+        );
 
         let single = parse_request("watch", Some(&json!({"topics": ["conn"]})))
             .expect("the connection feed is a stage-1 topic");
-        assert_eq!(single, Request::Watch { topics: vec!["conn".into()] });
+        assert_eq!(
+            single,
+            Request::Watch {
+                topics: vec!["conn".into()]
+            }
+        );
 
         let state_feed = parse_request("watch", Some(&json!({"topics": ["state"]})))
             .expect("the state feed is stage 2's own topic");
-        assert_eq!(state_feed, Request::Watch { topics: vec!["state".into()] });
+        assert_eq!(
+            state_feed,
+            Request::Watch {
+                topics: vec!["state".into()]
+            }
+        );
 
         let (code, text) = parse_request("watch", Some(&json!({"topics": ["players"]})))
             .expect_err("an unknown topic refuses");
         assert_eq!(code, "bad_arguments");
-        assert!(text.contains("players"), "the refusal names the topic: {text}");
+        assert!(
+            text.contains("players"),
+            "the refusal names the topic: {text}"
+        );
 
         assert!(parse_request("watch", Some(&json!({"topics": []}))).is_err());
         assert!(parse_request("watch", Some(&json!({"topics": "log"}))).is_err());
@@ -862,9 +963,14 @@ mod commands_tests {
 
     #[test]
     fn say_parses_the_text_and_enforces_the_byte_cap() {
-        let request = parse_request("say", Some(&json!({"text": "hello"})))
-            .expect("a plain text parses");
-        assert_eq!(request, Request::Say { text: "hello".into() });
+        let request =
+            parse_request("say", Some(&json!({"text": "hello"}))).expect("a plain text parses");
+        assert_eq!(
+            request,
+            Request::Say {
+                text: "hello".into()
+            }
+        );
 
         // The cap is BYTES (UTF-8), not chars (the wire counts bytes).
         let exactly = "a".repeat(SAY_MAX_BYTES);
@@ -879,21 +985,36 @@ mod commands_tests {
             .expect_err("a blank announcement is the plan's empty-text case");
         assert_eq!(code, "bad_arguments");
 
-        let (code, _) = parse_request("say", Some(&json!({"text": 5})))
-            .expect_err("a non-string text refuses");
+        let (code, _) =
+            parse_request("say", Some(&json!({"text": 5}))).expect_err("a non-string text refuses");
         assert_eq!(code, "bad_arguments");
-        assert!(parse_request("say", None).is_err(), "no text no announcement");
+        assert!(
+            parse_request("say", None).is_err(),
+            "no text no announcement"
+        );
     }
 
     #[test]
     fn kick_parses_the_connection_id_and_the_optional_reason() {
         let request = parse_request("kick", Some(&json!({"player": 7})))
             .expect("the id alone is the А.4 shape");
-        assert_eq!(request, Request::Kick { player: 7, reason: String::new() });
+        assert_eq!(
+            request,
+            Request::Kick {
+                player: 7,
+                reason: String::new()
+            }
+        );
 
         let request = parse_request("kick", Some(&json!({"player": 7, "reason": "spam"})))
             .expect("a reason rides along");
-        assert_eq!(request, Request::Kick { player: 7, reason: "spam".into() });
+        assert_eq!(
+            request,
+            Request::Kick {
+                player: 7,
+                reason: "spam".into()
+            }
+        );
 
         // The reason shares say's budget: one event, one cap.
         let over = "a".repeat(SAY_MAX_BYTES + 1);
@@ -936,12 +1057,18 @@ mod commands_tests {
         // the not-allowed code and names the word it saw.
         let (code, text) = gate_state("starting").expect_err("starting refuses changes");
         assert_eq!(code, "not_allowed_in_state");
-        assert!(text.contains("starting"), "the refusal names the state: {text}");
+        assert!(
+            text.contains("starting"),
+            "the refusal names the state: {text}"
+        );
     }
 
     #[test]
     fn stop_takes_the_optional_delay_and_nothing_else_matters() {
-        assert_eq!(parse_request("stop", None), Ok(Request::Stop { delay_s: 0 }));
+        assert_eq!(
+            parse_request("stop", None),
+            Ok(Request::Stop { delay_s: 0 })
+        );
         assert_eq!(
             parse_request("stop", Some(&json!({}))),
             Ok(Request::Stop { delay_s: 0 })
@@ -956,11 +1083,22 @@ mod commands_tests {
         );
         assert!(parse_request("stop", Some(&json!({"delay_s": -5}))).is_err());
         assert!(parse_request("stop", Some(&json!({"delay_s": "30"}))).is_err());
+        assert_eq!(
+            parse_request("stop", Some(&json!({"delay_s": MAX_STOP_DELAY_S}))),
+            Ok(Request::Stop {
+                delay_s: MAX_STOP_DELAY_S
+            })
+        );
+        assert!(parse_request("stop", Some(&json!({"delay_s": MAX_STOP_DELAY_S + 1}))).is_err());
+        assert!(parse_request("stop", Some(&json!({"delay_s": u64::MAX}))).is_err());
     }
 
     #[test]
     fn audit_takes_the_optional_tail_and_refuses_zero() {
-        assert_eq!(parse_request("audit", None), Ok(Request::Audit { tail: 50 }));
+        assert_eq!(
+            parse_request("audit", None),
+            Ok(Request::Audit { tail: 50 })
+        );
         assert_eq!(
             parse_request("audit", Some(&json!({"tail": 3}))),
             Ok(Request::Audit { tail: 3 })
@@ -996,7 +1134,12 @@ mod commands_tests {
         let decision = reload_decide(
             &running,
             &Some("key".into()),
-            &file_with(Some(VoteKickConfig::default()), false, "key", ControlConfig::default()),
+            &file_with(
+                Some(VoteKickConfig::default()),
+                false,
+                "key",
+                ControlConfig::default(),
+            ),
         );
         assert_eq!(decision.applied, vec!["vote_kick.min_votes"]);
         assert_eq!(
@@ -1007,7 +1150,10 @@ mod commands_tests {
         assert!(decision.restart_required.is_empty());
 
         // The №700 key and the door shape → restart_required, never applied.
-        let control = ControlConfig { port: 9999, ..ControlConfig::default() };
+        let control = ControlConfig {
+            port: 9999,
+            ..ControlConfig::default()
+        };
         let decision = reload_decide(
             &redacted(),
             &Some("key".into()),

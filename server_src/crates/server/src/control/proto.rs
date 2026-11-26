@@ -77,16 +77,14 @@ pub fn parse_line(line: &str) -> Result<Incoming, ParseError> {
         // it as empty so the caller closes instead of answering.
         return Err(ParseError::Empty);
     }
-    let value: serde_json::Value =
-        serde_json::from_str(line).map_err(|_| ParseError::NotJson)?;
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| ParseError::NotJson)?;
     // A "hello" key makes the line a hello attempt: whatever else it carries
     // cannot rescue it into a command (the auth gate must see it first). The
     // Hello struct describes the *inner* object — the token lives inside it,
     // not on the envelope.
     if let Some(hello_value) = value.get("hello") {
-        let hello: Hello =
-            serde_json::from_value(hello_value.clone())
-                .map_err(|e| ParseError::Malformed(e.to_string()))?;
+        let hello: Hello = serde_json::from_value(hello_value.clone())
+            .map_err(|e| ParseError::Malformed(e.to_string()))?;
         return Ok(Incoming::Hello(hello));
     }
     let command: Command =

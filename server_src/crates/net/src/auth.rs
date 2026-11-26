@@ -32,6 +32,14 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
+/// A pre-keyed HMAC-SHA256 context. Cloning is cheap enough for per-datagram
+/// use and avoids repeating key normalization on the hot path (bug №941).
+pub type KeyedMac = HmacSha256;
+
+/// Builds a keyed MAC from raw key bytes. HMAC accepts any key length.
+pub fn key_mac(key: &[u8]) -> KeyedMac {
+    HmacSha256::new_from_slice(key).expect("HMAC accepts any key length")
+}
 
 /// The truncated HMAC over one datagram. 16 bytes is the standard margin for
 /// a 256-bit hash in byte-oriented protocol wrappers.
@@ -58,22 +66,37 @@ impl Direction {
     }
 }
 
+fn tag_from_mac(mac: &KeyedMac, direction: Direction, seq: u64, packet: &[u8]) -> [u8; TAG_LEN] {
+    let mut mac = mac.clone();
+    mac.update(&[direction.byte()]);
+    mac.update(&seq.to_be_bytes());
+    mac.update(packet);
+    let full = mac.finalize().into_bytes();
+    let mut out = [0u8; TAG_LEN];
+    out.copy_from_slice(&full[..TAG_LEN]);
+    out
+}
+
 /// The HMAC tag over one packet, or the zero tag of the unsigned dialect.
 pub fn tag(key: Option<&[u8]>, direction: Direction, seq: u64, packet: &[u8]) -> [u8; TAG_LEN] {
     match key {
         // Unsigned dialect: the block exists so the framing never forks,
         // and the zero tag is what both sides write and expect.
         None => [0u8; TAG_LEN],
-        Some(key) => {
-            let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-            mac.update(&[direction.byte()]);
-            mac.update(&seq.to_be_bytes());
-            mac.update(packet);
-            let full = mac.finalize().into_bytes();
-            let mut out = [0u8; TAG_LEN];
-            out.copy_from_slice(&full[..TAG_LEN]);
-            out
-        }
+        Some(key) => tag_from_mac(&key_mac(key), direction, seq, packet),
+    }
+}
+
+/// Like [`tag`], but reuses a pre-keyed MAC (bug №941 hot path).
+pub fn tag_mac(
+    mac: Option<&KeyedMac>,
+    direction: Direction,
+    seq: u64,
+    packet: &[u8],
+) -> [u8; TAG_LEN] {
+    match mac {
+        None => [0u8; TAG_LEN],
+        Some(mac) => tag_from_mac(mac, direction, seq, packet),
     }
 }
 
@@ -82,6 +105,21 @@ pub fn seal(key: Option<&[u8]>, direction: Direction, seq: u64, packet: &[u8], o
     let start = out.len();
     out.resize(start + AUTH_WIRE_LEN, 0u8);
     out[start..start + TAG_LEN].copy_from_slice(&tag(key, direction, seq, packet));
+    out[start + TAG_LEN..].copy_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(packet);
+}
+
+/// Like [`seal`], but reuses a pre-keyed MAC (bug №941 hot path).
+pub fn seal_mac(
+    mac: Option<&KeyedMac>,
+    direction: Direction,
+    seq: u64,
+    packet: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let start = out.len();
+    out.resize(start + AUTH_WIRE_LEN, 0u8);
+    out[start..start + TAG_LEN].copy_from_slice(&tag_mac(mac, direction, seq, packet));
     out[start + TAG_LEN..].copy_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(packet);
 }
@@ -109,29 +147,25 @@ pub fn unseal<'a>(
     direction: Direction,
     datagram: &'a [u8],
 ) -> Option<(u64, &'a [u8])> {
+    let mac = key.map(key_mac);
+    unseal_mac(mac.as_ref(), direction, datagram)
+}
+
+/// Like [`unseal`], but reuses a pre-keyed MAC (bug №941 hot path).
+pub fn unseal_mac<'a>(
+    mac: Option<&KeyedMac>,
+    direction: Direction,
+    datagram: &'a [u8],
+) -> Option<(u64, &'a [u8])> {
     if datagram.len() < AUTH_WIRE_LEN {
         return None;
     }
     let (block, packet) = datagram.split_at(AUTH_WIRE_LEN);
     let seq = u64::from_be_bytes(block[TAG_LEN..].try_into().expect("SEQ_LEN = 8"));
-    if !tags_equal(&tag(key, direction, seq, packet), &block[..TAG_LEN]) {
+    if !tags_equal(&tag_mac(mac, direction, seq, packet), &block[..TAG_LEN]) {
         return None;
     }
     Some((seq, packet))
-}
-
-/// Removes the block without checking anything. Nothing in the crate
-/// calls it today (bug №792: the earlier comment claimed the receive
-/// funnels route test traffic through it — they verify with `unseal`
-/// instead), and `pub(crate)` keeps the verify-before-trust seam from
-/// growing a public bypass while the neighboring modules' unsigned-
-/// dialect tests can still reach it if they ever need to.
-#[allow(dead_code)]
-pub(crate) fn unseal_unsigned(datagram: &[u8]) -> Option<&[u8]> {
-    datagram
-        .len()
-        .checked_sub(AUTH_WIRE_LEN)
-        .map(|len| &datagram[len..])
 }
 
 /// A 64-wide replay window, the classic anti-replay structure: bit `i` of

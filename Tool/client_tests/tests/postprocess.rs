@@ -6,11 +6,11 @@
 
 use rfs_client::render::postprocess::{
     BloomConfig, BloomEffect, DepthOfFieldConfig, DepthOfFieldEffect, DofConfig, FXAAEffect,
-    HDRConfig, HdrConfig, HDREffect, MotionBlurConfig, MotionBlurEffect, PostProcessConfig,
+    HDRConfig, HDREffect, HdrConfig, MotionBlurConfig, MotionBlurEffect, PostProcessConfig,
     PostProcessManager, ToneMapping,
 };
-use rfs_client::render::RenderContext;
 use rfs_client::render::scene::Scene;
+use rfs_client::render::RenderContext;
 use rhi::command::{
     CommandBuffer, CommandBufferDesc, CommandBufferFlags, CommandBufferLevel, CommandEncoder,
     CommandPool, CommandPoolDesc, CommandPoolFlags,

@@ -64,8 +64,20 @@ pub struct RenderGraph {
     /// needs it, so a caller who adds passes and renders does not have to
     /// remember a separate step to get anything on the screen.
     initialized: bool,
+    /// Last screen extent used to create screen-sized graph resources.
+    /// Bug №682: resize must update screen resources, not only notify passes.
+    screen_width: u32,
+    screen_height: u32,
+    /// Screen-sized graph resources were dropped by resize and need recreation.
+    screen_resources_dirty: bool,
     /// Dirty flag (needs re-sorting)
     dirty: bool,
+    /// Reused command buffer for graph execution/recording (#813).
+    ///
+    /// `execute` and `record` used to allocate a fresh command pool and buffer
+    /// every frame. The buffer is CPU-side command storage in this RHI, so
+    /// keeping it across frames retains the command Vec capacity after reset.
+    command_buffer: Option<crate::rhi::command::buffer::CommandBuffer>,
 }
 
 /// What the last recorded frame drew, counted while the commands were recorded.
@@ -87,6 +99,12 @@ pub struct FrameDraws {
     pub vertices: u32,
 }
 
+/// Bug #851: shadow map resources are pass-owned (ShadowPass publishes texture/view).
+/// The graph must not create, resize, or screen-size-reconcile them; it only tracks catalog entries.
+fn is_pass_owned_shadow_map(name: &str) -> bool {
+    name == "shadow_map" || name.starts_with("shadow_map_") || name.starts_with("shadow_cascade_")
+}
+
 impl RenderGraph {
     /// Create a new empty render graph
     pub fn new() -> Self {
@@ -100,7 +118,11 @@ impl RenderGraph {
             skip_reasons: HashMap::new(),
             last_frame_draws: FrameDraws::default(),
             initialized: false,
+            screen_width: 0,
+            screen_height: 0,
+            screen_resources_dirty: false,
             dirty: false,
+            command_buffer: None,
         }
     }
 
@@ -139,7 +161,47 @@ impl RenderGraph {
         self.resources.get_mut(name)
     }
 
-    /// Initialize the render graph with default passes
+    /// Add an explicit dependency edge between passes.
+    ///
+    /// Bug #851/#854: production wiring needs explicit, inspectable edges so
+    /// resource producers run before consumers. Unknown pass names are ignored
+    /// safely; duplicate edges are not added.
+    pub fn add_dependency(
+        &mut self,
+        pass_name: &str,
+        depends_on_pass: &str,
+        resource_name: &str,
+        usage: ResourceUsage,
+    ) {
+        let Some(&idx) = self.node_indices.get(pass_name) else {
+            crate::warn!(
+                "graph",
+                "add_dependency: pass {:?} not found; edge {:?} -> {:?} ({:?}) ignored",
+                pass_name,
+                depends_on_pass,
+                pass_name,
+                resource_name
+            );
+            return;
+        };
+        let dep = super::node::PassDependency::new(depends_on_pass, resource_name, usage);
+        let node = &mut self.nodes[idx];
+        let exists = node.dependencies.iter().any(|d| {
+            d.pass_name == dep.pass_name
+                && d.resource_name == dep.resource_name
+                && d.usage == dep.usage
+        });
+        if !exists {
+            node.dependencies.push(dep);
+            self.dirty = true;
+        }
+    }
+
+    /// Initialize default graph resources and any pass nodes already added.
+    ///
+    /// This does not register passes. Pass registration is application-owned
+    /// (see `Renderer::render_graph_mut` / app wiring); a graph with no passes
+    /// stays empty after initialization.
     pub fn initialize(
         &mut self,
         device: &Arc<Device>,
@@ -161,6 +223,8 @@ impl RenderGraph {
         // because it was written out again in every pass that needed a size,
         // and written out wrongly in most of them.
         let (width, height) = context.drawable_size();
+        self.screen_width = width;
+        self.screen_height = height;
 
         // Add default resources
         self.add_resource(
@@ -226,6 +290,32 @@ impl RenderGraph {
             ),
         );
 
+        // Scene composition targets (env-gated composition / offscreen pass targets).
+        // Declared in catalog so passes can depend on them; created on demand by wanted logic.
+        let scene_color_format = context.presentation_format.unwrap_or(Format::RGBA8_UNORM);
+        self.add_resource(
+            "scene_color",
+            GraphResource::new_texture(
+                "scene_color".to_string(),
+                width,
+                height,
+                scene_color_format,
+                ResourceUsage::ColorAttachment
+                    | ResourceUsage::Sampled
+                    | ResourceUsage::TransferSrc,
+            ),
+        );
+        self.add_resource(
+            "scene_depth",
+            GraphResource::new_texture(
+                "scene_depth".to_string(),
+                width,
+                height,
+                Format::D32_SFLOAT,
+                ResourceUsage::DepthStencil | ResourceUsage::Sampled,
+            ),
+        );
+
         // Bug №311: the passes are created here, but their `initialize` was never
         // called — not here, not anywhere. `RenderPassNode::initialize` had zero
         // call sites in the whole repository, which meant every pass's
@@ -263,11 +353,8 @@ impl RenderGraph {
         //
         // `PassDependency::resource_name` and `outputs` are what say this, and
         // before this they were never read by anything.
-        let pass_names: std::collections::HashSet<String> = self
-            .nodes
-            .iter()
-            .map(|node| node.name.clone())
-            .collect();
+        let pass_names: std::collections::HashSet<String> =
+            self.nodes.iter().map(|node| node.name.clone()).collect();
 
         let mut wanted: Vec<String> = Vec::new();
         for node in &self.nodes {
@@ -293,6 +380,10 @@ impl RenderGraph {
             if name == "swapchain" {
                 continue;
             }
+            // Bug #851: shadow map resources are pass-owned by ShadowPass (published texture/view).
+            if is_pass_owned_shadow_map(&name) {
+                continue;
+            }
             if width == 0 || height == 0 {
                 // No size, no texture. Creating a zero-sized one is refused by
                 // the driver, and the frame has nothing to draw into anyway.
@@ -312,19 +403,172 @@ impl RenderGraph {
             let node = &mut self.nodes[index];
             node.initialize(device, context, &mut self.resources);
         }
+        // Bug #682: screen-sized graph resources are created lazily by
+        // ensure_screen_resources() on execute (it needs the device and the
+        // demand set). Mark dirty so the first execute creates them.
+        self.screen_resources_dirty = true;
         self.initialized = true;
     }
 
-    /// Tell every pass the target changed size. Bug №311.
+    /// Tell every pass the target changed size. Bug №311, №682.
     ///
     /// The counterpart of the fix above. `RenderPassNode::resize` also had no call
     /// sites, so a pass that allocated size-dependent resources had no way to learn
     /// about a resize and would keep rendering at the old dimensions until it was
     /// rebuilt by hand.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    ///
+    /// Bug №682: screen-sized graph resources must also follow the new extent.
+    /// Passes own most GPU targets, but the graph's own screen resources
+    /// (depth/postprocess/final and any screen-sized texture it created on demand)
+    /// would otherwise keep stale dimensions/handles after a resize.
+    ///
+    /// `device` is optional for graph-only tests; when provided, stale screen-sized
+    /// GPU handles are released before being dropped so resize does not grow the
+    /// backend teardown list (tracked-object leak).
+    pub fn resize(&mut self, width: u32, height: u32, device: Option<&Arc<Device>>) {
+        if width == 0 || height == 0 {
+            // Bug #682: zero extent means no drawable target. Avoid dropping/recreating
+            // resources with invalid dimensions; passes keep their last valid size.
+            return;
+        }
+        let old_w = self.screen_width;
+        let old_h = self.screen_height;
+        if width == old_w && height == old_h && !self.screen_resources_dirty {
+            for node in &mut self.nodes {
+                node.resize(width, height);
+            }
+            return;
+        }
+        self.screen_width = width;
+        self.screen_height = height;
+
+        let mut dropped_any = false;
+        for (name, resource) in &mut self.resources {
+            if is_pass_owned_shadow_map(name) {
+                continue;
+            }
+            let screen_sized =
+                (old_w > 0 && old_h > 0 && resource.width == old_w && resource.height == old_h)
+                    || (old_w == 0 && old_h == 0 && name != "swapchain")
+                    || resource.name == "depth"
+                    || resource.name == "postprocess_bloom"
+                    || resource.name == "final"
+                    || resource.name == "scene_color"
+                    || resource.name == "scene_depth";
+            if screen_sized {
+                let changed = resource.width != width
+                    || resource.height != height
+                    || resource.texture.is_some()
+                    || resource.buffer.is_some();
+                resource.width = width;
+                resource.height = height;
+                // Drop stale GPU handles; they will be recreated when a device is available.
+                // Bug №289 class: release before dropping, otherwise tracked objects
+                // accumulate in backend teardown list across resizes.
+                if resource.texture.is_some() || resource.view.is_some() {
+                    if let Some(device) = device {
+                        if let Some(view) = resource.view.take() {
+                            device.release_texture_view(&view);
+                        }
+                        if let Some(texture) = resource.texture.take() {
+                            device.release_texture(&texture);
+                        }
+                    } else {
+                        resource.texture = None;
+                        resource.view = None;
+                    }
+                    dropped_any = true;
+                }
+                if resource.buffer.is_some() {
+                    if let Some(device) = device {
+                        if let Some(buffer) = resource.buffer.take() {
+                            device.release_buffer(&buffer);
+                        }
+                    } else {
+                        resource.buffer = None;
+                    }
+                    dropped_any = true;
+                }
+                if changed {
+                    self.screen_resources_dirty = true;
+                }
+            }
+        }
+        if dropped_any {
+            self.screen_resources_dirty = true;
+        }
+
         for node in &mut self.nodes {
             node.resize(width, height);
         }
+    }
+
+    /// Recreate screen-sized graph resources that were dropped by resize.
+    /// Bug №682: resize has no device, so recreation is deferred to execution.
+    fn ensure_screen_resources(&mut self, device: &Arc<Device>) {
+        let width = self.screen_width;
+        let height = self.screen_height;
+        if !self.screen_resources_dirty || width == 0 || height == 0 || self.nodes.is_empty() {
+            return;
+        }
+
+        let pass_names: std::collections::HashSet<String> =
+            self.nodes.iter().map(|node| node.name.clone()).collect();
+        let mut wanted: Vec<String> = Vec::new();
+        for node in &self.nodes {
+            for output in &node.outputs {
+                if !output.is_empty() && !wanted.contains(output) {
+                    wanted.push(output.clone());
+                }
+            }
+            for dependency in &node.dependencies {
+                if pass_names.contains(&dependency.pass_name)
+                    && !dependency.resource_name.is_empty()
+                    && !wanted.contains(&dependency.resource_name)
+                {
+                    wanted.push(dependency.resource_name.clone());
+                }
+            }
+        }
+        // Bug #682/#851/#852: always reconcile known screen-sized graph resources
+        // so resize/recreate does not leave default catalog entries stale.
+        for name in ["depth", "postprocess_bloom", "final"] {
+            if !wanted.iter().any(|n| n == name) && self.resources.contains_key(name) {
+                wanted.push(name.to_string());
+            }
+        }
+        // scene_color/scene_depth: demand-driven (created when a pass wants them).
+        // Keeping them in catalog allows env-gated composition to wire them by name.
+        if wanted.iter().any(|n| n == "scene_color") && !wanted.iter().any(|n| n == "scene_depth") {
+            if self.resources.contains_key("scene_depth") {
+                wanted.push("scene_depth".to_string());
+            }
+        }
+
+        for name in wanted {
+            if name == "swapchain" || is_pass_owned_shadow_map(&name) {
+                continue;
+            }
+            if let Some(resource) = self.resources.get_mut(&name) {
+                let screen_sized = resource.resource_type == ResourceType::Texture
+                    && !is_pass_owned_shadow_map(&name)
+                    && (name == "depth"
+                        || name == "postprocess_bloom"
+                        || name == "final"
+                        || name == "scene_color"
+                        || name == "scene_depth"
+                        || resource.width != 2048
+                        || resource.height != 2048);
+                if screen_sized {
+                    resource.width = width;
+                    resource.height = height;
+                }
+                if resource.texture.is_none() && resource.buffer.is_none() {
+                    resource.create(device);
+                }
+            }
+        }
+        self.screen_resources_dirty = false;
     }
 
     /// Sort the graph topologically
@@ -337,11 +581,27 @@ impl RenderGraph {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
         let mut in_degree: Vec<usize> = vec![0; self.nodes.len()];
 
+        let mut missing_dep_warned: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for (i, node) in self.nodes.iter().enumerate() {
             for dep in &node.dependencies {
                 if let Some(&j) = self.node_indices.get(&dep.pass_name) {
                     adj[j].push(i);
                     in_degree[i] += 1;
+                } else if !dep.pass_name.is_empty()
+                    && missing_dep_warned.insert((node.name.clone(), dep.pass_name.clone()))
+                {
+                    // Bug #851: dependency wiring relies on pass_name. A missing
+                    // producer means no ordering edge and no automatic barrier;
+                    // warn so wiring gaps are visible instead of silent.
+                    crate::warn!(
+                        "graph",
+                        "pass {:?} depends on missing pass {:?} for resource {:?}; \
+                         ordering/barrier not guaranteed",
+                        node.name,
+                        dep.pass_name,
+                        dep.resource_name
+                    );
                 }
             }
         }
@@ -409,25 +669,31 @@ impl RenderGraph {
         if self.dirty {
             self.sort();
         }
+        self.ensure_screen_resources(device);
 
-        let pool = crate::rhi::command::pool::CommandPool::new(
-            crate::rhi::command::pool::CommandPoolDesc::default(),
-        );
-        let mut buffer = crate::rhi::command::buffer::CommandBuffer::new(
-            pool,
-            crate::rhi::command::buffer::CommandBufferDesc::default(),
-        );
+        let mut buffer = self.command_buffer.take().unwrap_or_else(|| {
+            let pool = crate::rhi::command::pool::CommandPool::new(
+                crate::rhi::command::pool::CommandPoolDesc::default(),
+            );
+            crate::rhi::command::buffer::CommandBuffer::new(
+                pool,
+                crate::rhi::command::buffer::CommandBufferDesc::default(),
+            )
+        });
 
         // Bug №209: this created the encoder, ran the passes and then dropped
         // it on the floor — no `begin`, no `finish`, no submit. Everything the
         // passes recorded was discarded, so the graph could never produce a
         // pixel no matter how correct the passes were. It is now a real
         // record-and-submit.
-if let Err(e) = buffer.begin() {
-              crate::error!("graph", "command buffer begin failed: {e}");
-              device.cancel_presentation_frame();
-              return;
-          }
+        if let Err(e) = buffer.begin() {
+            crate::error!("graph", "command buffer begin failed: {e}");
+            // Keep the reusable CPU-side buffer (#813/#987): dropping it on an
+            // error path forces avoidable reallocations on the next frame.
+            self.command_buffer = Some(buffer);
+            device.cancel_presentation_frame();
+            return;
+        }
         let mut encoder = crate::rhi::command::encoder::CommandEncoder::new(buffer);
 
         // Execute passes in order
@@ -466,11 +732,20 @@ if let Err(e) = buffer.begin() {
         let recorded = encoder.command_count();
         let finished = match encoder.finish() {
             Ok(buffer) => buffer,
-Err(e) => {
-                  crate::error!("graph", "command buffer finish failed: {e}");
-                  device.cancel_presentation_frame();
-                  return;
-              }
+            Err(e) => {
+                crate::error!("graph", "command buffer finish failed: {e}");
+                // `finish` consumed the encoder/buffer; recreate a fresh reusable
+                // buffer so the next frame keeps the #813 reuse contract (#987).
+                let pool = crate::rhi::command::pool::CommandPool::new(
+                    crate::rhi::command::pool::CommandPoolDesc::default(),
+                );
+                self.command_buffer = Some(crate::rhi::command::buffer::CommandBuffer::new(
+                    pool,
+                    crate::rhi::command::buffer::CommandBufferDesc::default(),
+                ));
+                device.cancel_presentation_frame();
+                return;
+            }
         };
 
         // An empty list is not submitted: `submit_commands` refuses it, and
@@ -479,15 +754,16 @@ Err(e) => {
         // pass was still a stub (#186), and the emptiness is what told us the
         // graph was inert. Passes record now, so an empty frame means something
         // broke on the way to the recorder, and the warning below says so.
-if recorded == 0 {
-              crate::warn!("graph", "recorded no commands; nothing submitted");
-              // Bug №282: the renderer already acquired the image and armed a
-              // presentation frame, so an acquire semaphore is signalled with
-              // nothing left to wait on it. The next acquire of that slot then
-              // fails with "semaphore must not have any pending operations".
-              device.cancel_presentation_frame();
-              return;
-          }
+        if recorded == 0 {
+            crate::warn!("graph", "recorded no commands; nothing submitted");
+            // Bug №282: the renderer already acquired the image and armed a
+            // presentation frame, so an acquire semaphore is signalled with
+            // nothing left to wait on it. The next acquire of that slot then
+            // fails with "semaphore must not have any pending operations".
+            device.cancel_presentation_frame();
+            self.command_buffer = Some(finished);
+            return;
+        }
 
         // Counted before submission, while the commands are still ours to inspect:
         // `submit_recorded` hands the list to the backend, and a draw's vertex and
@@ -497,6 +773,9 @@ if recorded == 0 {
         if let Err(e) = device.submit_recorded(finished.commands()) {
             crate::error!("graph", "command submission failed: {e}");
         }
+        // Reuse the CPU-side command buffer next frame (#813). `begin()` on an
+        // executable buffer clears the command list while retaining capacity.
+        self.command_buffer = Some(finished);
     }
 
     /// Record the graph's passes and hand back the commands, without
@@ -514,16 +793,22 @@ if recorded == 0 {
         if self.dirty {
             self.sort();
         }
+        let device = context.device().clone();
+        self.ensure_screen_resources(&device);
 
-        let pool = crate::rhi::command::pool::CommandPool::new(
-            crate::rhi::command::pool::CommandPoolDesc::default(),
-        );
-        let mut buffer = crate::rhi::command::buffer::CommandBuffer::new(
-            pool,
-            crate::rhi::command::buffer::CommandBufferDesc::default(),
-        );
+        let mut buffer = self.command_buffer.take().unwrap_or_else(|| {
+            let pool = crate::rhi::command::pool::CommandPool::new(
+                crate::rhi::command::pool::CommandPoolDesc::default(),
+            );
+            crate::rhi::command::buffer::CommandBuffer::new(
+                pool,
+                crate::rhi::command::buffer::CommandBufferDesc::default(),
+            )
+        });
         if let Err(e) = buffer.begin() {
             crate::error!("graph", "command buffer begin failed: {e}");
+            // Keep the reusable CPU-side buffer (#813/#987).
+            self.command_buffer = Some(buffer);
             return Vec::new();
         }
         let mut encoder = crate::rhi::command::encoder::CommandEncoder::new(buffer);
@@ -555,10 +840,22 @@ if recorded == 0 {
             Ok(buffer) => {
                 // Same reason as in `execute`: counted while the list is still ours.
                 self.last_frame_draws = Self::count_draws(buffer.commands());
-                buffer.commands().to_vec()
+                let commands = buffer.commands().to_vec();
+                // Reuse the CPU-side command buffer next frame (#813).
+                self.command_buffer = Some(buffer);
+                commands
             }
             Err(e) => {
                 crate::error!("graph", "command buffer finish failed: {e}");
+                // `finish` consumed the encoder/buffer; recreate a fresh reusable
+                // buffer so the next frame keeps the #813 reuse contract (#987).
+                let pool = crate::rhi::command::pool::CommandPool::new(
+                    crate::rhi::command::pool::CommandPoolDesc::default(),
+                );
+                self.command_buffer = Some(crate::rhi::command::buffer::CommandBuffer::new(
+                    pool,
+                    crate::rhi::command::buffer::CommandBufferDesc::default(),
+                ));
                 Vec::new()
             }
         }
@@ -648,7 +945,10 @@ if recorded == 0 {
             .iter()
             .map(|&i| {
                 let node = &self.nodes[i];
-                (node.name.clone(), self.execution_counts.get(i).copied().unwrap_or(0))
+                (
+                    node.name.clone(),
+                    self.execution_counts.get(i).copied().unwrap_or(0),
+                )
             })
             .collect();
         // Anything the sort could not place, in the order it was added.
@@ -676,7 +976,10 @@ if recorded == 0 {
             .iter()
             .map(|&i| {
                 let node = &self.nodes[i];
-                (node.name.clone(), self.recorded_counts.get(i).copied().unwrap_or(0))
+                (
+                    node.name.clone(),
+                    self.recorded_counts.get(i).copied().unwrap_or(0),
+                )
             })
             .collect();
         for (i, node) in self.nodes.iter().enumerate() {
@@ -844,9 +1147,9 @@ mod tests {
 #[cfg(test)]
 mod bug_207_cycle {
     use super::RenderGraph;
+    use crate::render::core::RenderContext;
     use crate::render::graph::node::{PassDependency, PassOutcome, RenderPass, RenderPassNode};
     use crate::render::graph::{GraphResource, ResourceUsage};
-    use crate::render::core::RenderContext;
     use crate::render::scene::Scene;
     use crate::rhi::CommandEncoder;
     use std::collections::HashMap;
@@ -878,7 +1181,11 @@ mod bug_207_cycle {
         RenderPassNode {
             name: name.to_string(),
             pass: Box::new(NullPass(name.to_string())),
-            dependencies: vec![PassDependency::new(depends_on, "noise", ResourceUsage::Sampled)],
+            dependencies: vec![PassDependency::new(
+                depends_on,
+                "noise",
+                ResourceUsage::Sampled,
+            )],
             outputs: Vec::new(),
             enabled: true,
             execution_order: 0,

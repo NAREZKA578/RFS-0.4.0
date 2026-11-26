@@ -30,7 +30,8 @@ use crate::rhi::command::pass::render::RenderPassBeginInfo;
 use crate::rhi::{
     BufferUsage, CommandEncoder, DescriptorBinding, DescriptorInfo, DescriptorSet,
     DescriptorSetLayout, DescriptorSetLayoutDesc, DescriptorType, DescriptorWrite, Extent2D,
-    Format, Framebuffer, GraphicsPipeline, Offset2D, Rect2D, ShaderStage, Viewport,
+    Format, Framebuffer, FramebufferAttachment, FramebufferDesc, GraphicsPipeline, Offset2D,
+    Rect2D, ShaderStage, Viewport,
 };
 use glam::{Mat4, Vec3};
 
@@ -134,6 +135,23 @@ pub struct GeometryPassState {
     /// `VUID-VkRenderPassBeginInfo-framebuffer-parameter` at the `beginRenderPass`,
     /// with nothing in the message pointing at the resize that caused it.
     pub framebuffer_generation: Option<u64>,
+    /// Reused per-frame draw ordering buffer to avoid allocating on every execute.
+    pub draw_order: Vec<(usize, bool)>,
+    /// Optional graph-resource color target for composed/offscreen rendering.
+    /// When set, resolve_target uses this named graph resource instead of swapchain.
+    pub offscreen_color_target: Option<String>,
+    /// Optional graph-resource depth target for composed/offscreen rendering.
+    pub offscreen_depth_target: Option<String>,
+    pub offscreen_color_view: Option<crate::rhi::TextureView>,
+    pub offscreen_depth_view: Option<crate::rhi::TextureView>,
+    /// Bug #802: cluster buffers auto-wired from graph resources on the active
+    /// production geometry presentation path. GeometryPass does not yet consume
+    /// clusters in its shaders; these handles make producer->consumer wiring real
+    /// on this path and allow future consumption without another plumbing pass.
+    pub cluster_lights_buffer: Option<crate::rhi::Buffer>,
+    pub cluster_indices_buffer: Option<crate::rhi::Buffer>,
+    pub cluster_counts_buffer: Option<crate::rhi::Buffer>,
+    pub cluster_config: crate::render::passes::cluster::ClusterConfig,
     // There are deliberately no cached width/height fields used as the draw size.
     //
     // They used to exist, initialised to 0 and never assigned again, and the pass
@@ -266,6 +284,15 @@ impl GeometryPassState {
             framebuffer_image: None,
             framebuffer_extent: None,
             framebuffer_generation: None,
+            draw_order: Vec::new(),
+            offscreen_color_target: None,
+            offscreen_depth_target: None,
+            offscreen_color_view: None,
+            offscreen_depth_view: None,
+            cluster_lights_buffer: None,
+            cluster_indices_buffer: None,
+            cluster_counts_buffer: None,
+            cluster_config: crate::render::passes::cluster::ClusterConfig::default(),
         }
     }
 }
@@ -287,6 +314,8 @@ pub struct GeometryPass {
     dependencies: Vec<PassDependency>,
     outputs: Vec<String>,
     enabled: bool,
+    /// Reused command buffer to avoid per-frame allocation in execute (#813).
+    command_scratch: Vec<Command>,
 }
 
 impl GeometryPass {
@@ -404,14 +433,25 @@ impl GeometryPass {
         updated
     }
     pub fn new() -> Self {
+        let mut dependencies = Vec::new();
+        // Bug #802: active production geometry presentation path consumes cluster
+        // buffers when shader wiring is complete. Declare cluster dependency so
+        // graph ordering is explicit and symmetric with ForwardPass. Current state:
+        // buffers are auto-wired/stored; shader consumption remains residual.
+        dependencies.push(PassDependency::new(
+            "cluster",
+            "clusters",
+            crate::render::graph::types::ResourceUsage::Storage,
+        ));
         Self {
             state: None,
             water_pipeline: None,
             sky_pipeline: None,
             name: "geometry".to_string(),
-            dependencies: Vec::new(),
+            dependencies,
             outputs: vec!["swapchain".to_string()],
             enabled: true,
+            command_scratch: Vec::new(),
         }
     }
 
@@ -422,14 +462,21 @@ impl GeometryPass {
     /// the caller must not be able to record commands behind the graph's back.
     pub fn with_state(state: GeometryPassState) -> (Self, SharedState) {
         let shared: SharedState = std::sync::Arc::new(std::sync::Mutex::new(state));
+        // Bug #802: keep dependency declaration symmetric with new()/ForwardPass.
+        let dependencies = vec![PassDependency::new(
+            "cluster",
+            "clusters",
+            crate::render::graph::types::ResourceUsage::Storage,
+        )];
         let pass = Self {
             state: Some(shared.clone()),
             water_pipeline: None,
             sky_pipeline: None,
             name: "geometry".to_string(),
-            dependencies: Vec::new(),
+            dependencies,
             outputs: vec!["swapchain".to_string()],
             enabled: true,
+            command_scratch: Vec::new(),
         };
         (pass, shared)
     }
@@ -546,7 +593,8 @@ impl GeometryPass {
             water_spirv,
             "water_surface",
         )?;
-        let sky_pipeline = Self::build_sky_pipeline(device, &render_pass, &descriptor_layout, sky_spirv)?;
+        let sky_pipeline =
+            Self::build_sky_pipeline(device, &render_pass, &descriptor_layout, sky_spirv)?;
 
         let (mut pass, state) = Self::with_state(GeometryPassState::with_resources(
             pipeline,
@@ -623,12 +671,23 @@ impl GeometryPass {
                 ..Default::default()
             }),
             // No depth test and no depth write: the sky must cover the cleared
-            // colour, and every item drawn afterwards must cover the sky.
-            depth_stencil_state: None,
+            // colour, and every item drawn afterwards must cover the sky. When the
+            // render pass has a depth attachment, Vulkan still requires a valid
+            // pDepthStencilState (VUID-VkGraphicsPipelineCreateInfo-renderPass-09028).
+            depth_stencil_state: if Self::render_pass_has_depth(render_pass) {
+                Some(crate::rhi::DepthStencilState {
+                    depth_test_enable: false,
+                    depth_write_enable: false,
+                    ..Default::default()
+                })
+            } else {
+                None
+            },
             ..Default::default()
         };
 
-        let pipeline = device.create_gpu_graphics_pipeline(&desc, render_pass, &[descriptor_layout])?;
+        let pipeline =
+            device.create_gpu_graphics_pipeline(&desc, render_pass, &[descriptor_layout])?;
         if !pipeline.has_gpu_backing() {
             return Err(RhiError::BackendError(
                 "the sky graphics pipeline was not created on the device".into(),
@@ -738,10 +797,11 @@ impl GeometryPass {
         };
         // Depth test and write only when the render pass actually has a depth
         // attachment; the two must agree or the pipeline is invalid.
-        desc.depth_stencil_state = Self::render_pass_has_depth(render_pass)
-            .then(crate::rhi::DepthStencilState::enabled);
+        desc.depth_stencil_state =
+            Self::render_pass_has_depth(render_pass).then(crate::rhi::DepthStencilState::enabled);
 
-        let pipeline = device.create_gpu_graphics_pipeline(&desc, render_pass, &[descriptor_layout])?;
+        let pipeline =
+            device.create_gpu_graphics_pipeline(&desc, render_pass, &[descriptor_layout])?;
         if !pipeline.has_gpu_backing() {
             return Err(RhiError::BackendError(format!(
                 "the {name} graphics pipeline was not created on the device"
@@ -782,10 +842,150 @@ impl GeometryPass {
     fn resolve_target(
         state: &mut GeometryPassState,
         context: &RenderContext,
+        resources: &HashMap<String, GraphResource>,
     ) -> Option<Framebuffer> {
         if state.framebuffer_pinned {
             return state.framebuffer.clone();
         }
+
+        // Offscreen graph-resource target path (env-gated composed path).
+        if let Some(color_name) = state.offscreen_color_target.clone() {
+            let Some(color_res) = resources.get(&color_name) else {
+                eprintln!("[geometry] offscreen: resource {color_name:?} not found in graph map");
+                return None;
+            };
+            let Some(color_view) = color_res.view.clone() else {
+                eprintln!(
+                    "[geometry] offscreen: resource {color_name:?} has no view (texture={}, w={}, h={}, usage={:?})",
+                    color_res.texture.is_some(),
+                    color_res.width,
+                    color_res.height,
+                    color_res.usage
+                );
+                return None;
+            };
+            let width = color_res.width;
+            let height = color_res.height;
+            if width == 0 || height == 0 {
+                eprintln!(
+                    "[geometry] offscreen: resource {color_name:?} has zero size {width}x{height}"
+                );
+                return None;
+            }
+            let depth_view = if let Some(depth_name) = state.offscreen_depth_target.as_ref() {
+                let depth_res = resources.get(depth_name)?;
+                if depth_res.width != width || depth_res.height != height {
+                    return None;
+                }
+                depth_res.view.clone()?
+            } else {
+                // Fallback to pass-owned depth texture.
+                let stale = state
+                    .depth_texture
+                    .as_ref()
+                    .is_none_or(|t| t.width() != width || t.height() != height);
+                if stale {
+                    let mut batch: Vec<crate::rhi::core::device::Releasable<'_>> = Vec::new();
+                    if let Some(old) = state.framebuffer.as_ref() {
+                        batch.push(crate::rhi::core::device::Releasable::Framebuffer(old));
+                    }
+                    if let Some(old) = state.depth_view.as_ref() {
+                        batch.push(crate::rhi::core::device::Releasable::TextureView(old));
+                    }
+                    if let Some(old) = state.depth_texture.as_ref() {
+                        batch.push(crate::rhi::core::device::Releasable::Texture(old));
+                    }
+                    context.device().release_many(&batch);
+                    state.framebuffer = None;
+                    state.depth_view = None;
+                    state.depth_texture = None;
+                    state.offscreen_color_view = None;
+                    state.offscreen_depth_view = None;
+                    let depth = context
+                        .device()
+                        .create_texture(
+                            width,
+                            height,
+                            1,
+                            state.depth_format,
+                            crate::rhi::TextureUsage::DEPTH_STENCIL_ATTACHMENT
+                                | crate::rhi::TextureUsage::TRANSFER_SRC,
+                            1,
+                        )
+                        .ok()?;
+                    let depth_view = context
+                        .device()
+                        .create_texture_view(
+                            &depth,
+                            &crate::rhi::TextureViewDesc {
+                                texture: depth.clone(),
+                                format: None,
+                                view_type: crate::rhi::TextureViewType::D2,
+                                aspects: crate::rhi::TextureAspectFlags::DEPTH,
+                                base_mip_level: 0,
+                                mip_level_count: 1,
+                                base_array_layer: 0,
+                                array_layer_count: 1,
+                            },
+                        )
+                        .ok()?;
+                    state.depth_texture = Some(depth);
+                    state.depth_view = Some(depth_view);
+                }
+                state.depth_view.clone()?
+            };
+
+            let same = state.framebuffer_extent == Some(Extent2D { width, height })
+                && state.offscreen_color_view.as_ref() == Some(&color_view)
+                && state.offscreen_depth_view.as_ref() == Some(&depth_view);
+            if same {
+                if let Some(fb) = state.framebuffer.clone() {
+                    return Some(fb);
+                }
+            }
+
+            let _format = color_res.format;
+            let rp = state.render_pass.clone();
+            let mut attachments = vec![FramebufferAttachment {
+                texture_view: color_view.clone(),
+                layer: 0,
+                mip_level: 0,
+            }];
+            if Self::render_pass_has_depth(&rp) {
+                attachments.push(FramebufferAttachment {
+                    texture_view: depth_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                });
+            }
+            let fb = match context.device().create_gpu_framebuffer(&FramebufferDesc {
+                render_pass: rp,
+                attachments,
+                width,
+                height,
+                layers: 1,
+            }) {
+                Ok(fb) => fb,
+                Err(e) => {
+                    crate::error!("geometry", "offscreen framebuffer failed: {e}");
+                    return None;
+                }
+            };
+            // Release old framebuffer if replacing (avoid leak on resize).
+            if let Some(old) = state.framebuffer.take() {
+                if state.offscreen_color_view.is_some() || state.offscreen_depth_view.is_some() {
+                    context.device().release_framebuffer(&old);
+                }
+            }
+            state.framebuffer = Some(fb.clone());
+            state.framebuffer_image = None;
+            state.framebuffer_extent = Some(Extent2D { width, height });
+            state.framebuffer_generation = None;
+            state.offscreen_color_view = Some(color_view);
+            state.offscreen_depth_view = Some(depth_view);
+            return Some(fb);
+        }
+
         // The extent is part of the cache key, not just the image index: see
         // `framebuffer_extent`. Without it, a resize that happens to reacquire
         // the same image number returns a framebuffer whose attachments are still
@@ -962,7 +1162,11 @@ impl GeometryPass {
                 Some(framebuffer)
             }
             Err(e) => {
-                crate::error!("geometry", "framebuffer for image {} failed: {e}", context.swapchain_image_index);
+                crate::error!(
+                    "geometry",
+                    "framebuffer for image {} failed: {e}",
+                    context.swapchain_image_index
+                );
                 None
             }
         }
@@ -991,8 +1195,9 @@ impl GeometryPass {
         _height: u32,
     ) {
         if let Ok(mut state) = state.lock() {
+            let pinned = framebuffer.is_some();
             state.framebuffer = framebuffer;
-            state.framebuffer_pinned = true;
+            state.framebuffer_pinned = pinned;
             state.framebuffer_image = None;
         }
     }
@@ -1003,6 +1208,50 @@ impl GeometryPass {
             state.framebuffer = None;
             state.framebuffer_pinned = false;
             state.framebuffer_image = None;
+        }
+    }
+
+    /// Configure offscreen graph-resource targets for composed rendering.
+    /// When set, resolve_target renders into named graph resources instead of swapchain.
+    pub fn set_offscreen_targets(
+        state: &SharedState,
+        color_target: Option<String>,
+        depth_target: Option<String>,
+    ) {
+        if let Ok(mut state) = state.lock() {
+            let changed = state.offscreen_color_target != color_target
+                || state.offscreen_depth_target != depth_target;
+            state.offscreen_color_target = color_target;
+            state.offscreen_depth_target = depth_target;
+            if changed {
+                state.framebuffer = None;
+                state.framebuffer_pinned = false;
+                state.framebuffer_image = None;
+                state.framebuffer_extent = None;
+                state.framebuffer_generation = None;
+                state.offscreen_color_view = None;
+                state.offscreen_depth_view = None;
+            }
+        }
+    }
+
+    /// Wire cluster buffers into the active production geometry presentation path.
+    ///
+    /// Bug #802: GeometryPass does not yet consume clusters in shaders, but this
+    /// keeps the producer->consumer plumbing explicit and symmetric with ForwardPass.
+    /// Auto-wiring from graph resources also occurs during execute.
+    pub fn set_cluster_buffers(
+        state: &SharedState,
+        lights: crate::rhi::Buffer,
+        indices: crate::rhi::Buffer,
+        counts: Option<crate::rhi::Buffer>,
+        config: crate::render::passes::cluster::ClusterConfig,
+    ) {
+        if let Ok(mut state) = state.lock() {
+            state.cluster_lights_buffer = Some(lights);
+            state.cluster_indices_buffer = Some(indices);
+            state.cluster_counts_buffer = counts;
+            state.cluster_config = config;
         }
     }
 
@@ -1080,9 +1329,7 @@ impl GeometryPass {
         let camera_up = inverse_view.transform_vector3(Vec3::Y).normalize();
         let camera_forward = inverse_view.transform_vector3(-Vec3::Z).normalize();
         let tan_half_fov = 1.0 / projection.y_axis.y.abs().max(1e-6);
-        let aspect = (projection.y_axis.y / projection.x_axis.x)
-            .abs()
-            .max(1e-6);
+        let aspect = (projection.y_axis.y / projection.x_axis.x).abs().max(1e-6);
 
         // The hull is stationary in this scene, so the wake is only a thin
         // waterline collar. A wide ring reads as a white puddle glued to the
@@ -1151,7 +1398,11 @@ impl GeometryPass {
             // Water-only fields. The ordinary geometry shader declares a
             // 112-byte struct and simply never reads past `ambient`.
             data[28..44].copy_from_slice(&item.model.to_cols_array());
-            data[44..47].copy_from_slice(&[camera_position.x, camera_position.y, camera_position.z]);
+            data[44..47].copy_from_slice(&[
+                camera_position.x,
+                camera_position.y,
+                camera_position.z,
+            ]);
             data[47] = 1.0;
             data[48..51].copy_from_slice(&[sun.x, sun.y, sun.z]);
             data[51] = 0.0;
@@ -1193,12 +1444,7 @@ impl GeometryPass {
                 camera_right.z,
                 aspect,
             ]);
-            data[100..104].copy_from_slice(&[
-                camera_up.x,
-                camera_up.y,
-                camera_up.z,
-                tan_half_fov,
-            ]);
+            data[100..104].copy_from_slice(&[camera_up.x, camera_up.y, camera_up.z, tan_half_fov]);
             data[104..108].copy_from_slice(&[
                 camera_forward.x,
                 camera_forward.y,
@@ -1262,7 +1508,7 @@ impl RenderPass for GeometryPass {
         encoder: &mut CommandEncoder,
         context: &mut RenderContext,
         scene: &mut Scene,
-        _resources: &HashMap<String, GraphResource>,
+        resources: &HashMap<String, GraphResource>,
     ) -> PassOutcome {
         // Bug №653: the pass reports what it did, so the graph can tell "was
         // called" from "contributed to the frame". Every early exit below
@@ -1284,7 +1530,30 @@ impl RenderPass for GeometryPass {
             eprintln!("[geometry] early exit: no items");
             return PassOutcome::skipped("no items");
         }
-        let Some(framebuffer) = Self::resolve_target(&mut state, context) else {
+        // Bug #802: auto-wire cluster buffers from graph resources on the active
+        // production geometry presentation path. GeometryPass does not yet consume
+        // clusters in its shaders, but holding the handles makes producer->consumer
+        // wiring real on this path; full end-to-end consumption remains residual.
+        if state.cluster_lights_buffer.is_none() || state.cluster_indices_buffer.is_none() {
+            let lights = resources
+                .get("cluster_lights")
+                .and_then(|r| r.buffer.clone());
+            let indices = resources
+                .get("clusters")
+                .or_else(|| resources.get("cluster_indices"))
+                .and_then(|r| r.buffer.clone());
+            let counts = resources
+                .get("cluster_counts")
+                .and_then(|r| r.buffer.clone());
+            if let (Some(lights), Some(indices)) = (lights, indices) {
+                state.cluster_lights_buffer = Some(lights);
+                state.cluster_indices_buffer = Some(indices);
+                if state.cluster_counts_buffer.is_none() {
+                    state.cluster_counts_buffer = counts;
+                }
+            }
+        }
+        let Some(framebuffer) = Self::resolve_target(&mut state, context, resources) else {
             eprintln!(
                 "[geometry] early exit: resolve_target failed \
                  (image_index={}, presentation_format={:?}, resolution={}x{})",
@@ -1330,28 +1599,29 @@ impl RenderPass for GeometryPass {
             eprintln!(
                 "[geometry] early exit: no drawable extent (framebuffer {fb_width}x{fb_height}, \
                  presentation {}x{}, resolution {}x{})",
-                extent.width,
-                extent.height,
-                context.resolution.width,
-                context.resolution.height
+                extent.width, extent.height, context.resolution.width, context.resolution.height
             );
             return PassOutcome::skipped("no drawable extent");
         }
 
-        
-
-        let mut commands: Vec<Command> = Vec::with_capacity(11 + state.items.len() * 3);
+        let mut commands = std::mem::take(&mut self.command_scratch);
+        commands.clear();
+        // Begin+viewport+scissor+end = 4, sky = 3 when present, per item up to 5
+        // (bind pipeline + bind sets + bind VB + bind IB + draw indexed).
+        let sky_cmds = if self.sky_pipeline.is_some() { 3 } else { 0 };
+        commands.reserve(4 + sky_cmds + state.items.len() * 5 + 1);
         // One clear value per attachment, in attachment order. A depth
         // attachment with a clear load operation but no matching clear value
         // is invalid, so the depth attachment needs one too: far plane, which
         // makes every fragment pass the `Less` test on the first frame.
         let has_depth = Self::render_pass_has_depth(&state.render_pass);
-        let mut clear_values = vec![crate::rhi::ClearValue::color(
+        let mut clear_values = Vec::with_capacity(if has_depth { 2 } else { 1 });
+        clear_values.push(crate::rhi::ClearValue::color(
             CLEAR_COLOR[0],
             CLEAR_COLOR[1],
             CLEAR_COLOR[2],
             1.0,
-        )];
+        ));
         if has_depth {
             clear_values.push(crate::rhi::ClearValue::depth_stencil(1.0, 0));
         }
@@ -1408,19 +1678,16 @@ impl RenderPass for GeometryPass {
         // `items_for_scene`, keeps one draw order for both the water-aware and
         // the plain geometry constructors. The sort is stable, so two water
         // items keep the scene's order.
-        let mut draw_order: Vec<(usize, bool)> = state
-            .items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                let is_water = item
-                    .entity_id
-                    .and_then(|id| scene.get_entity(id))
-                    .and_then(|entity| entity.get_component::<MaterialComponent>())
-                    .is_some_and(|material| material.get_water().is_some());
-                (index, is_water)
-            })
-            .collect();
+        let mut draw_order = std::mem::take(&mut state.draw_order);
+        draw_order.clear();
+        draw_order.extend(state.items.iter().enumerate().map(|(index, item)| {
+            let is_water = item
+                .entity_id
+                .and_then(|id| scene.get_entity(id))
+                .and_then(|entity| entity.get_component::<MaterialComponent>())
+                .is_some_and(|material| material.get_water().is_some());
+            (index, is_water)
+        }));
         draw_order.sort_by_key(|(_, is_water)| *is_water);
 
         // Bug №654: the descriptor set is bound **per item**, immediately
@@ -1432,7 +1699,7 @@ impl RenderPass for GeometryPass {
         // matrix is part of the MVP now, and the MVP lives in the item's own
         // uniform buffer, so the set has to change with the item.
         let mut bound_water: Option<bool> = None;
-        for (index, is_water) in draw_order {
+        for &(index, is_water) in &draw_order {
             let item = &state.items[index];
             let Some(descriptor_set) = state.descriptor_sets.get(index) else {
                 crate::error!(
@@ -1449,14 +1716,14 @@ impl RenderPass for GeometryPass {
             // the plain `create` constructors and the examples do exactly
             // that. Fall back to the geometry pipeline rather than skipping
             // the item.
-            let water = is_water && self.water_pipeline.is_some();
-            let pipeline = if water {
-                self.water_pipeline
-                    .as_ref()
-                    .expect("checked immediately above")
-                    .clone()
+            let (pipeline, water) = if is_water {
+                if let Some(water_pipeline) = self.water_pipeline.as_ref() {
+                    (water_pipeline.clone(), true)
+                } else {
+                    (state.pipeline.clone(), false)
+                }
             } else {
-                state.pipeline.clone()
+                (state.pipeline.clone(), false)
             };
             if bound_water != Some(water) {
                 commands.push(Command::BindGraphicsPipeline(pipeline.clone()));
@@ -1496,18 +1763,30 @@ impl RenderPass for GeometryPass {
                 first_instance: 0,
             });
         }
+        state.draw_order = draw_order;
 
         commands.push(Command::EndRenderPass);
 
-        for command in commands {
+        let mut record_failed = false;
+        for command in commands.drain(..) {
             // `record` reports whether the command was kept; a rejected one
             // means the encoder is not recording, which is a programming error
             // rather than something to retry.
             if !encoder.record(command) {
-                crate::error!("geometry", "a command was rejected: the encoder is not recording");
-                return PassOutcome::skipped("the encoder rejected a command");
+                crate::error!(
+                    "geometry",
+                    "a command was rejected: the encoder is not recording"
+                );
+                record_failed = true;
+                break;
             }
         }
+        if record_failed {
+            commands.clear();
+            self.command_scratch = commands;
+            return PassOutcome::skipped("the encoder rejected a command");
+        }
+        self.command_scratch = commands;
         PassOutcome::recorded()
     }
 }

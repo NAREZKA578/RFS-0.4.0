@@ -82,6 +82,8 @@ impl Fence {
     }
 
     /// Returns `true` if the fence is currently signaled.
+    // Bug №865: no RHI caller today; kept per the dead-is-not-removed policy.
+    #[allow(dead_code)]
     pub fn get_status(&self) -> RhiResult<bool> {
         Ok(self.signaled.load(Ordering::Acquire))
     }

@@ -5,19 +5,20 @@
 use crate::backend::common::{BackendResource, ReleaseKind};
 use crate::backend::vulkan::convert;
 use crate::backend::vulkan::instance::{vk_fail, DestroyableInstance};
-use crate::backend::vulkan::memory::MemoryAllocator;
+use crate::backend::vulkan::memory::{MemoryAllocator, VulkanAllocation};
 // Bug №787: the pipeline cache module, wired in — both creation sites below
 // now receive its handle instead of `vk::PipelineCache::null()`.
 use crate::backend::vulkan::pipeline_cache;
 use crate::backend::vulkan::record;
-use crate::core::{DeviceDesc, MemoryProperties, PhysicalDevice, Queue};
 use crate::command::pass::render::{Framebuffer, FramebufferDesc, RenderPass, RenderPassDesc};
-use crate::error::*;
+use crate::core::{DeviceDesc, MemoryProperties, PhysicalDevice, Queue};
 use crate::descriptor::{
     DescriptorInfo, DescriptorSet, DescriptorSetLayout, DescriptorSetLayoutDesc, DescriptorWrite,
 };
+use crate::error::*;
 use crate::pipeline::compute::{ComputePipeline, ComputePipelineDesc};
 use crate::pipeline::graphics::{GraphicsPipeline, GraphicsPipelineDesc};
+use crate::resource::TextureLayout;
 use crate::resource::{
     Buffer, BufferDesc, GpuResource, Sampler, SamplerDesc, Texture, TextureDesc, TextureView,
     TextureViewDesc,
@@ -27,7 +28,6 @@ use crate::types::{
     BufferUsage, ClearValue, Extent2D, GraphicsApi, IndexType, Offset2D, QueueFlags, Rect2D,
     SampleCount, SharingMode, Viewport,
 };
-use crate::resource::TextureLayout;
 use ash::vk;
 use ash::vk::Handle;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -150,8 +150,9 @@ pub(crate) fn create_logical_device(
 
     // SAFETY: all pointers in create_info (queue create infos, extension names, p_next chain) are valid
     // for the duration of the call; instance and physical are valid. Memory pools/allocators not used (None).
-    let device = unsafe { instance.create_device(physical, &create_info, None) }
-        .map_err(|e| RhiError::DeviceCreationError(format!("Vulkan device creation failed: {e:?}")))?;
+    let device = unsafe { instance.create_device(physical, &create_info, None) }.map_err(|e| {
+        RhiError::DeviceCreationError(format!("Vulkan device creation failed: {e:?}"))
+    })?;
 
     let queues: Vec<Queue> = requested_families
         .iter()
@@ -187,6 +188,7 @@ pub(crate) enum TrackedKind {
     Sampler,
     ShaderModule,
     DescriptorSetLayout,
+    DescriptorSet,
     DescriptorPool,
     /// Bug №277, second pass: a pipeline layout was left untracked, so it was one
     /// of the objects still leaking after every other creation site was recorded.
@@ -195,6 +197,15 @@ pub(crate) enum TrackedKind {
     Framebuffer,
     GraphicsPipeline,
     ComputePipeline,
+    /// Device-lifetime command pool. Tracked for consistent lifetime accounting
+    /// (#177/#277). Destroyed during teardown; command buffers allocated from it
+    /// are freed by the pool.
+    CommandPool,
+    /// Command buffer allocated from a tracked pool. Tracked for accounting; the
+    /// actual Vulkan object is freed when its pool is destroyed.
+    CommandBuffer,
+    Fence,
+    Semaphore,
 }
 
 impl TrackedKind {
@@ -212,11 +223,16 @@ impl TrackedKind {
             ReleaseKind::Sampler => TrackedKind::Sampler,
             ReleaseKind::ShaderModule => TrackedKind::ShaderModule,
             ReleaseKind::DescriptorSetLayout => TrackedKind::DescriptorSetLayout,
+            ReleaseKind::DescriptorSet => TrackedKind::DescriptorSet,
             ReleaseKind::DescriptorPool => TrackedKind::DescriptorPool,
             ReleaseKind::PipelineLayout => TrackedKind::PipelineLayout,
             ReleaseKind::RenderPass => TrackedKind::RenderPass,
             ReleaseKind::GraphicsPipeline => TrackedKind::GraphicsPipeline,
             ReleaseKind::ComputePipeline => TrackedKind::ComputePipeline,
+            ReleaseKind::CommandPool => TrackedKind::CommandPool,
+            ReleaseKind::CommandBuffer => TrackedKind::CommandBuffer,
+            ReleaseKind::Fence => TrackedKind::Fence,
+            ReleaseKind::Semaphore => TrackedKind::Semaphore,
         }
     }
 
@@ -230,58 +246,93 @@ impl TrackedKind {
             TrackedKind::Sampler => "sampler",
             TrackedKind::ShaderModule => "shader module",
             TrackedKind::DescriptorSetLayout => "descriptor set layout",
+            TrackedKind::DescriptorSet => "descriptor set",
             TrackedKind::DescriptorPool => "descriptor pool",
             TrackedKind::PipelineLayout => "pipeline layout",
             TrackedKind::RenderPass => "render pass",
             TrackedKind::Framebuffer => "framebuffer",
             TrackedKind::GraphicsPipeline => "graphics pipeline",
             TrackedKind::ComputePipeline => "compute pipeline",
+            TrackedKind::CommandPool => "command pool",
+            TrackedKind::CommandBuffer => "command buffer",
+            TrackedKind::Fence => "fence",
+            TrackedKind::Semaphore => "semaphore",
         }
     }
 }
 
 /// A tracked object plus the device memory backing it, if any.
 ///
-/// `mapped` is kept because freeing memory that is still mapped is a validation
-/// error: Vulkan requires `vkUnmapMemory` first, and by the time `Drop` runs
-/// there is nothing left that knows whether the allocation was mapped.
+/// Tracked Vulkan object for deterministic release.
+///
+/// For suballocated buffer/image memory, `alloc_size > 0` and the memory is
+/// freed through `MemoryAllocator` (page-based suballocator, #720). Page memory
+/// may be persistently mapped; do not `vkUnmapMemory` on it during release.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TrackedObject {
     pub kind: TrackedKind,
-    // Bug №788: written null by `new()` and never read — `memory` below is the
-    // field with a reader; vestigial from an earlier shape. Kept per the
-    // dead-is-not-removed policy.
     #[allow(dead_code)]
     pub handle: vk::DeviceMemory,
     pub object: u64,
+    /// Optional owning/related native handle, e.g. command pool for command buffers (#248).
+    pub pool: u64,
     pub memory: vk::DeviceMemory,
+    pub memory_offset: u64,
+    pub alloc_size: u64,
+    pub memory_type_index: u32,
     pub mapped: usize,
-    /// The layout the image is currently in. Bug №299.
-    ///
-    /// Only meaningful for `TrackedKind::Image`. It exists because a barrier's
-    /// `oldLayout` must be the layout the image is *actually* in, and nothing else in
-    /// the system knows that: usage flags say what an image *may* be used for, not
-    /// where it is. A texture declared `COLOR_ATTACHMENT` can equally be in
-    /// `SHADER_READ_ONLY_OPTIMAL`, and `download_texture` used to guess from the flag,
-    /// so it wrote a barrier claiming `COLOR_ATTACHMENT_OPTIMAL` for an image sitting
-    /// in `TRANSFER_SRC_OPTIMAL`. The driver reported
-    /// `VUID-vkCmdDraw-None-09600` far from the mistake, and the readback returned
-    /// nothing.
-    ///
-    /// `vk::ImageLayout::UNDEFINED` initially, which is correct: an image starts
-    /// undefined until something transitions it.
+    /// Current image layout (meaningful for `TrackedKind::Image` only).
     pub layout: vk::ImageLayout,
+    /// Backend-private slot index for generation validation. 0 = legacy/untracked slot.
+    pub slot: u32,
+    /// Generation for stale/double-release detection. 0 = legacy/raw fallback.
+    pub generation: u32,
 }
 
 impl TrackedObject {
-    fn new(kind: TrackedKind, object: u64, memory: u64, mapped: usize) -> Self {
+    fn new(kind: TrackedKind, object: u64, alloc: Option<VulkanAllocation>) -> Self {
+        let (memory, memory_offset, alloc_size, memory_type_index, mapped) = match alloc {
+            Some(a) => (
+                a.memory,
+                a.offset,
+                a.size,
+                a.memory_type_index,
+                a.mapped_ptr,
+            ),
+            None => (vk::DeviceMemory::null(), 0, 0, 0, 0),
+        };
         Self {
             kind,
             handle: vk::DeviceMemory::null(),
             object,
-            memory: vk::DeviceMemory::from_raw(memory),
+            pool: 0,
+            memory,
+            memory_offset,
+            alloc_size,
+            memory_type_index,
             mapped,
             layout: vk::ImageLayout::UNDEFINED,
+            slot: 0,
+            generation: 0,
+        }
+    }
+
+    fn with_pool(mut self, pool: u64) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    fn allocation(&self) -> Option<VulkanAllocation> {
+        if self.alloc_size == 0 {
+            None
+        } else {
+            Some(VulkanAllocation {
+                memory: self.memory,
+                offset: self.memory_offset,
+                size: self.alloc_size,
+                memory_type_index: self.memory_type_index,
+                mapped_ptr: self.mapped,
+            })
         }
     }
 }
@@ -352,17 +403,18 @@ impl VulkanLogicalDeviceResource {
         use crate::command::commands::Command;
         for command in commands {
             match command {
-                Command::PipelineBarrier { texture_barriers, .. } => {
-                    for barrier in texture_barriers {
-                        let Some(gpu) = barrier.texture.backend() else {
+                Command::PipelineBarrier(barrier) => {
+                    for tb in &barrier.texture_barriers {
+                        let Some(gpu) = tb.texture.backend() else {
                             continue;
                         };
-                        self.note_image_layout(gpu.handle, convert::texture_layout(barrier.new_layout));
+                        self.note_image_layout(gpu.handle, convert::texture_layout(tb.new_layout));
                     }
                 }
                 // The clear commands carry a view; the image is reached
                 // through it, the same way the translator reaches it.
-                Command::ClearColor { texture, .. } | Command::ClearDepthStencil { texture, .. } => {
+                Command::ClearColor { texture, .. }
+                | Command::ClearDepthStencil { texture, .. } => {
                     if let Some(gpu) = texture.texture().backend() {
                         self.note_image_layout(gpu.handle, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                     }
@@ -383,87 +435,153 @@ impl VulkanLogicalDeviceResource {
     /// refusing to create the resource would turn a bookkeeping problem into an
     /// unusable device. Leaking is the lesser failure here, which is why the
     /// error is reported and creation continues.
-    pub(crate) fn track(&self, kind: TrackedKind, object: u64, memory: u64, mapped: usize) {
+    /// Returns (slot, generation) for GpuResource plumbing; (0,0) on failure.
+    pub(crate) fn track(
+        &self,
+        kind: TrackedKind,
+        object: u64,
+        alloc: Option<VulkanAllocation>,
+    ) -> (u32, u32) {
+        self.track_with_pool(kind, object, alloc, 0)
+    }
+
+    /// Track an object with an associated owning/related native handle (#248/#277).
+    /// For command buffers, `pool` is the owning `VkCommandPool`.
+    /// Returns (slot, generation) for GpuResource plumbing; (0,0) on failure.
+    pub(crate) fn track_with_pool(
+        &self,
+        kind: TrackedKind,
+        object: u64,
+        alloc: Option<VulkanAllocation>,
+        pool: u64,
+    ) -> (u32, u32) {
+        let (slot, generation) = match self.slot_registry.lock() {
+            Ok(mut reg) => reg.allocate(),
+            Err(e) => {
+                eprintln!(
+                    "[rhi/vulkan] cannot allocate slot for {}: slot registry poisoned ({e}); \
+                     falling back to legacy untracked slot",
+                    kind.name()
+                );
+                (0, 0)
+            }
+        };
         match self.tracked.lock() {
             Ok(mut objects) => {
-                objects.push(TrackedObject::new(kind, object, memory, mapped));
+                let mut entry = TrackedObject::new(kind, object, alloc).with_pool(pool);
+                entry.slot = slot;
+                entry.generation = generation;
+                objects.push(entry);
+                (slot, generation)
             }
             Err(e) => {
-                // `rhi` has no `crate::warn!` — the logging macros live in
-                // `render` — so a backend diagnostic is an explicit print here.
+                if generation != 0 {
+                    if let Ok(mut reg) = self.slot_registry.lock() {
+                        reg.release(slot, generation);
+                    }
+                }
                 eprintln!(
                     "[rhi/vulkan] cannot track a new {}: the tracked-object list is \
                      poisoned ({e}); this object will leak",
                     kind.name()
                 );
+                (0, 0)
             }
+        }
+    }
+
+    /// Destroy a single tracked Vulkan object and its memory (#177/#277).
+    ///
+    /// SAFETY: caller must guarantee the handle was created by this device and is not in GPU use.
+    unsafe fn destroy_tracked_entry(&self, entry: &TrackedObject) {
+        let raw = entry.object;
+        match entry.kind {
+            TrackedKind::ImageView => {
+                self.device
+                    .destroy_image_view(vk::ImageView::from_raw(raw), None);
+            }
+            TrackedKind::Image => {
+                self.device.destroy_image(vk::Image::from_raw(raw), None);
+            }
+            TrackedKind::Buffer => {
+                self.device.destroy_buffer(vk::Buffer::from_raw(raw), None);
+            }
+            TrackedKind::Sampler => {
+                self.device
+                    .destroy_sampler(vk::Sampler::from_raw(raw), None);
+            }
+            TrackedKind::ShaderModule => {
+                self.device
+                    .destroy_shader_module(vk::ShaderModule::from_raw(raw), None);
+            }
+            TrackedKind::DescriptorSetLayout => {
+                self.device
+                    .destroy_descriptor_set_layout(vk::DescriptorSetLayout::from_raw(raw), None);
+            }
+            // Vulkan descriptor sets are freed when their pool is destroyed.
+            TrackedKind::DescriptorSet => {}
+            TrackedKind::DescriptorPool => {
+                self.device
+                    .destroy_descriptor_pool(vk::DescriptorPool::from_raw(raw), None);
+            }
+            TrackedKind::PipelineLayout => {
+                self.device
+                    .destroy_pipeline_layout(vk::PipelineLayout::from_raw(raw), None);
+            }
+            TrackedKind::RenderPass => {
+                self.device
+                    .destroy_render_pass(vk::RenderPass::from_raw(raw), None);
+            }
+            TrackedKind::Framebuffer => {
+                self.device
+                    .destroy_framebuffer(vk::Framebuffer::from_raw(raw), None);
+            }
+            TrackedKind::GraphicsPipeline | TrackedKind::ComputePipeline => {
+                self.device
+                    .destroy_pipeline(vk::Pipeline::from_raw(raw), None);
+            }
+            TrackedKind::CommandBuffer => {
+                // Pool-owned; freed when the command pool is destroyed.
+            }
+            TrackedKind::CommandPool => {
+                self.device
+                    .destroy_command_pool(vk::CommandPool::from_raw(raw), None);
+            }
+            TrackedKind::Fence => {
+                self.device.destroy_fence(vk::Fence::from_raw(raw), None);
+            }
+            TrackedKind::Semaphore => {
+                self.device
+                    .destroy_semaphore(vk::Semaphore::from_raw(raw), None);
+            }
+        }
+        if let Some(alloc) = entry.allocation() {
+            self.allocator.free(&alloc);
+        } else if entry.memory != vk::DeviceMemory::null() {
+            if entry.mapped != 0 {
+                self.device.unmap_memory(entry.memory);
+            }
+            self.device.free_memory(entry.memory, None);
         }
     }
 
     /// Destroy every tracked object in dependency order.
     fn destroy_tracked(&self) -> usize {
-        let Ok(objects) = self.tracked.lock() else {
-            return 0;
+        let objects = match self.tracked.lock() {
+            Ok(objects) => objects,
+            Err(e) => {
+                eprintln!(
+                    "[rhi/vulkan] cannot destroy tracked objects at teardown: tracked list poisoned ({e})"
+                );
+                return 0;
+            }
         };
         let count = objects.len();
         for kind in TEARDOWN_ORDER {
             for object in objects.iter().filter(|o| o.kind == kind) {
-                // SAFETY: TODO(verify): ensure command buffer is in a state valid for begin (recording state
-                // constraints per command pool/usage) before calling begin_command_buffer; caller must guarantee.
+                // SAFETY: device teardown after wait_idle; handles were created by this device.
                 unsafe {
-                    // Unmap before freeing: Vulkan requires it, and freeing
-                    // still-mapped memory is undefined rather than a shortcut.
-                    if object.mapped != 0 {
-                        self.device.unmap_memory(object.memory);
-                    }
-                    let raw = object.object;
-                    match kind {
-                        TrackedKind::ImageView => {
-                            self.device
-                                .destroy_image_view(vk::ImageView::from_raw(raw), None);
-                        }
-                        TrackedKind::Image => {
-                            self.device.destroy_image(vk::Image::from_raw(raw), None);
-                        }
-                        TrackedKind::Buffer => {
-                            self.device.destroy_buffer(vk::Buffer::from_raw(raw), None);
-                        }
-                        TrackedKind::Sampler => {
-                            self.device.destroy_sampler(vk::Sampler::from_raw(raw), None);
-                        }
-                        TrackedKind::ShaderModule => {
-                            self.device
-                                .destroy_shader_module(vk::ShaderModule::from_raw(raw), None);
-                        }
-                        TrackedKind::DescriptorSetLayout => {
-                            self.device
-                                .destroy_descriptor_set_layout(
-                                    vk::DescriptorSetLayout::from_raw(raw),
-                                    None,
-                                );
-                        }
-                        TrackedKind::DescriptorPool => {
-                            self.device
-                                .destroy_descriptor_pool(vk::DescriptorPool::from_raw(raw), None);
-                        }
-                        TrackedKind::PipelineLayout => {
-                            self.device
-                                .destroy_pipeline_layout(vk::PipelineLayout::from_raw(raw), None);
-                        }
-                        TrackedKind::RenderPass => {
-                            self.device.destroy_render_pass(vk::RenderPass::from_raw(raw), None);
-                        }
-                        TrackedKind::Framebuffer => {
-                            self.device
-                                .destroy_framebuffer(vk::Framebuffer::from_raw(raw), None);
-                        }
-                        TrackedKind::GraphicsPipeline | TrackedKind::ComputePipeline => {
-                            self.device.destroy_pipeline(vk::Pipeline::from_raw(raw), None);
-                        }
-                    }
-                    if object.memory != vk::DeviceMemory::null() {
-                        self.device.free_memory(object.memory, None);
-                    }
+                    self.destroy_tracked_entry(object);
                 }
             }
         }
@@ -491,9 +609,10 @@ impl VulkanLogicalDeviceResource {
 /// 5. Samplers and image views — views reference their image.
 /// 6. Shader modules.
 /// 7. Images and buffers last, each followed by its own device memory.
-const TEARDOWN_ORDER: [TrackedKind; 12] = [
+const TEARDOWN_ORDER: [TrackedKind; 17] = [
     TrackedKind::GraphicsPipeline,
     TrackedKind::ComputePipeline,
+    TrackedKind::DescriptorSet,
     TrackedKind::DescriptorPool,
     TrackedKind::DescriptorSetLayout,
     TrackedKind::Framebuffer,
@@ -509,13 +628,21 @@ const TEARDOWN_ORDER: [TrackedKind; 12] = [
     // which reported VUID-vkDestroyDevice-device-05137 on exit. It only showed up
     // at process exit, so no windowed run could see it.
     //
-    // Last because buffers depend on nothing else here and nothing depends on
-    // them. The position within the tail is not critical; the presence is.
+    // Last among RHI resources because buffers depend on nothing else here and
+    // nothing depends on them. The position within the tail is not critical; the
+    // presence is.
     //
     // `teardown_order_covers_every_tracked_kind` exists so this cannot recur by
     // omission: adding a kind to `TrackedKind` without adding it here fails that
     // test rather than silently leaking.
     TrackedKind::Buffer,
+    // Device-lifetime sync/command objects (#177/#277). Destroy after RHI
+    // resources; idle has already been waited. Command buffers are pool-owned
+    // and are skipped in destroy_tracked.
+    TrackedKind::CommandBuffer,
+    TrackedKind::CommandPool,
+    TrackedKind::Fence,
+    TrackedKind::Semaphore,
 ];
 
 /// Every kind the backend can track, for the coverage test below.
@@ -528,19 +655,24 @@ const TEARDOWN_ORDER: [TrackedKind; 12] = [
 /// coverage test), so it is compiled for tests only instead of warning as dead
 /// in every non-test build.
 #[cfg(test)]
-const ALL_TRACKED_KINDS: [TrackedKind; 12] = [
+const ALL_TRACKED_KINDS: [TrackedKind; 17] = [
     TrackedKind::ImageView,
     TrackedKind::Image,
     TrackedKind::Buffer,
     TrackedKind::Sampler,
     TrackedKind::ShaderModule,
     TrackedKind::DescriptorSetLayout,
+    TrackedKind::DescriptorSet,
     TrackedKind::DescriptorPool,
     TrackedKind::PipelineLayout,
     TrackedKind::RenderPass,
     TrackedKind::Framebuffer,
     TrackedKind::GraphicsPipeline,
     TrackedKind::ComputePipeline,
+    TrackedKind::CommandPool,
+    TrackedKind::CommandBuffer,
+    TrackedKind::Fence,
+    TrackedKind::Semaphore,
 ];
 
 /// Bug №284: a tracked kind missing from the teardown order is a silent leak.
@@ -548,6 +680,128 @@ const ALL_TRACKED_KINDS: [TrackedKind; 12] = [
 /// It fails only when the device is destroyed, which no test that renders a frame
 /// can observe — so the invariant is asserted directly instead. Without this, the
 /// omission I made went unnoticed through a full round of leak work.
+/// Reusable staging buffer for upload/download paths (#834/#805).
+///
+/// One-shot staging used to create and destroy a vkBuffer + suballocation on
+/// every upload/download. These buffers are reused across calls; they are
+/// returned to the pool after the synchronous submit completes.
+struct PooledStagingBuffer {
+    buffer: vk::Buffer,
+    alloc: VulkanAllocation,
+    /// Actual Vulkan buffer size (size-class rounded).
+    buffer_size: u64,
+    /// Monotonic epoch for LRU aging/pressure trim (#834).
+    last_used_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)] // fields read by diagnostics/tests; accessor is also dead_code-allowed
+pub(crate) struct StagingPoolStats {
+    pub creates: u64,
+    pub reuses: u64,
+    pub returns: u64,
+    pub drops: u64,
+    /// Subset of `drops`: buffers evicted by aging/pressure trim (#834).
+    pub evictions: u64,
+    pub pooled_buffers: usize,
+    pub pooled_bytes: u64,
+}
+
+/// RAII guard for one-shot staging buffers (#277).
+///
+/// Upload/download paths create staging, submit, then destroy it. An early
+/// `?` or panic between create and destroy leaks the VkBuffer and its
+/// allocation until device teardown. The guard destroys on drop unless
+/// explicitly released.
+struct StagingBufferGuard<'a> {
+    device: &'a VulkanLogicalDeviceResource,
+    buffer: vk::Buffer,
+    alloc: VulkanAllocation,
+    size: u64,
+    armed: bool,
+}
+
+impl Drop for StagingBufferGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.device
+                .destroy_staging_buffer(self.buffer, self.alloc, self.size);
+        }
+    }
+}
+
+/// Backend-private generational slot registry for Vulkan resource handles.
+///
+/// Slice 1 of lifecycle/ownership redesign (#177/#248/#277): detect stale/double
+/// release of tracked resources. Generation 0 is reserved for legacy/raw handles
+/// (adopted or not-yet-migrated paths) and is never validated by this registry.
+#[derive(Debug, Default)]
+struct SlotRegistry {
+    /// Slot 0 is reserved (legacy sentinel). Real slots start at 1.
+    slots: Vec<u32>,
+    free: Vec<u32>,
+}
+
+impl SlotRegistry {
+    fn new() -> Self {
+        Self {
+            slots: vec![0], // slot 0 reserved
+            free: Vec::new(),
+        }
+    }
+
+    /// Allocate a slot, returning (slot, generation). Generation is always >= 1.
+    fn allocate(&mut self) -> (u32, u32) {
+        if let Some(slot) = self.free.pop() {
+            let gen = self.slots[slot as usize].max(1);
+            (slot, gen)
+        } else {
+            let slot = self.slots.len() as u32;
+            self.slots.push(1);
+            (slot, 1)
+        }
+    }
+
+    /// Validate and retire a slot. Returns true if the slot/generation is live.
+    /// Generation 0 is treated as legacy/raw fallback (no registry validation).
+    fn release(&mut self, slot: u32, generation: u32) -> bool {
+        if generation == 0 || slot == 0 {
+            return true; // legacy/raw fallback
+        }
+        let Some(current) = self.slots.get_mut(slot as usize) else {
+            return false;
+        };
+        if *current != generation {
+            return false;
+        }
+        // Bump generation, keep it non-zero and avoid u32 wrap to 0.
+        let next = current.wrapping_add(1);
+        *current = if next == 0 { 1 } else { next };
+        self.free.push(slot);
+        true
+    }
+
+    #[cfg(test)]
+    fn is_alive(&self, slot: u32, generation: u32) -> bool {
+        if generation == 0 || slot == 0 {
+            return false;
+        }
+        self.slots.get(slot as usize).copied() == Some(generation)
+    }
+}
+
+const MAX_POOLED_STAGING_BUFFERS: usize = 8;
+const MAX_POOLED_STAGING_BYTES: u64 = 64 * 1024 * 1024;
+const STAGING_SIZE_CLASS_MIN: u64 = 4096;
+
+fn staging_size_class(size: u64) -> u64 {
+    let s = size.max(STAGING_SIZE_CLASS_MIN);
+    // Defensive: `next_power_of_two()` panics when the next power of two is not
+    // representable. Staging sizes should never be that large, but a corrupted or
+    // hostile value must not panic the device path (#834/#805 hardening).
+    s.checked_next_power_of_two().unwrap_or(s)
+}
+
 /// How many frames may be recorded before the CPU has to wait for the GPU.
 ///
 /// Bug №282: there was no such number — one command buffer and one fence meant
@@ -568,47 +822,54 @@ pub(crate) struct VulkanLogicalDeviceResource {
     /// `PhysicalDevice` report carries no native handle, so it would otherwise
     /// be unreachable by the time presentation is set up.
     physical_device: vk::PhysicalDevice,
-command_pool: vk::CommandPool,
-        /// One command buffer per frame slot. Bug №282: this was a single buffer,
-        /// which forced the submit path to block until the GPU finished before the
-        /// CPU could reuse it, and therefore capped the whole renderer at one
-        /// frame in flight.
-        command_buffers: Vec<vk::CommandBuffer>,
-        /// The semaphore `vkQueuePresentKHR` waits on — **one per swapchain
-        /// image**, not one per frame slot.
-        ///
-        /// Bug: it was one per frame slot, and a slot comes round again after
-        /// `FRAMES_IN_FLIGHT` frames, while the present that consumed the
-        /// semaphore may still be pending. Re-signalling it then is
-        /// `VUID-vkQueueSubmit-pSignalSemaphores-00067` — "may still be in use
-        /// by VkSwapchainKHR" — and the frame it invalidates is a frame whose
-        /// image is shown before the rendering that produced it.
-        ///
-        /// One per *image* is the arrangement that cannot have that problem: an
-        /// image is only handed out again by `vkAcquireNextImageKHR` after its
-        /// present completed, so the semaphore belonging to that image is free
-        /// by then. The slot-based scheme had no such guarantee: the slot and
-        /// the image were unrelated.
-        ///
-        /// The pool only grows, and nothing is ever destroyed before the
-        /// device goes away. A semaphore that a pending present of a retired
-        /// chain still holds must not be destroyed, and a chain can be replaced
-        /// at any moment by a resize.
-        pub render_finished: std::sync::Mutex<Vec<vk::Semaphore>>,
-        /// The swapchain image the frame being recorded will be presented into.
-        ///
-        /// Set by the renderer right after the acquire and before the graph
-        /// records, because only the renderer knows which image was acquired.
-        present_image: std::sync::atomic::AtomicU32,
-        /// The swapchain image the most recent submit signalled for.
-        ///
-        /// The present asks for the semaphore immediately after the submit that
-        /// signals it, so the submit has to record which image it used.
-        last_present_image: std::sync::atomic::AtomicU32,
-        /// Signalled by `vkAcquireNextImageKHR`, waited by the submit that first
-        /// touches the image. One per slot, for the same reason as above: a
-        /// semaphore cannot be re-signalled while a previous wait is pending.
-        pub image_acquired: Vec<vk::Semaphore>,
+    // #248: backend-owned native Vulkan objects. Public RHI CommandPool/CommandBuffer
+    // types remain logical overlays and do not expose these handles. Internally,
+    // command buffers are tracked with their owning pool handle for association
+    // (see TrackedObject.pool); full logical-to-native 1:1 association would still
+    // require a public RHI/API design change.
+    #[allow(dead_code)]
+    // tracked/destroyed via TrackedKind; field kept for handle ownership clarity
+    command_pool: vk::CommandPool,
+    /// One command buffer per frame slot. Bug №282: this was a single buffer,
+    /// which forced the submit path to block until the GPU finished before the
+    /// CPU could reuse it, and therefore capped the whole renderer at one
+    /// frame in flight.
+    command_buffers: Vec<vk::CommandBuffer>,
+    /// The semaphore `vkQueuePresentKHR` waits on — **one per swapchain
+    /// image**, not one per frame slot.
+    ///
+    /// Bug: it was one per frame slot, and a slot comes round again after
+    /// `FRAMES_IN_FLIGHT` frames, while the present that consumed the
+    /// semaphore may still be pending. Re-signalling it then is
+    /// `VUID-vkQueueSubmit-pSignalSemaphores-00067` — "may still be in use
+    /// by VkSwapchainKHR" — and the frame it invalidates is a frame whose
+    /// image is shown before the rendering that produced it.
+    ///
+    /// One per *image* is the arrangement that cannot have that problem: an
+    /// image is only handed out again by `vkAcquireNextImageKHR` after its
+    /// present completed, so the semaphore belonging to that image is free
+    /// by then. The slot-based scheme had no such guarantee: the slot and
+    /// the image were unrelated.
+    ///
+    /// The pool only grows, and nothing is ever destroyed before the
+    /// device goes away. A semaphore that a pending present of a retired
+    /// chain still holds must not be destroyed, and a chain can be replaced
+    /// at any moment by a resize.
+    pub render_finished: std::sync::Mutex<Vec<vk::Semaphore>>,
+    /// The swapchain image the frame being recorded will be presented into.
+    ///
+    /// Set by the renderer right after the acquire and before the graph
+    /// records, because only the renderer knows which image was acquired.
+    present_image: std::sync::atomic::AtomicU32,
+    /// The swapchain image the most recent submit signalled for.
+    ///
+    /// The present asks for the semaphore immediately after the submit that
+    /// signals it, so the submit has to record which image it used.
+    last_present_image: std::sync::atomic::AtomicU32,
+    /// Signalled by `vkAcquireNextImageKHR`, waited by the submit that first
+    /// touches the image. One per slot, for the same reason as above: a
+    /// semaphore cannot be re-signalled while a previous wait is pending.
+    pub image_acquired: Vec<vk::Semaphore>,
     /// Set by the renderer before the graph records, consumed by the next submit.
     ///
     /// Bug №282: only the submit that feeds a swapchain image may signal
@@ -633,66 +894,68 @@ command_pool: vk::CommandPool,
     /// references it is alive, and creation order is a reasonable proxy for
     /// dependency order.
     tracked: std::sync::Mutex<Vec<TrackedObject>>,
-/// Bug №177: guards `command_pool` and the per-slot command buffers for the
-      /// whole record-and-submit window. See `submit_recorded`.
-      submit_lock: std::sync::Mutex<()>,
-      /// Whether the poisoning of the submit lock has already been reported.
-      ///
-      /// Bug №662: a poisoned mutex means the previous holder panicked, and the
-      /// submit lock covers the whole record-and-submit window — so that panic
-      /// happened in the middle of recording, which is exactly the place where
-      /// the device could be left in an undefined state. The work continues
-      /// anyway (a renderer that stops drawing is a renderer with a black
-      /// screen), but the fact is reported once: "everything is fine" and "we
-      /// survived a panic" look identical from outside, and only one of them is
-      /// true. The report is once, because on every frame after it the log
-      /// would say the same thing again and drown everything else.
-      submit_lock_poison_reported: std::sync::atomic::AtomicBool,
-      /// One fence per frame slot, created once with the device and reset on reuse.
-      ///
-      /// Bug №282. These used to be a single fence waited on with `u64::MAX` at the
-      /// end of every submit, which is what made one frame in flight the only legal
-      /// arrangement. The CPU still has to wait on one before reusing its slot —
-      /// that wait is the correct place to block, and it no longer blocks the
-      /// frame being recorded right now, only the one from `FRAMES_IN_FLIGHT`
-      /// submissions ago.
-      submit_fences: Vec<vk::Fence>,
-      /// The slot the next frame will use.
-      ///
-      /// Atomic because it is read from two places: the submit path under the
-      /// lock, and `image_acquired_semaphore`, which is called by `acquire` before
-      /// the submit happens. Relaxed is enough and sufficient: it is a counter
-      /// choosing among resources this thread owns, not synchronising anything.
-      next_frame: std::sync::atomic::AtomicUsize,
-      /// The slot the most recent submit used.
-      ///
-      /// Bug №282: `present` asks for the render-finished semaphore immediately
-      /// after the submit that signals it. Recomputing the slot from `next_frame`
-      /// at that point would return the *next* frame's semaphore, and the present
-      /// would wait on a semaphore nothing has signalled.
-      last_submitted_slot: std::sync::atomic::AtomicUsize,
-      /// Whether the frame currently on screen was actually submitted.
-      ///
-      /// Bug №649: `render_finished_semaphore` used to return the semaphore of
-      /// the last submit *ever*, which is the wrong answer whenever the current
-      /// frame submitted nothing — the graph recorded no commands, or the submit
-      /// failed. Then the present waited on a semaphore that had already been
-      /// consumed by the previous present, or on one nothing had ever signalled,
-      /// and the chain stalled.
-      ///
-      /// The arming flag cannot answer this on its own: it is cleared both by a
-      /// submit and by a cancel, and "cancelled" and "submitted" need opposite
-      /// answers.
-      frame_submitted: std::sync::atomic::AtomicBool,
-      /// Whether `samplerAnisotropy` is enabled on this device.
-      ///
-      /// A sampler that asks for anisotropy on a device without the feature is
-      /// `VUID-VkSamplerCreateInfo-anisotropyEnable-01070`, so the sampler
-      /// creation has to know. The feature is the caller's choice and is off
-      /// unless asked for, which means a sampler asking for anisotropy is
-      /// clamped rather than refused — the sampler is legal, it just samples
-      /// once.
-      sampler_anisotropy: bool,
+    /// Backend-private slot registry for generation-validated release (#177/#248/#277 slice 1).
+    slot_registry: std::sync::Mutex<SlotRegistry>,
+    /// Bug №177: guards `command_pool` and the per-slot command buffers for the
+    /// whole record-and-submit window. See `submit_recorded`.
+    submit_lock: std::sync::Mutex<()>,
+    /// Whether the poisoning of the submit lock has already been reported.
+    ///
+    /// Bug №662: a poisoned mutex means the previous holder panicked, and the
+    /// submit lock covers the whole record-and-submit window — so that panic
+    /// happened in the middle of recording, which is exactly the place where
+    /// the device could be left in an undefined state. The work continues
+    /// anyway (a renderer that stops drawing is a renderer with a black
+    /// screen), but the fact is reported once: "everything is fine" and "we
+    /// survived a panic" look identical from outside, and only one of them is
+    /// true. The report is once, because on every frame after it the log
+    /// would say the same thing again and drown everything else.
+    submit_lock_poison_reported: std::sync::atomic::AtomicBool,
+    /// One fence per frame slot, created once with the device and reset on reuse.
+    ///
+    /// Bug №282. These used to be a single fence waited on with `u64::MAX` at the
+    /// end of every submit, which is what made one frame in flight the only legal
+    /// arrangement. The CPU still has to wait on one before reusing its slot —
+    /// that wait is the correct place to block, and it no longer blocks the
+    /// frame being recorded right now, only the one from `FRAMES_IN_FLIGHT`
+    /// submissions ago.
+    submit_fences: Vec<vk::Fence>,
+    /// The slot the next frame will use.
+    ///
+    /// Atomic because it is read from two places: the submit path under the
+    /// lock, and `image_acquired_semaphore`, which is called by `acquire` before
+    /// the submit happens. Relaxed is enough and sufficient: it is a counter
+    /// choosing among resources this thread owns, not synchronising anything.
+    next_frame: std::sync::atomic::AtomicUsize,
+    /// The slot the most recent submit used.
+    ///
+    /// Bug №282: `present` asks for the render-finished semaphore immediately
+    /// after the submit that signals it. Recomputing the slot from `next_frame`
+    /// at that point would return the *next* frame's semaphore, and the present
+    /// would wait on a semaphore nothing has signalled.
+    last_submitted_slot: std::sync::atomic::AtomicUsize,
+    /// Whether the frame currently on screen was actually submitted.
+    ///
+    /// Bug №649: `render_finished_semaphore` used to return the semaphore of
+    /// the last submit *ever*, which is the wrong answer whenever the current
+    /// frame submitted nothing — the graph recorded no commands, or the submit
+    /// failed. Then the present waited on a semaphore that had already been
+    /// consumed by the previous present, or on one nothing had ever signalled,
+    /// and the chain stalled.
+    ///
+    /// The arming flag cannot answer this on its own: it is cleared both by a
+    /// submit and by a cancel, and "cancelled" and "submitted" need opposite
+    /// answers.
+    frame_submitted: std::sync::atomic::AtomicBool,
+    /// Whether `samplerAnisotropy` is enabled on this device.
+    ///
+    /// A sampler that asks for anisotropy on a device without the feature is
+    /// `VUID-VkSamplerCreateInfo-anisotropyEnable-01070`, so the sampler
+    /// creation has to know. The feature is the caller's choice and is off
+    /// unless asked for, which means a sampler asking for anisotropy is
+    /// clamped rather than refused — the sampler is legal, it just samples
+    /// once.
+    sampler_anisotropy: bool,
     /// Keeps the owning `VkInstance` alive for as long as this device lives.
     instance_guard: Arc<DestroyableInstance>,
     /// The driver-level pipeline cache every pipeline creation call shares.
@@ -706,6 +969,15 @@ command_pool: vk::CommandPool,
     /// `vkDestroyDevice`, which is use after destroy. `take()` in `Drop`
     /// handles it; `None` is unreachable while creation code can run.
     pipeline_cache: Option<pipeline_cache::PipelineCache>,
+    /// Reusable staging buffers (#834/#805). Synchronous one-shot upload/download
+    /// paths return buffers here instead of create/destroy per call.
+    staging_pool: std::sync::Mutex<Vec<PooledStagingBuffer>>,
+    staging_epoch: std::sync::atomic::AtomicU64,
+    staging_creates: std::sync::atomic::AtomicU64,
+    staging_reuses: std::sync::atomic::AtomicU64,
+    staging_returns: std::sync::atomic::AtomicU64,
+    staging_drops: std::sync::atomic::AtomicU64,
+    staging_evictions: std::sync::atomic::AtomicU64,
 }
 
 impl VulkanLogicalDeviceResource {
@@ -717,29 +989,49 @@ impl VulkanLogicalDeviceResource {
         sampler_anisotropy: bool,
         instance_guard: Arc<DestroyableInstance>,
     ) -> RhiResult<Self> {
-        let allocator = MemoryAllocator::new(device.clone(), memory);
-        // Bug №787: the driver-level cache shared by every pipeline creation
-        // call. Created with the device, handed to `create_graphics_pipelines`
-        // and `create_compute_pipelines`, destroyed first in `Drop`.
-        // SAFETY: device is a valid logical device (freshly created above).
-        let pipeline_cache = Some(pipeline_cache::PipelineCache::new(device.clone())?);
+        // SAFETY: device/instance/physical_device are valid here.
+        let dev_props = unsafe {
+            instance_guard
+                .instance
+                .get_physical_device_properties(physical_device)
+        };
+        let allocator = MemoryAllocator::new(
+            device.clone(),
+            memory,
+            dev_props.limits.non_coherent_atom_size,
+        );
+        // Bug №787/#790: the driver-level cache shared by every pipeline creation
+        // call. Created with the device (seeded from a per-user on-disk blob when
+        // available), handed to `create_graphics_pipelines` and
+        // `create_compute_pipelines`, saved atomically and destroyed in `Drop`.
+        // SAFETY: device/instance/physical_device are valid here.
+        let cache_props = dev_props;
+        let cache_path = pipeline_cache::PipelineCache::default_persist_path(&cache_props);
+        let cache_initial = cache_path
+            .as_deref()
+            .and_then(|path| pipeline_cache::PipelineCache::load_initial_data(path, &cache_props));
+        let pipeline_cache = Some(pipeline_cache::PipelineCache::new_with_persistence(
+            device.clone(),
+            cache_initial.as_deref(),
+            cache_path,
+        )?);
         // SAFETY: device is valid; queue_family_index is a valid family for this device; index 0 is valid
         // as created by this device.
         let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
-let allocate_info = vk::CommandPoolCreateInfo {
-              queue_family_index,
-              // Bug №282: required now that buffers are reset individually. The
-              // submit path used to call `vkResetCommandPool`, which resets every
-              // buffer at once and needs no flag — but it cannot be used with a
-              // ring, because it would invalidate the command buffers belonging to
-              // the other frames still in flight.
-              //
-              // Resetting a single buffer without this flag is
-              // VUID-vkResetCommandBuffer-commandBuffer-00046, which the validator
-              // reported once the reset moved from pool to buffer.
-              flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
-              ..Default::default()
-          };
+        let allocate_info = vk::CommandPoolCreateInfo {
+            queue_family_index,
+            // Bug №282: required now that buffers are reset individually. The
+            // submit path used to call `vkResetCommandPool`, which resets every
+            // buffer at once and needs no flag — but it cannot be used with a
+            // ring, because it would invalidate the command buffers belonging to
+            // the other frames still in flight.
+            //
+            // Resetting a single buffer without this flag is
+            // VUID-vkResetCommandBuffer-commandBuffer-00046, which the validator
+            // reported once the reset moved from pool to buffer.
+            flags: vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
+            ..Default::default()
+        };
         // Both of these used to fall back to a null handle, so a device whose
         // pool or buffer could not be created still came up "successfully" and
         // then failed on every submit with an error that pointed at the wrong
@@ -800,17 +1092,29 @@ let allocate_info = vk::CommandPoolCreateInfo {
             // slot has no image to present and nothing to wait for.
             if slot < FRAMES_IN_FLIGHT {
                 // SAFETY: device valid.
-                let finished = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
-                    .map_err(|e| vk_fail(e, format!("create render-finished semaphore for slot {slot}")))?;
+                let finished =
+                    unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                        .map_err(|e| {
+                        vk_fail(
+                            e,
+                            format!("create render-finished semaphore for slot {slot}"),
+                        )
+                    })?;
                 // SAFETY: device valid.
-                let acquired = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
-                    .map_err(|e| vk_fail(e, format!("create image-acquired semaphore for slot {slot}")))?;
+                let acquired =
+                    unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+                        .map_err(|e| {
+                        vk_fail(
+                            e,
+                            format!("create image-acquired semaphore for slot {slot}"),
+                        )
+                    })?;
                 render_finished.push(finished);
                 image_acquired.push(acquired);
             }
         }
 
-        Ok(Self {
+        let resource = Self {
             device,
             render_finished: std::sync::Mutex::new(render_finished),
             present_image: std::sync::atomic::AtomicU32::new(0),
@@ -818,6 +1122,7 @@ let allocate_info = vk::CommandPoolCreateInfo {
             image_acquired,
             presentation_signal_armed: std::sync::atomic::AtomicBool::new(false),
             tracked: std::sync::Mutex::new(Vec::new()),
+            slot_registry: std::sync::Mutex::new(SlotRegistry::new()),
             allocator,
             queue_family_index,
             queue,
@@ -838,7 +1143,38 @@ let allocate_info = vk::CommandPoolCreateInfo {
             sampler_anisotropy,
             instance_guard,
             pipeline_cache,
-        })
+            staging_pool: std::sync::Mutex::new(Vec::new()),
+            staging_epoch: std::sync::atomic::AtomicU64::new(0),
+            staging_creates: std::sync::atomic::AtomicU64::new(0),
+            staging_reuses: std::sync::atomic::AtomicU64::new(0),
+            staging_returns: std::sync::atomic::AtomicU64::new(0),
+            staging_drops: std::sync::atomic::AtomicU64::new(0),
+            staging_evictions: std::sync::atomic::AtomicU64::new(0),
+        };
+        // #177/#277/#248: track device-lifetime command/sync objects for consistent
+        // lifetime accounting. Command buffers are pool-owned (freed with pool);
+        // tracking them records their existence and owning pool association.
+        resource.track(TrackedKind::CommandPool, command_pool.as_raw(), None);
+        for &cb in &resource.command_buffers {
+            resource.track_with_pool(
+                TrackedKind::CommandBuffer,
+                cb.as_raw(),
+                None,
+                command_pool.as_raw(),
+            );
+        }
+        for &fence in &resource.submit_fences {
+            resource.track(TrackedKind::Fence, fence.as_raw(), None);
+        }
+        if let Ok(pool) = resource.render_finished.lock() {
+            for &sem in pool.iter() {
+                resource.track(TrackedKind::Semaphore, sem.as_raw(), None);
+            }
+        }
+        for &sem in &resource.image_acquired {
+            resource.track(TrackedKind::Semaphore, sem.as_raw(), None);
+        }
+        Ok(resource)
     }
 
     /// The pipeline cache handle every pipeline creation call shares.
@@ -870,101 +1206,98 @@ let allocate_info = vk::CommandPoolCreateInfo {
     /// in flight today makes this unobservable, which is exactly why it was
     /// worth fixing now rather than after the race reports itself as visual
     /// corruption nobody can reproduce.
-/// Submit one-shot work: an upload, a copy, a readback, a legacy direct draw.
-///
-/// Bug #643: this path must not touch the presentation signal.
-///
-/// It used to swap `presentation_signal_armed` and take the *frame* slot's
-/// semaphores — `image_acquired[frame_slot]` to wait on and
-/// `render_finished[frame_slot]` to signal — while submitting into the
-/// reserved one-shot slot, which is a different slot entirely
-/// (`advances_frame = false`, so the slot is chosen further down).
-///
-/// A one-shot submit between the arm and the frame's submit therefore
-/// consumed the presentation engine's handover signal, so the frame's submit
-/// waited on nothing; it raised the semaphore the present waits on, so the
-/// frame was shown on a signal from an upload rather than from the rendering;
-/// and it cleared the flag, so the frame's submit signalled nothing at all.
-/// The frame could be drawn into an image the compositor had not handed over,
-/// and shown half-drawn.
-///
-/// The frame path is `submit_frame`, and it is the only one that may read the
-/// arming flag. One-shot work has no presentation of its own, so it waits on
-/// nothing and signals nothing.
-fn submit_one_shot(
-          &self,
-          record: impl FnOnce(vk::CommandBuffer) -> RhiResult<()>,
-) -> RhiResult<()> {
-          let (wait, signal) = submit_semaphores(
-              SubmitKind::OneShot,
-              0,
-              &self.image_acquired,
-              None,
-          );
-          let waits: &[vk::Semaphore] = match &wait {
-              Some(semaphore) => std::slice::from_ref(semaphore),
-              None => &[],
-          };
-          let signal = signal.unwrap_or_else(vk::Semaphore::null);
-          self.submit_recorded_signalling(record, waits, signal, true, false)
-}
+    /// Submit one-shot work: an upload, a copy, a readback, a legacy direct draw.
+    ///
+    /// Bug #643: this path must not touch the presentation signal.
+    ///
+    /// It used to swap `presentation_signal_armed` and take the *frame* slot's
+    /// semaphores — `image_acquired[frame_slot]` to wait on and
+    /// `render_finished[frame_slot]` to signal — while submitting into the
+    /// reserved one-shot slot, which is a different slot entirely
+    /// (`advances_frame = false`, so the slot is chosen further down).
+    ///
+    /// A one-shot submit between the arm and the frame's submit therefore
+    /// consumed the presentation engine's handover signal, so the frame's submit
+    /// waited on nothing; it raised the semaphore the present waits on, so the
+    /// frame was shown on a signal from an upload rather than from the rendering;
+    /// and it cleared the flag, so the frame's submit signalled nothing at all.
+    /// The frame could be drawn into an image the compositor had not handed over,
+    /// and shown half-drawn.
+    ///
+    /// The frame path is `submit_frame`, and it is the only one that may read the
+    /// arming flag. One-shot work has no presentation of its own, so it waits on
+    /// nothing and signals nothing.
+    fn submit_one_shot(
+        &self,
+        record: impl FnOnce(vk::CommandBuffer) -> RhiResult<()>,
+    ) -> RhiResult<()> {
+        let (wait, signal) = submit_semaphores(SubmitKind::OneShot, 0, &self.image_acquired, None);
+        let waits: &[vk::Semaphore] = match &wait {
+            Some(semaphore) => std::slice::from_ref(semaphore),
+            None => &[],
+        };
+        let signal = signal.unwrap_or_else(vk::Semaphore::null);
+        self.submit_recorded_signalling(record, waits, signal, true, false)
+    }
 
-      /// Submit the recorded frame without waiting for the GPU.
-      ///
-      /// Bug №282: the only caller that must not block. Everything else on this
-      /// path — uploads, copies, staging helpers — reads its result on return.
-      fn submit_frame(&self, record: impl FnOnce(vk::CommandBuffer) -> RhiResult<()>) -> RhiResult<()> {
-          use std::sync::atomic::Ordering;
-          // `swap` rather than `load`: the flag belongs to exactly one submit, and a
-          // `load` would let two consecutive submits both signal the same
-          // semaphore, which Vulkan forbids (a semaphore may only be signalled once
-          // per wait).
-          //
-          // Bug №282: the semaphore is now chosen per slot, because one shared
-          // semaphore cannot serve two frames — re-signalling it while the previous
-          // present is still waiting is VUID-vkQueueSubmit-pSignalSemaphores-00067.
-          let armed = self
-              .presentation_signal_armed
-              .swap(false, Ordering::AcqRel);
-          let slot = self.next_frame.load(Ordering::Relaxed) % FRAMES_IN_FLIGHT;
-          // The present waits on the semaphore of the *image* this frame
-          // renders into, not of the frame slot.
-          //
-          // A frame slot comes round again after `FRAMES_IN_FLIGHT` frames,
-          // while the present that consumed its semaphore may still be
-          // pending — and re-signalling a semaphore the swapchain still holds
-          // is VUID-vkQueueSubmit-pSignalSemaphores-00067. A swapchain image
-          // does not have that problem: it is handed out again only after its
-          // present completed.
-          let image = self.present_image.load(Ordering::Acquire) as usize;
-          // An unarmed frame is not going to the swapchain — an offscreen frame,
-          // or a frame whose presentation was cancelled — so it takes no
-          // semaphore either.
-          let (wait, signal) = if armed {
-              submit_semaphores(
-                  SubmitKind::Frame,
-                  slot,
-                  &self.image_acquired,
-                  self.render_finished_for(image),
-              )
-          } else {
-              (None, None)
-          };
-          let waits: &[vk::Semaphore] = match &wait {
-              Some(semaphore) => std::slice::from_ref(semaphore),
-              None => &[],
-          };
-          let signal = signal.unwrap_or_else(vk::Semaphore::null);
-          let result = self.submit_recorded_signalling(record, waits, signal, false, true);
-          // The present asks for the semaphore right after this submit, so the
-          // submit has to record which image it signalled for. Only on success:
-          // a failed submit signals nothing, and a present waiting on that
-          // semaphore would wait forever.
-          if result.is_ok() && armed {
-              self.last_present_image.store(image as u32, Ordering::Release);
-          }
-          result
-      }
+    /// Submit the recorded frame without waiting for the GPU.
+    ///
+    /// Bug №282: the only caller that must not block. Everything else on this
+    /// path — uploads, copies, staging helpers — reads its result on return.
+    fn submit_frame(
+        &self,
+        record: impl FnOnce(vk::CommandBuffer) -> RhiResult<()>,
+    ) -> RhiResult<()> {
+        use std::sync::atomic::Ordering;
+        // `swap` rather than `load`: the flag belongs to exactly one submit, and a
+        // `load` would let two consecutive submits both signal the same
+        // semaphore, which Vulkan forbids (a semaphore may only be signalled once
+        // per wait).
+        //
+        // Bug №282: the semaphore is now chosen per slot, because one shared
+        // semaphore cannot serve two frames — re-signalling it while the previous
+        // present is still waiting is VUID-vkQueueSubmit-pSignalSemaphores-00067.
+        let armed = self.presentation_signal_armed.swap(false, Ordering::AcqRel);
+        let slot = self.next_frame.load(Ordering::Relaxed) % FRAMES_IN_FLIGHT;
+        // The present waits on the semaphore of the *image* this frame
+        // renders into, not of the frame slot.
+        //
+        // A frame slot comes round again after `FRAMES_IN_FLIGHT` frames,
+        // while the present that consumed its semaphore may still be
+        // pending — and re-signalling a semaphore the swapchain still holds
+        // is VUID-vkQueueSubmit-pSignalSemaphores-00067. A swapchain image
+        // does not have that problem: it is handed out again only after its
+        // present completed.
+        let image = self.present_image.load(Ordering::Acquire) as usize;
+        // An unarmed frame is not going to the swapchain — an offscreen frame,
+        // or a frame whose presentation was cancelled — so it takes no
+        // semaphore either.
+        let (wait, signal) = if armed {
+            submit_semaphores(
+                SubmitKind::Frame,
+                slot,
+                &self.image_acquired,
+                self.render_finished_for(image),
+            )
+        } else {
+            (None, None)
+        };
+        let waits: &[vk::Semaphore] = match &wait {
+            Some(semaphore) => std::slice::from_ref(semaphore),
+            None => &[],
+        };
+        let signal = signal.unwrap_or_else(vk::Semaphore::null);
+        let result = self.submit_recorded_signalling(record, waits, signal, false, true);
+        // The present asks for the semaphore right after this submit, so the
+        // submit has to record which image it signalled for. Only on success:
+        // a failed submit signals nothing, and a present waiting on that
+        // semaphore would wait forever.
+        if result.is_ok() && armed {
+            self.last_present_image
+                .store(image as u32, Ordering::Release);
+        }
+        result
+    }
 
     /// Submit and signal an optional semaphore in addition to the submit fence.
     ///
@@ -985,228 +1318,363 @@ fn submit_one_shot(
     /// semaphore nobody waits on would leak a signal forever.
     fn submit_recorded_signalling(
         &self,
-record: impl FnOnce(vk::CommandBuffer) -> RhiResult<()>,
-          waits: &[vk::Semaphore],
-          signal: vk::Semaphore,
-          block_until_complete: bool,
-          advances_frame: bool,
-      ) -> RhiResult<()> {
-let _guard = lock_submit_lock(&self.submit_lock, &self.submit_lock_poison_reported);
-            // Bug #317: one-shot work gets a reserved slot of its own and never advances the
-            // frame counter. Sharing the ring's counter let a texture upload steal a
-            // frame slot between the acquire and the frame's submit, so the submit
-            // waited on the wrong acquire semaphore and the right one stayed pending.
-            let slot = if advances_frame {
-                self.next_frame.load(std::sync::atomic::Ordering::Relaxed) % FRAMES_IN_FLIGHT
-            } else {
-                FRAMES_IN_FLIGHT
-            };
-            let fence = self.submit_fences[slot];
+        record: impl FnOnce(vk::CommandBuffer) -> RhiResult<()>,
+        waits: &[vk::Semaphore],
+        signal: vk::Semaphore,
+        block_until_complete: bool,
+        advances_frame: bool,
+    ) -> RhiResult<()> {
+        let _guard = lock_submit_lock(&self.submit_lock, &self.submit_lock_poison_reported);
+        // Bug #317: one-shot work gets a reserved slot of its own and never advances the
+        // frame counter. Sharing the ring's counter let a texture upload steal a
+        // frame slot between the acquire and the frame's submit, so the submit
+        // waited on the wrong acquire semaphore and the right one stayed pending.
+        let slot = if advances_frame {
+            self.next_frame.load(std::sync::atomic::Ordering::Relaxed) % FRAMES_IN_FLIGHT
+        } else {
+            FRAMES_IN_FLIGHT
+        };
+        let fence = self.submit_fences[slot];
 
-            // A fresh fence starts *unsignalled*, so waiting on one that has never been
-            // submitted to blocks forever. On the very first turn around the
-            // ring there is nothing outstanding to wait for, and that is not a
-            // special case bolted on: slots are visited round-robin, so slot `i`
-            // has no previous submission exactly while fewer than
-            // `FRAMES_IN_FLIGHT` frames have been submitted.
-            //
-            // Getting this wrong hangs the process rather than corrupting it —
-            // which is how it was found, by watching a test suite time out.
-            let frame_number = self.next_frame.load(std::sync::atomic::Ordering::Relaxed);
-            let first_use_of_slot = frame_number < FRAMES_IN_FLIGHT || !advances_frame;
+        // A fresh fence starts *unsignalled*, so waiting on one that has never been
+        // submitted to blocks forever. On the very first turn around the
+        // ring there is nothing outstanding to wait for, and that is not a
+        // special case bolted on: slots are visited round-robin, so slot `i`
+        // has no previous submission exactly while fewer than
+        // `FRAMES_IN_FLIGHT` frames have been submitted.
+        //
+        // Getting this wrong hangs the process rather than corrupting it —
+        // which is how it was found, by watching a test suite time out.
+        let frame_number = self.next_frame.load(std::sync::atomic::Ordering::Relaxed);
+        let first_use_of_slot = frame_number < FRAMES_IN_FLIGHT || !advances_frame;
 
-            // The CPU may only reuse a slot once its previous submit finished.
-            // This is the one wait that remains, and it is the right one: it
-            // blocks the frame from `FRAMES_IN_FLIGHT` submissions ago, not the
-            // frame being recorded now. Before this existed the wait sat at the
-            // end of the submit, which meant the CPU could never get ahead of the
-            // GPU at all.
-            //
-            // Reset follows the wait, never precedes it: a fence cannot be reset
-            // while the GPU may still be using it.
-            if advances_frame {
-                if !first_use_of_slot {
-                    // SAFETY: fences array valid and owned by this device; wait parameters valid.
-                    unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
-                        .map_err(|e| vk_fail(e, "wait for frame fence"))?;
-                    // SAFETY: fences belong to this device and are not in use by pending submits.
-                    unsafe { self.device.reset_fences(&[fence]) }
-                        .map_err(|e| vk_fail(e, "reset frame fence"))?;
-                }
-            } else {
-                // One-shot work does not wait before submitting, because the
-                // previous one-shot call already blocked until its fence was
-                // signalled. It must still reset: handing `queue_submit` an
-                // already-signalled fence is undefined, and the fence is never
-                // fresh after the first call.
-                // SAFETY: fence valid and owned by this device; previous one-shot call already
-                // waited for completion, so fence is not pending.
-                unsafe { self.device.reset_fences(&[fence]) }
-                    .map_err(|e| vk_fail(e, "reset one-shot fence"))?;
-            }
-
-            // Per-buffer reset, not a pool reset. `vkResetCommandPool` invalidates
-            // every buffer allocated from it, so resetting the pool here would
-            // destroy the buffers belonging to the other in-flight frames — the
-            // exact opposite of what a ring needs.
-            // SAFETY: command buffer is allocated from a valid pool and not currently pending on GPU.
-            unsafe {
-                self.device
-                    .reset_command_buffer(self.command_buffers[slot], vk::CommandBufferResetFlags::empty())
-            }
-            .map_err(|e| vk_fail(e, "reset command buffer"))?;
-
-            let begin = vk::CommandBufferBeginInfo::default();
-            // SAFETY: command buffer valid and reset; begin info valid.
-            unsafe {
-                self.device
-                    .begin_command_buffer(self.command_buffers[slot], &begin)
-            }
-            .map_err(|e| vk_fail(e, "begin command buffer"))?;
-            record(self.command_buffers[slot])?;
-            // SAFETY: command buffer was in recording state and all commands recorded are valid.
-            unsafe { self.device.end_command_buffer(self.command_buffers[slot]) }
-                .map_err(|e| vk_fail(e, "end command buffer"))?;
-
-            let command_buffer = self.command_buffers[slot];
-
-            // A signal semaphore nobody waits on would stay signalled forever, so
-            // the signal is only attached when there is one.
-            // `pWaitDstStageMask` must not be null when there is a wait: the
-            // stage mask is what says *which* stage waits, and there is
-            // nothing sensible to point it at otherwise. Kept as a local
-            // because Vulkan reads it at submit time, not at construction.
-            let wait_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-            let submit = vk::SubmitInfo {
-                command_buffer_count: 1,
-                p_command_buffers: &command_buffer,
-                wait_semaphore_count: waits.len() as u32,
-                p_wait_semaphores: if waits.is_empty() {
-                    std::ptr::null()
-                } else {
-                    waits.as_ptr()
-                },
-                p_wait_dst_stage_mask: if waits.is_empty() {
-                    std::ptr::null()
-                } else {
-                    &wait_stage as *const _
-                },
-                signal_semaphore_count: u32::from(signal != vk::Semaphore::null()),
-                p_signal_semaphores: if signal == vk::Semaphore::null() {
-                    std::ptr::null()
-                } else {
-                    &signal
-                },
-                ..Default::default()
-            };
-            // SAFETY: all semaphores, command buffers and fence in submit are valid and belong to this device;
-            // wait stage masks valid when waits present; pointers in submit live as long as call.
-            unsafe { self.device.queue_submit(self.queue, &[submit], fence) }
-                .map_err(|e| vk_fail(e, "queue submit"))?;
-            // `present` runs after this returns and must wait on the semaphore
-            // *this* submit signalled, so the slot is recorded rather than
-            // recomputed. Only a frame records one: a one-shot submit uses the
-            // reserved slot, which has no render-finished semaphore at all, and
-            // storing it here would index past the end of that vector.
-            if advances_frame {
-                self.last_submitted_slot
-                    .store(slot, std::sync::atomic::Ordering::Release);
-                // Bug #649: the frame *was* submitted, so the present may wait
-                // on this slot's render-finished semaphore. Set only after the
-                // submit succeeded: a failed submit signals nothing, and a
-                // present waiting on that semaphore would wait forever.
-                self.frame_submitted
-                    .store(true, std::sync::atomic::Ordering::Release);
-            }
-
-            // Two kinds of caller share this path, and they need opposite
-            // behaviour.
-            //
-            // One-shot work — texture uploads, buffer copies, the staging helpers
-            // — reads its result the moment the call returns. It relied on the
-            // submit having completed, which is what the wait at the end of this
-            // function used to provide for *every* caller. Removing that wait for
-            // the ring silently broke those paths: they mapped staging memory and
-            // destroyed buffers while the copy was still queued, which the
-            // validation layer reports as a buffer in use and which ended in
-            // ERROR_DEVICE_LOST.
-            //
-            // The frame loop is the opposite case: it must *not* wait, or there
-            // is no ring at all.
-            if block_until_complete {
-                // SAFETY: fence valid and owned by this device; wait parameters valid (allFences=true,
-                // single-element array); no concurrent use of this fence elsewhere.
+        // The CPU may only reuse a slot once its previous submit finished.
+        // This is the one wait that remains, and it is the right one: it
+        // blocks the frame from `FRAMES_IN_FLIGHT` submissions ago, not the
+        // frame being recorded now. Before this existed the wait sat at the
+        // end of the submit, which meant the CPU could never get ahead of the
+        // GPU at all.
+        //
+        // Reset follows the wait, never precedes it: a fence cannot be reset
+        // while the GPU may still be using it.
+        if advances_frame {
+            if !first_use_of_slot {
+                // SAFETY: fences array valid and owned by this device; wait parameters valid.
                 unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
-                    .map_err(|e| vk_fail(e, "wait for one-shot submit"))?;
+                    .map_err(|e| vk_fail(e, "wait for frame fence"))?;
+                // SAFETY: fences belong to this device and are not in use by pending submits.
+                unsafe { self.device.reset_fences(&[fence]) }
+                    .map_err(|e| vk_fail(e, "reset frame fence"))?;
             }
+        } else {
+            // One-shot work does not wait before submitting, because the
+            // previous one-shot call already blocked until its fence was
+            // signalled. It must still reset: handing `queue_submit` an
+            // already-signalled fence is undefined, and the fence is never
+            // fresh after the first call.
+            // SAFETY: fence valid and owned by this device; previous one-shot call already
+            // waited for completion, so fence is not pending.
+            unsafe { self.device.reset_fences(&[fence]) }
+                .map_err(|e| vk_fail(e, "reset one-shot fence"))?;
+        }
 
-            // One-shot work never moves the frame counter, so the next frame gets
-            // the same slot it would have had.
-            if advances_frame {
-                self.next_frame.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
+        // Per-buffer reset, not a pool reset. `vkResetCommandPool` invalidates
+        // every buffer allocated from it, so resetting the pool here would
+        // destroy the buffers belonging to the other in-flight frames — the
+        // exact opposite of what a ring needs.
+        // SAFETY: command buffer is allocated from a valid pool and not currently pending on GPU.
+        unsafe {
+            self.device.reset_command_buffer(
+                self.command_buffers[slot],
+                vk::CommandBufferResetFlags::empty(),
+            )
+        }
+        .map_err(|e| vk_fail(e, "reset command buffer"))?;
+
+        let begin = vk::CommandBufferBeginInfo::default();
+        // SAFETY: command buffer valid and reset; begin info valid.
+        unsafe {
+            self.device
+                .begin_command_buffer(self.command_buffers[slot], &begin)
+        }
+        .map_err(|e| vk_fail(e, "begin command buffer"))?;
+        record(self.command_buffers[slot])?;
+        // SAFETY: command buffer was in recording state and all commands recorded are valid.
+        unsafe { self.device.end_command_buffer(self.command_buffers[slot]) }
+            .map_err(|e| vk_fail(e, "end command buffer"))?;
+
+        let command_buffer = self.command_buffers[slot];
+
+        // A signal semaphore nobody waits on would stay signalled forever, so
+        // the signal is only attached when there is one.
+        // `pWaitDstStageMask` must not be null when there is a wait: the
+        // stage mask is what says *which* stage waits, and there is
+        // nothing sensible to point it at otherwise. Kept as a local
+        // because Vulkan reads it at submit time, not at construction.
+        let wait_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+        let submit = vk::SubmitInfo {
+            command_buffer_count: 1,
+            p_command_buffers: &command_buffer,
+            wait_semaphore_count: waits.len() as u32,
+            p_wait_semaphores: if waits.is_empty() {
+                std::ptr::null()
+            } else {
+                waits.as_ptr()
+            },
+            p_wait_dst_stage_mask: if waits.is_empty() {
+                std::ptr::null()
+            } else {
+                &wait_stage as *const _
+            },
+            signal_semaphore_count: u32::from(signal != vk::Semaphore::null()),
+            p_signal_semaphores: if signal == vk::Semaphore::null() {
+                std::ptr::null()
+            } else {
+                &signal
+            },
+            ..Default::default()
+        };
+        // SAFETY: all semaphores, command buffers and fence in submit are valid and belong to this device;
+        // wait stage masks valid when waits present; pointers in submit live as long as call.
+        unsafe { self.device.queue_submit(self.queue, &[submit], fence) }
+            .map_err(|e| vk_fail(e, "queue submit"))?;
+        // `present` runs after this returns and must wait on the semaphore
+        // *this* submit signalled, so the slot is recorded rather than
+        // recomputed. Only a frame records one: a one-shot submit uses the
+        // reserved slot, which has no render-finished semaphore at all, and
+        // storing it here would index past the end of that vector.
+        if advances_frame {
+            self.last_submitted_slot
+                .store(slot, std::sync::atomic::Ordering::Release);
+            // Bug #649: the frame *was* submitted, so the present may wait
+            // on this slot's render-finished semaphore. Set only after the
+            // submit succeeded: a failed submit signals nothing, and a
+            // present waiting on that semaphore would wait forever.
+            self.frame_submitted
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        // Two kinds of caller share this path, and they need opposite
+        // behaviour.
+        //
+        // One-shot work — texture uploads, buffer copies, the staging helpers
+        // — reads its result the moment the call returns. It relied on the
+        // submit having completed, which is what the wait at the end of this
+        // function used to provide for *every* caller. Removing that wait for
+        // the ring silently broke those paths: they mapped staging memory and
+        // destroyed buffers while the copy was still queued, which the
+        // validation layer reports as a buffer in use and which ended in
+        // ERROR_DEVICE_LOST.
+        //
+        // The frame loop is the opposite case: it must *not* wait, or there
+        // is no ring at all.
+        if block_until_complete {
+            // SAFETY: fence valid and owned by this device; wait parameters valid (allFences=true,
+            // single-element array); no concurrent use of this fence elsewhere.
+            unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
+                .map_err(|e| vk_fail(e, "wait for one-shot submit"))?;
+        }
+
+        // One-shot work never moves the frame counter, so the next frame gets
+        // the same slot it would have had.
+        if advances_frame {
+            self.next_frame
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 
-    /// Create a host-visible, host-coherent staging buffer for `size` bytes.
+    /// Acquire a host-visible staging buffer for `size` bytes (#834/#805).
+    ///
+    /// Reuses a pooled buffer when possible to avoid per-upload vkCreateBuffer/
+    /// vkDestroyBuffer churn. Buffers are created with TRANSFER_SRC|TRANSFER_DST
+    /// so they can be reused for both uploads and downloads. Allocation size is
+    /// rounded to a size class for better reuse. Returns
+    /// (buffer, allocation, mapped_ptr, buffer_size).
     fn create_staging_buffer(
         &self,
         size: u64,
         usage: vk::BufferUsageFlags,
-    ) -> RhiResult<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+    ) -> RhiResult<(vk::Buffer, VulkanAllocation, *mut u8, u64)> {
+        if size == 0 {
+            return Err(RhiError::BackendError(
+                "cannot create a zero-sized staging buffer".into(),
+            ));
+        }
+        let alloc_size = staging_size_class(size);
+        // Try pool first (best fit by actual buffer size).
+        if let Ok(mut pool) = self.staging_pool.lock() {
+            loop {
+                let Some(idx) = pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.buffer_size >= size)
+                    .min_by_key(|(_, b)| b.buffer_size)
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                let epoch = self
+                    .staging_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                pool[idx].last_used_epoch = epoch;
+                let buf = pool.swap_remove(idx);
+                if buf.alloc.mapped_ptr == 0 {
+                    // Should not happen for host-visible staging, but be safe.
+                    unsafe { self.device.destroy_buffer(buf.buffer, None) };
+                    self.allocator.free(&buf.alloc);
+                    self.staging_drops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                self.staging_reuses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok((
+                    buf.buffer,
+                    buf.alloc,
+                    buf.alloc.mapped_ptr as *mut u8,
+                    buf.buffer_size,
+                ));
+            }
+        }
+
         let info = vk::BufferCreateInfo {
-            size,
-            usage,
+            size: alloc_size,
+            usage: usage | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             ..Default::default()
         };
-        // SAFETY: device valid; buffer create info valid (size>0, usage flags consistent).
         let buffer = unsafe { self.device.create_buffer(&info, None) }
             .map_err(|e| vk_fail(e, "create staging buffer"))?;
-        // SAFETY: buffer is a valid buffer owned by this device.
         let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        // The allocation is rounded up to the atom size and the *whole
-        // allocation* is mapped, for the same reason as in `create_buffer`:
-        // a flush with `VK_WHOLE_SIZE` is legal only if the end of the
-        // mapping is a multiple of 64 or is the end of the memory object.
-        // Mapping only the buffer's size ends the mapping mid-object, and a
-        // staging buffer's size is whatever the copy happened to be — 24
-        // bytes for a quad's indices.
-        let allocation_size = align_up(requirements.size, 64);
-        let (memory, _) = self
-            .allocator
-            .allocate(
-                allocation_size,
-                requirements.memory_type_bits,
-                // Host-visible only. Coherence used to be demanded here, which
-                // made staging allocation fail outright on a device whose only
-                // host-visible type is non-coherent; the write is flushed
-                // instead, so the extra requirement bought nothing.
-                crate::types::MemoryPropertyFlags::HOST_VISIBLE,
-            )
-            .map_err(|e| RhiError::BufferCreationError(format!("staging memory: {e}")))?;
-        // SAFETY: buffer and memory valid, owned by this device; offset 0 within allocation and
-        // satisfies buffer memory requirements (memory allocated from allocator for this device).
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
-            .map_err(|e| RhiError::BufferCreationError(format!("bind staging memory: {e:?}")))?;
-        let ptr = self.allocator.map(memory, allocation_size)?;
-        Ok((buffer, memory, ptr))
+        let alloc = match self.allocator.allocate(
+            requirements.size,
+            requirements.alignment.max(1),
+            requirements.memory_type_bits,
+            crate::types::MemoryPropertyFlags::HOST_VISIBLE,
+        ) {
+            Ok(alloc) => alloc,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(RhiError::BufferCreationError(format!(
+                    "staging memory: {e}"
+                )));
+            }
+        };
+        if let Err(e) = unsafe {
+            self.device
+                .bind_buffer_memory(buffer, alloc.memory, alloc.offset)
+        } {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            self.allocator.free(&alloc);
+            return Err(RhiError::BufferCreationError(format!(
+                "bind staging memory: {e:?}"
+            )));
+        }
+        if alloc.mapped_ptr == 0 {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            self.allocator.free(&alloc);
+            return Err(RhiError::BackendError(
+                "staging allocation is not host-mapped".into(),
+            ));
+        }
+        self.staging_creates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((buffer, alloc, alloc.mapped_ptr as *mut u8, alloc_size))
     }
 
-    /// Release a staging buffer.
+    /// Return a staging buffer to the reuse pool, or destroy it if the pool is full (#834/#805).
     ///
-    /// The memory is unmapped first. It is still mapped here, because
-    /// `create_staging_buffer` maps it and nothing ever unmapped it —
-    /// freeing memory that is still mapped is a Vulkan validation error, and on
-    /// some drivers it leaks the mapping as well. Buffer before memory, and
-    /// only once the GPU is idle: `submit_recorded` already waits on a fence.
-    fn destroy_staging_buffer(&self, buffer: vk::Buffer, memory: vk::DeviceMemory) {
-        // SAFETY: buffer and memory are valid handles owned by this device; unmapping before free
-        // prevents freeing a still-mapped allocation (validation error, possible driver leak).
-        unsafe {
-            self.device.destroy_buffer(buffer, None);
-            self.allocator.unmap(memory);
-            self.device.free_memory(memory, None);
+    /// Applies simple pressure trim: if the pool is at count/byte capacity, evict oldest
+    /// pooled buffers (LRU by epoch) until the returned buffer fits. This keeps reuse
+    /// effective under mixed upload sizes without unbounded growth. Safety relies on the
+    /// current synchronous one-shot submit path: callers return staging only after submit
+    /// completion/fence wait, so pooled buffers have no in-flight GPU use.
+    fn destroy_staging_buffer(
+        &self,
+        buffer: vk::Buffer,
+        alloc: VulkanAllocation,
+        buffer_size: u64,
+    ) {
+        let epoch = self
+            .staging_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pooled = PooledStagingBuffer {
+            buffer,
+            alloc,
+            buffer_size,
+            last_used_epoch: epoch,
+        };
+        let mut to_destroy = Vec::new();
+        let mut pooled_buf = Some(pooled);
+        if let Ok(mut pool) = self.staging_pool.lock() {
+            let mut pooled_bytes: u64 = pool.iter().map(|b| b.buffer_size).sum();
+            while !pool.is_empty()
+                && (pool.len() >= MAX_POOLED_STAGING_BUFFERS
+                    || pooled_bytes.saturating_add(buffer_size) > MAX_POOLED_STAGING_BYTES)
+            {
+                let Some((idx, _)) = pool
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, b)| b.last_used_epoch)
+                else {
+                    break;
+                };
+                let evicted = pool.swap_remove(idx);
+                pooled_bytes = pooled_bytes.saturating_sub(evicted.buffer_size);
+                to_destroy.push(evicted);
+                self.staging_evictions
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+
+            if pool.len() < MAX_POOLED_STAGING_BUFFERS
+                && pooled_bytes.saturating_add(buffer_size) <= MAX_POOLED_STAGING_BYTES
+            {
+                if let Some(buf) = pooled_buf.take() {
+                    pool.push(buf);
+                    self.staging_returns
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some(buf) = pooled_buf {
+            to_destroy.push(buf);
+        }
+        for old in to_destroy {
+            unsafe {
+                self.device.destroy_buffer(old.buffer, None);
+            }
+            self.allocator.free(&old.alloc);
+            self.staging_drops
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Snapshot staging pool metrics (#834/#805).
+    #[allow(dead_code)] // useful for diagnostics/tests; tracked for bug metrics requirement
+    pub(crate) fn staging_pool_stats(&self) -> StagingPoolStats {
+        let (pooled_buffers, pooled_bytes) = match self.staging_pool.lock() {
+            Ok(pool) => (pool.len(), pool.iter().map(|b| b.buffer_size).sum::<u64>()),
+            Err(_) => (0, 0),
+        };
+        StagingPoolStats {
+            creates: self
+                .staging_creates
+                .load(std::sync::atomic::Ordering::Relaxed),
+            reuses: self
+                .staging_reuses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            returns: self
+                .staging_returns
+                .load(std::sync::atomic::Ordering::Relaxed),
+            drops: self
+                .staging_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            evictions: self
+                .staging_evictions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            pooled_buffers,
+            pooled_bytes,
         }
     }
 
@@ -1276,9 +1744,7 @@ let _guard = lock_submit_lock(&self.submit_lock, &self.submit_lock_poison_report
     ///
     /// `None` for the compressed formats: a texel size cannot describe a
     /// block, and this backend refuses those uploads outright.
-    fn copy_planes_for(
-        format: crate::types::Format,
-    ) -> Option<Vec<(vk::ImageAspectFlags, u32)>> {
+    fn copy_planes_for(format: crate::types::Format) -> Option<Vec<(vk::ImageAspectFlags, u32)>> {
         if format.is_depth() && format.is_stencil() {
             return Some(vec![
                 (
@@ -1334,13 +1800,234 @@ let _guard = lock_submit_lock(&self.submit_lock, &self.submit_lock_poison_report
                         layer_count: 1,
                     },
                     image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D { width: w, height: h, depth: d },
+                    image_extent: vk::Extent3D {
+                        width: w,
+                        height: h,
+                        depth: d,
+                    },
                 });
                 plane_offset += row_pitch * h as u64 * d as u64;
             }
             total = plane_offset;
         }
         Ok((regions, total))
+    }
+}
+
+impl VulkanLogicalDeviceResource {
+    fn download_texture_with_vk_layout(
+        &self,
+        texture: &Texture,
+        mip_level: u32,
+        array_layer: u32,
+        old_layout: vk::ImageLayout,
+        update_tracker: bool,
+    ) -> RhiResult<Vec<u8>> {
+        let Some(backend) = texture.backend() else {
+            return Err(RhiError::BackendError("texture has no GPU backing".into()));
+        };
+        let planes = Self::copy_planes_for(texture.format()).ok_or_else(|| {
+            RhiError::NotSupported(format!(
+                "downloads for texture format {:?} are not supported",
+                texture.format()
+            ))
+        })?;
+        // Bug #177: the readback plane follows the FORMAT, not the usage
+        // flags. `is_depth_stencil()` is a usage predicate, so a depth format
+        // without the attachment usage took the COLOR branch (an invalid
+        // aspect for a depth image) and `S8_UINT` took DEPTH. The first plane
+        // of the copy planes is the one the readback returns: DEPTH for a
+        // depth format, STENCIL for a stencil-only one, COLOR otherwise. Its
+        // size is the plane's transfer size - 4 bytes per texel for D32S8's
+        // depth plane, not format_size's whole-format 8 - so the readback
+        // returns that plane and nothing else.
+        let (aspect, plane_bpp) = planes[0];
+        let bpp = plane_bpp as u64;
+        let (width, height, depth) = texture.mip_size(mip_level);
+        let row_pitch = align_up(width as u64 * bpp, 4);
+        let total = row_pitch
+            .checked_mul(height as u64)
+            .and_then(|v| v.checked_mul(depth as u64))
+            .ok_or_else(|| RhiError::BackendError("texture download size overflow".into()))?;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+
+        let image = vk::Image::from_raw(backend.handle);
+        let (staging, staging_alloc, ptr, staging_size) =
+            self.create_staging_buffer(total, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let _staging_guard = StagingBufferGuard {
+            device: self,
+            buffer: staging,
+            alloc: staging_alloc,
+            size: staging_size,
+            armed: true,
+        };
+
+        let (src_access, src_stage) = match old_layout {
+            l if l == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            ),
+            l if l == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            ),
+            l if l == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+            ),
+            l if l == vk::ImageLayout::TRANSFER_DST_OPTIMAL => (
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+            ),
+            l if l == vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+            ),
+            l if l == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            ),
+            l if l == vk::ImageLayout::PRESENT_SRC_KHR => (
+                vk::AccessFlags::empty(),
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            ),
+            _ => (
+                vk::AccessFlags::SHADER_WRITE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            ),
+        };
+
+        let result = self.submit_one_shot(|cb| {
+            unsafe {
+                let barrier = vk::ImageMemoryBarrier {
+                    src_access_mask: src_access,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                    old_layout,
+                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    image,
+                    subresource_range: vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: mip_level,
+                        level_count: 1,
+                        base_array_layer: array_layer,
+                        layer_count: 1,
+                    },
+                    ..Default::default()
+                };
+                self.device.cmd_pipeline_barrier(
+                    cb,
+                    src_stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    std::slice::from_ref(&barrier),
+                );
+                let region = vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: (row_pitch / bpp) as u32,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: aspect,
+                        mip_level,
+                        base_array_layer: array_layer,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D {
+                        width,
+                        height,
+                        depth,
+                    },
+                };
+                self.device.cmd_copy_image_to_buffer(
+                    cb,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    staging,
+                    &[region],
+                );
+                if !update_tracker && old_layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+                    let (dst_access, dst_stage) = match old_layout {
+                        l if l == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                                | vk::AccessFlags::COLOR_ATTACHMENT_READ,
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        ),
+                        l if l == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                            vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                            vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                        ),
+                        l if l == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                            vk::AccessFlags::SHADER_READ,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        ),
+                        l if l == vk::ImageLayout::PRESENT_SRC_KHR => (
+                            vk::AccessFlags::empty(),
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        ),
+                        _ => (
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                            vk::PipelineStageFlags::ALL_COMMANDS,
+                        ),
+                    };
+                    let restore = vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::TRANSFER_READ,
+                        dst_access_mask: dst_access,
+                        old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        new_layout: old_layout,
+                        src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                        image,
+                        subresource_range: vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: mip_level,
+                            level_count: 1,
+                            base_array_layer: array_layer,
+                            layer_count: 1,
+                        },
+                        ..Default::default()
+                    };
+                    self.device.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        dst_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        std::slice::from_ref(&restore),
+                    );
+                }
+            }
+            Ok(())
+        });
+        result?;
+
+        // Bug #644: for tracked images the readback moved the image into
+        // `TRANSFER_SRC_OPTIMAL`. Record that so the next barrier uses the
+        // real layout. For externally-owned images, we restored old_layout in-cmd.
+        if update_tracker {
+            self.note_image_layout(backend.handle, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        }
+
+        self.allocator.invalidate(&staging_alloc, total)?;
+        let raw = unsafe { std::slice::from_raw_parts(ptr, total as usize) };
+        let tight_row = width as usize * bpp as usize;
+        let mut out = Vec::with_capacity(tight_row * height as usize * depth as usize);
+        for z in 0..depth as usize {
+            for y in 0..height as usize {
+                let start = (z * height as usize + y) * row_pitch as usize;
+                out.extend_from_slice(&raw[start..start + tight_row]);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1360,7 +2047,7 @@ impl BackendResource for VulkanLogicalDeviceResource {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-fn render_finished_semaphore(&self) -> vk::Semaphore {
+    fn render_finished_semaphore(&self) -> vk::Semaphore {
         // Bug №282: per slot. This used to return one shared handle, which is
         // only correct while a single frame is in flight — the second frame would
         // re-signal a semaphore the first present is still waiting on.
@@ -1378,8 +2065,11 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         {
             return vk::Semaphore::null();
         }
-        self.render_finished_for(self.last_present_image.load(std::sync::atomic::Ordering::Acquire) as usize)
-            .unwrap_or_else(vk::Semaphore::null)
+        self.render_finished_for(
+            self.last_present_image
+                .load(std::sync::atomic::Ordering::Acquire) as usize,
+        )
+        .unwrap_or_else(vk::Semaphore::null)
     }
 
     /// The swapchain image the frame being recorded will be presented into.
@@ -1414,77 +2104,85 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                     return;
                 }
             };
+            let raw = semaphore.as_raw();
             pool.push(semaphore);
+            drop(pool);
+            self.track(TrackedKind::Semaphore, raw, None);
+            // Re-acquire for the next iteration.
+            pool = match self.render_finished.lock() {
+                Ok(pool) => pool,
+                Err(_) => return,
+            };
         }
     }
 
-      /// The semaphore `vkAcquireNextImageKHR` should signal for the next frame.
-      ///
-      /// Bug №282: `acquire` used to block on a fence instead, so the CPU never
-      /// got ahead of the presentation engine. Passing the semaphore lets the
-      /// submit wait for the handover on the GPU timeline.
-      ///
-      /// Bug: the slot's fence is waited on **here**, before the acquire, and
-      /// not only in the submit. The acquire signals `image_acquired[slot]`, and
-      /// the frame that used that slot before is still waiting on it — so
-      /// signalling it again is `VUID-vkAcquireNextImageKHR-semaphore-01779`,
-      /// "semaphore must not have any pending operations". Waiting in the
-      /// submit was too late: the submit happens *after* the acquire.
-      ///
-      /// The wait is on the slot's fence, which is signalled when the frame
-      /// that used the slot finished. The submit resets the fence afterwards,
-      /// so handing it to `queue_submit` is still legal.
-      fn image_acquired_semaphore(&self) -> vk::Semaphore {
-          let slot = self.next_frame.load(std::sync::atomic::Ordering::Relaxed) % FRAMES_IN_FLIGHT;
-          // The first turn around the ring has no previous frame, and a fence
-          // that was never submitted to would never be signalled.
-          if self.next_frame.load(std::sync::atomic::Ordering::Relaxed) >= FRAMES_IN_FLIGHT {
-              // SAFETY: the fence belongs to this device and is not in use by a
-              // pending submit, because the frame that used it has finished.
-              unsafe {
-                  self.device
-                      .wait_for_fences(&[self.submit_fences[slot]], true, u64::MAX)
-              }
-              .ok();
-          }
-          self.image_acquired[slot]
-      }
+    /// The semaphore `vkAcquireNextImageKHR` should signal for the next frame.
+    ///
+    /// Bug №282: `acquire` used to block on a fence instead, so the CPU never
+    /// got ahead of the presentation engine. Passing the semaphore lets the
+    /// submit wait for the handover on the GPU timeline.
+    ///
+    /// Bug: the slot's fence is waited on **here**, before the acquire, and
+    /// not only in the submit. The acquire signals `image_acquired[slot]`, and
+    /// the frame that used that slot before is still waiting on it — so
+    /// signalling it again is `VUID-vkAcquireNextImageKHR-semaphore-01779`,
+    /// "semaphore must not have any pending operations". Waiting in the
+    /// submit was too late: the submit happens *after* the acquire.
+    ///
+    /// The wait is on the slot's fence, which is signalled when the frame
+    /// that used the slot finished. The submit resets the fence afterwards,
+    /// so handing it to `queue_submit` is still legal.
+    fn image_acquired_semaphore(&self) -> vk::Semaphore {
+        let slot = self.next_frame.load(std::sync::atomic::Ordering::Relaxed) % FRAMES_IN_FLIGHT;
+        // The first turn around the ring has no previous frame, and a fence
+        // that was never submitted to would never be signalled.
+        if self.next_frame.load(std::sync::atomic::Ordering::Relaxed) >= FRAMES_IN_FLIGHT {
+            // SAFETY: the fence belongs to this device and is not in use by a
+            // pending submit, because the frame that used it has finished.
+            unsafe {
+                self.device
+                    .wait_for_fences(&[self.submit_fences[slot]], true, u64::MAX)
+            }
+            .ok();
+        }
+        self.image_acquired[slot]
+    }
 
-      /// Bug №282: drain a presentation frame that will not be submitted.
-      ///
-      /// The acquire already signalled `image_acquired[slot]`. With no submit to
-      /// wait on it, the semaphore stays signalled, and the slot's next acquire
-      /// fails VUID-vkAcquireNextImageKHR-semaphore-01779. Draining is the only
-      /// way back: a semaphore cannot be reset, only waited on.
+    /// Bug №282: drain a presentation frame that will not be submitted.
+    ///
+    /// The acquire already signalled `image_acquired[slot]`. With no submit to
+    /// wait on it, the semaphore stays signalled, and the slot's next acquire
+    /// fails VUID-vkAcquireNextImageKHR-semaphore-01779. Draining is the only
+    /// way back: a semaphore cannot be reset, only waited on.
     fn cancel_presentation_frame(&self) {
-          let armed = self
-              .presentation_signal_armed
-              .swap(false, std::sync::atomic::Ordering::AcqRel);
-          // Bug #649: a cancelled frame was not submitted, so the present must
-          // not wait on a render-finished semaphore for it. The arm already
-          // cleared this, but the cancel can also be reached without an arm —
-          // and the answer has to be the same either way.
-          self.frame_submitted
-              .store(false, std::sync::atomic::Ordering::Release);
-          if !armed {
-              return;
-          }
-          let slot = self.next_frame.load(std::sync::atomic::Ordering::Relaxed) % FRAMES_IN_FLIGHT;
-          let semaphore = self.image_acquired[slot];
-          // The signal of a **binary** semaphore can only be consumed by a
-          // *submission* that waits on it. `vkWaitSemaphores` is for timeline
-          // semaphores only
-          // (`VUID-VkSemaphoreWaitInfo-pSemaphores-03256`), and so is
-          // `vkCmdWaitSemaphores` — so the drain is a one-shot submission whose
-          // `pWaitSemaphores` names the semaphore, and the one-shot path waits
-          // for its fence, so the drain is finished when this returns.
-          let _ = self.submit_recorded_signalling(
-              |_cb| Ok(()),
-              &[semaphore],
-              vk::Semaphore::null(),
-              true,
-              false,
-          );
+        let armed = self
+            .presentation_signal_armed
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        // Bug #649: a cancelled frame was not submitted, so the present must
+        // not wait on a render-finished semaphore for it. The arm already
+        // cleared this, but the cancel can also be reached without an arm —
+        // and the answer has to be the same either way.
+        self.frame_submitted
+            .store(false, std::sync::atomic::Ordering::Release);
+        if !armed {
+            return;
+        }
+        let slot = self.next_frame.load(std::sync::atomic::Ordering::Relaxed) % FRAMES_IN_FLIGHT;
+        let semaphore = self.image_acquired[slot];
+        // The signal of a **binary** semaphore can only be consumed by a
+        // *submission* that waits on it. `vkWaitSemaphores` is for timeline
+        // semaphores only
+        // (`VUID-VkSemaphoreWaitInfo-pSemaphores-03256`), and so is
+        // `vkCmdWaitSemaphores` — so the drain is a one-shot submission whose
+        // `pWaitSemaphores` names the semaphore, and the one-shot path waits
+        // for its fence, so the drain is finished when this returns.
+        let _ = self.submit_recorded_signalling(
+            |_cb| Ok(()),
+            &[semaphore],
+            vk::Semaphore::null(),
+            true,
+            false,
+        );
     }
 
     /// Bug #644: the layout this backend believes the image is in.
@@ -1493,8 +2191,7 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
     /// thing that reads it is the readback, and the readback's wrong answer
     /// looks like a driver that kept the bits.
     fn image_layout(&self, image: u64) -> Option<crate::resource::TextureLayout> {
-        self.image_layout(image)
-            .map(convert::rhi_texture_layout)
+        self.image_layout(image).map(convert::rhi_texture_layout)
     }
 
     /// Bug №289: destroy now rather than at `vkDestroyDevice`.
@@ -1523,7 +2220,7 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         // only handles this device created and recorded, and an adopted image
         // was never recorded — `Swapchain` owns it. So the guard is gone and
         // the reason is stated here, where the next reader will look.
-        self.release(ReleaseKind::Image, gpu.handle);
+        self.release_many_checked(&[(ReleaseKind::Image, gpu.handle, gpu.generation)]);
     }
 
     /// Bug №289: framebuffers are replaced when the acquired image or the extent
@@ -1532,7 +2229,7 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         let Some(gpu) = framebuffer.backend() else {
             return;
         };
-        self.release(ReleaseKind::Framebuffer, gpu.handle);
+        self.release_many_checked(&[(ReleaseKind::Framebuffer, gpu.handle, gpu.generation)]);
     }
 
     /// Bug №289: see [`release_texture`] for why the view is released before the
@@ -1541,7 +2238,92 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         let Some(gpu) = view.backend() else {
             return;
         };
-        self.release(ReleaseKind::ImageView, gpu.handle);
+        self.release_many_checked(&[(ReleaseKind::ImageView, gpu.handle, gpu.generation)]);
+    }
+
+    /// Release a buffer early instead of at device teardown.
+    ///
+    /// Same resize/rebuild class as images: replaced screen-sized/pass-internal
+    /// buffers must be removed from the tracked list or they leak for the session.
+    fn release_buffer(&self, buffer: &crate::resource::Buffer) {
+        let Some(gpu) = buffer.backend() else {
+            return;
+        };
+        self.release_many_checked(&[(ReleaseKind::Buffer, gpu.handle, gpu.generation)]);
+    }
+
+    fn release_sampler(&self, sampler: &crate::resource::Sampler) {
+        let Some(gpu) = sampler.backend() else {
+            return;
+        };
+        self.release_many_checked(&[(ReleaseKind::Sampler, gpu.handle, gpu.generation)]);
+    }
+
+    fn release_shader_module(&self, module: &crate::shader::module::ShaderModule) {
+        let Some(gpu) = module.backend() else {
+            return;
+        };
+        self.release_many_checked(&[(ReleaseKind::ShaderModule, gpu.handle, gpu.generation)]);
+    }
+
+    fn release_descriptor_set_layout(
+        &self,
+        layout: &crate::descriptor::layout::DescriptorSetLayout,
+    ) {
+        let Some(gpu) = layout.backend() else {
+            return;
+        };
+        self.release_many_checked(&[(
+            ReleaseKind::DescriptorSetLayout,
+            gpu.handle,
+            gpu.generation,
+        )]);
+    }
+
+    fn release_descriptor_set(&self, set: &crate::descriptor::set::DescriptorSet) {
+        let Some(gpu) = set.backend() else {
+            return;
+        };
+        // Vulkan descriptor sets are allocated from a per-set pool; pool handle is
+        // stored in GpuResource.memory. Destroying the pool frees its sets.
+        // Generation 0 uses legacy/raw fallback because pool generation is tracked
+        // on the pool object, not stored in DescriptorSet.
+        if gpu.memory != 0 {
+            self.release_many_checked(&[(ReleaseKind::DescriptorPool, gpu.memory, 0)]);
+        }
+    }
+
+    fn release_render_pass(&self, pass: &crate::command::pass::render::RenderPass) {
+        let Some(gpu) = pass.backend() else {
+            return;
+        };
+        self.release_many_checked(&[(ReleaseKind::RenderPass, gpu.handle, gpu.generation)]);
+    }
+
+    fn release_graphics_pipeline(&self, pipeline: &crate::pipeline::GraphicsPipeline) {
+        let Some(gpu) = pipeline.backend() else {
+            return;
+        };
+        // Vulkan tracks the pipeline layout as a separate object; the pipeline's
+        // GpuResource.memory carries the layout handle. Release both in one batch
+        // to avoid per-resize tracked-object growth.
+        self.release_many_checked(&[
+            (ReleaseKind::GraphicsPipeline, gpu.handle, gpu.generation),
+            (ReleaseKind::PipelineLayout, gpu.memory, 0),
+        ]);
+    }
+
+    fn release_compute_pipeline(&self, pipeline: &crate::pipeline::compute::ComputePipeline) {
+        let Some(gpu) = pipeline.backend() else {
+            return;
+        };
+        // Vulkan tracks the pipeline layout as a separate object; the pipeline's
+        // GpuResource.memory carries the layout handle. Release both in one batch
+        // to avoid per-resize tracked-object growth.
+        self.release_many_checked(&[
+            (ReleaseKind::ComputePipeline, gpu.handle, gpu.generation),
+            (ReleaseKind::PipelineLayout, gpu.memory, 0),
+        ]);
     }
 
     /// Drop one object from the teardown list and destroy it immediately.
@@ -1564,99 +2346,85 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
     /// Bug №294: see [`BackendResource::release_many`] for why the wait is per
     /// batch rather than per object.
     fn release_many(&self, objects: &[(ReleaseKind, u64)]) {
+        let checked: Vec<(ReleaseKind, u64, u32)> =
+            objects.iter().map(|(k, h)| (*k, *h, 0)).collect();
+        self.release_many_checked(&checked);
+    }
+
+    fn release_many_checked(&self, objects: &[(ReleaseKind, u64, u32)]) {
         if objects.is_empty() {
             return;
         }
-        // Translate first, then look up. The public vocabulary is
-        // backend-neutral; `TrackedKind` is this backend's private bookkeeping, and
-        // the translation is the single place the two are allowed to meet.
-        let wanted: Vec<(TrackedKind, u64)> = objects
+        let wanted: Vec<(TrackedKind, u64, u32)> = objects
             .iter()
-            .map(|(kind, handle)| (TrackedKind::from_release(*kind), *handle))
+            .map(|(kind, handle, generation)| {
+                (TrackedKind::from_release(*kind), *handle, *generation)
+            })
             .collect();
 
-        // Collect first, destroy second. Removing an entry and destroying while still
-        // holding the lock would serialise the driver calls behind the mutex, and
-        // there is no reason to hold it across `destroy_*`.
-        let Ok(mut tracked) = self.tracked.lock() else {
-            return;
+        let mut tracked = match self.tracked.lock() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "[rhi/vulkan] cannot release tracked objects: tracked list poisoned ({e})"
+                );
+                return;
+            }
         };
         let mut entries = Vec::with_capacity(wanted.len());
-        for (kind, object) in wanted {
+        let mut stale_slots: Vec<(u32, u32)> = Vec::new();
+        for (kind, object, expected_generation) in wanted {
             let Some(position) = tracked
                 .iter()
                 .position(|o| o.kind == kind && o.object == object)
             else {
-                // Not tracked. Either it never was, or it was already released.
-                // Either way there is nothing to destroy — and this is what makes a
-                // double release harmless rather than a double free.
                 continue;
             };
+            let entry = tracked[position];
+            if expected_generation != 0
+                && entry.generation != 0
+                && entry.generation != expected_generation
+            {
+                eprintln!(
+                    "[rhi/vulkan] stale release ignored for {} handle {:#x}: expected generation {}, found {}",
+                    kind.name(),
+                    object,
+                    expected_generation,
+                    entry.generation
+                );
+                stale_slots.push((entry.slot, expected_generation));
+                continue;
+            }
+            if entry.generation != 0 {
+                stale_slots.push((entry.slot, entry.generation));
+            }
             entries.push(tracked.remove(position));
         }
         drop(tracked);
 
+        if !stale_slots.is_empty() {
+            if let Ok(mut reg) = self.slot_registry.lock() {
+                for (slot, generation) in stale_slots {
+                    let _ = reg.release(slot, generation);
+                }
+            }
+        }
+
         if entries.is_empty() {
             return;
         }
+        entries.sort_by_key(|e| {
+            TEARDOWN_ORDER
+                .iter()
+                .position(|k| *k == e.kind)
+                .unwrap_or(TEARDOWN_ORDER.len())
+        });
         // SAFETY: every handle in `entries` was tracked as created by this device; unmapping before
         // free_memory, GPU idled first (device_wait_idle) so no object is still in use during destruction.
         unsafe {
-            // One wait for the whole batch. Vulkan forbids destroying an object the
-            // GPU may still be reading, so it cannot be skipped — but it does not
-            // need repeating per object.
             self.device.device_wait_idle().ok();
-            for entry in entries {
-            if entry.mapped != 0 {
-                self.device.unmap_memory(entry.memory);
-            }
-            let raw = entry.object;
-            match entry.kind {
-                TrackedKind::Image => {
-                    self.device.destroy_image(vk::Image::from_raw(raw), None);
-                }
-                TrackedKind::Framebuffer => {
-                    self.device
-                        .destroy_framebuffer(vk::Framebuffer::from_raw(raw), None);
-                }
-                TrackedKind::Buffer => {
-                    self.device.destroy_buffer(vk::Buffer::from_raw(raw), None);
-                }
-                TrackedKind::ImageView => {
-                    self.device.destroy_image_view(vk::ImageView::from_raw(raw), None);
-                }
-                TrackedKind::Sampler => {
-                    self.device.destroy_sampler(vk::Sampler::from_raw(raw), None);
-                }
-                TrackedKind::ShaderModule => {
-                    self.device
-                        .destroy_shader_module(vk::ShaderModule::from_raw(raw), None);
-                }
-                TrackedKind::DescriptorSetLayout => {
-                    self.device
-                        .destroy_descriptor_set_layout(
-                            vk::DescriptorSetLayout::from_raw(raw),
-                            None,
-                        );
-                }
-                TrackedKind::DescriptorPool => {
-                    self.device
-                        .destroy_descriptor_pool(vk::DescriptorPool::from_raw(raw), None);
-                }
-                TrackedKind::PipelineLayout => {
-                    self.device
-                        .destroy_pipeline_layout(vk::PipelineLayout::from_raw(raw), None);
-                }
-                TrackedKind::RenderPass => {
-                    self.device.destroy_render_pass(vk::RenderPass::from_raw(raw), None);
-                }
-                TrackedKind::GraphicsPipeline | TrackedKind::ComputePipeline => {
-                    self.device.destroy_pipeline(vk::Pipeline::from_raw(raw), None);
-                }
-            }
-            if entry.memory != vk::DeviceMemory::null() {
-                self.device.free_memory(entry.memory, None);
-            }
+            for entry in &entries {
+                self.destroy_tracked_entry(entry);
             }
         }
     }
@@ -1704,6 +2472,20 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             .join(" ")
     }
 
+    fn staging_pool_summary(&self) -> String {
+        let stats = self.staging_pool_stats();
+        format!(
+            "creates={} reuses={} returns={} drops={} evictions={} pooled_buffers={} pooled_bytes={}",
+            stats.creates,
+            stats.reuses,
+            stats.returns,
+            stats.drops,
+            stats.evictions,
+            stats.pooled_buffers,
+            stats.pooled_bytes
+        )
+    }
+
     fn backend_type(&self) -> GraphicsApi {
         GraphicsApi::Vulkan
     }
@@ -1714,6 +2496,8 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> RhiResult<Buffer> {
+        desc.validate()
+            .map_err(|e| RhiError::ValidationError(format!("invalid buffer description: {e}")))?;
         if desc.sharing_mode == SharingMode::Concurrent {
             return Err(RhiError::NotSupported(
                 "concurrent buffer sharing is not supported for buffer creation".into(),
@@ -1730,61 +2514,49 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             .map_err(|e| vk_fail(e, "create buffer"))?;
         // SAFETY: buffer is a valid buffer owned by this device.
         let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let (memory, _) = self
-            .allocator
-            .allocate(
-                // The allocation is rounded up to the atom size, so the end of
-                // the mapping is a multiple of it. `vkFlushMappedMemoryRanges`
-                // with `VK_WHOLE_SIZE` is legal only if the end of the current
-                // mapping is a multiple of `nonCoherentAtomSize` (64 bytes) or
-                // is the end of the memory object, and a buffer whose size is
-                // not a multiple of 64 — a quad's 224 bytes of vertices, for
-                // one — otherwise fails the flush. The extra bytes are never
-                // read or written.
-                align_up(requirements.size, 64),
-                requirements.memory_type_bits,
-                desc.memory_flags,
-            )
-            .map_err(|e| RhiError::BufferCreationError(format!("{e}")))?;
-        // SAFETY: buffer and memory are valid handles owned by this device; memory offset 0
-        // within allocation, meets buffer memory requirements.
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
-            .map_err(|e| RhiError::BufferCreationError(format!("{e:?}")))?;
-
-        let mut mapped = 0usize;
-        if desc.is_host_mappable() {
-            // The whole **allocation** is mapped, not just the buffer's size.
-            //
-            // `vkFlushMappedMemoryRanges` with `VK_WHOLE_SIZE` is legal only if
-            // the end of the current mapping is a multiple of
-            // `nonCoherentAtomSize` (64 bytes) or is the end of the memory
-            // object. Mapping only `desc.size` gives a mapping that ends
-            // mid-object, so the flush is a validation error for every buffer
-            // whose size is not a multiple of 64 — the 36-byte triangle of a
-            // fullscreen pass, for one.
-            //
-            // Mapping the allocation is safe because the allocator gives every
-            // allocation its own dedicated `vk::DeviceMemory`: there is no
-            // neighbouring live data to disturb, which is the same reason the
-            // flush uses `VK_WHOLE_SIZE` at all.
-            let ptr = self.allocator.map(memory, requirements.size)?;
-            mapped = ptr as usize;
+        let alloc = match self.allocator.allocate(
+            requirements.size,
+            requirements.alignment.max(1),
+            requirements.memory_type_bits,
+            desc.memory_flags,
+        ) {
+            Ok(alloc) => alloc,
+            Err(e) => {
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(RhiError::BufferCreationError(format!("{e}")));
+            }
+        };
+        if let Err(e) = unsafe {
+            self.device
+                .bind_buffer_memory(buffer, alloc.memory, alloc.offset)
+        } {
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            self.allocator.free(&alloc);
+            return Err(RhiError::BufferCreationError(format!("{e:?}")));
         }
+
+        let mapped = if desc.is_host_mappable() {
+            alloc.mapped_ptr
+        } else {
+            0usize
+        };
 
         let mut out = Buffer::from_desc(desc.clone());
         out.set_backend(GpuResource {
             handle: buffer.as_raw(),
-            memory: memory.as_raw(),
+            memory: alloc.memory.as_raw(),
+            memory_offset: alloc.offset,
+            alloc_size: alloc.size,
+            memory_type_index: alloc.memory_type_index,
             mapped,
+            slot: 0,
+            generation: 0,
         });
-        // Bug №277: recorded here because this is the only place that owns the
-        // handle exactly once.
-        self.track(
-            TrackedKind::Buffer,
-            buffer.as_raw(),
-            memory.as_raw(),
-            mapped,
-        );
+        let (slot, generation) = self.track(TrackedKind::Buffer, buffer.as_raw(), Some(alloc));
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
 
         if desc.usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS) {
             let address_info = vk::BufferDeviceAddressInfo {
@@ -1802,8 +2574,10 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
     }
 
     fn create_texture(&self, desc: &TextureDesc) -> RhiResult<Texture> {
-        let vk_format = convert::format(desc.format)
-            .ok_or_else(|| RhiError::NotSupported(format!("unsupported format {:?}", desc.format)))?;
+        desc.validate()?;
+        let vk_format = convert::format(desc.format).ok_or_else(|| {
+            RhiError::NotSupported(format!("unsupported format {:?}", desc.format))
+        })?;
         if desc.sharing_mode == SharingMode::Concurrent {
             return Err(RhiError::NotSupported(
                 "concurrent texture sharing is not supported for texture creation".into(),
@@ -1831,29 +2605,53 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             .map_err(|e| RhiError::TextureCreationError(format!("{e:?}")))?;
         // SAFETY: image is a valid image owned by this device.
         let requirements = unsafe { self.device.get_image_memory_requirements(image) };
-        // GPU-resident images use device-local memory; staging uploads later
-        // go through an explicit host-visible staging buffer.
         let required = crate::types::MemoryPropertyFlags::DEVICE_LOCAL;
-        let (memory, _) = self
-            .allocator
-            .allocate(requirements.size, requirements.memory_type_bits, required)
-            .map_err(|e| RhiError::TextureCreationError(format!("{e}")))?;
-        // SAFETY: image and memory are valid handles owned by this device; offset 0 within allocation,
-        // memory satisfies image memory requirements.
-        unsafe { self.device.bind_image_memory(image, memory, 0) }
-            .map_err(|e| RhiError::TextureCreationError(format!("{e:?}")))?;
+        let alloc = match self.allocator.allocate(
+            requirements.size,
+            requirements.alignment.max(1),
+            requirements.memory_type_bits,
+            required,
+        ) {
+            Ok(alloc) => alloc,
+            Err(e) => {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(RhiError::TextureCreationError(format!("{e}")));
+            }
+        };
+        if let Err(e) = unsafe {
+            self.device
+                .bind_image_memory(image, alloc.memory, alloc.offset)
+        } {
+            unsafe { self.device.destroy_image(image, None) };
+            self.allocator.free(&alloc);
+            return Err(RhiError::TextureCreationError(format!("{e:?}")));
+        }
 
         let mut out = Texture::from_desc(desc.clone());
         out.set_backend(GpuResource {
             handle: image.as_raw(),
-            memory: memory.as_raw(),
+            memory: alloc.memory.as_raw(),
+            memory_offset: alloc.offset,
+            alloc_size: alloc.size,
+            memory_type_index: alloc.memory_type_index,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
-        self.track(TrackedKind::Image, image.as_raw(), memory.as_raw(), 0);
+        let (slot, generation) = self.track(TrackedKind::Image, image.as_raw(), Some(alloc));
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
-    fn create_texture_view(&self, texture: &Texture, desc: &TextureViewDesc) -> RhiResult<TextureView> {
+    fn create_texture_view(
+        &self,
+        texture: &Texture,
+        desc: &TextureViewDesc,
+    ) -> RhiResult<TextureView> {
+        desc.validate(texture)?;
         let Some(gpu) = texture.backend() else {
             return Err(RhiError::BackendError(
                 "texture has no GPU image backing".into(),
@@ -1882,20 +2680,35 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         };
         // SAFETY: device valid; image view create info valid (image is a live image on this device,
         // view type/format/range compatible with image properties).
-        let view = unsafe { self.device.create_image_view(&create_info, None) }
-            .map_err(|e| RhiError::TextureCreationError(format!("image view creation failed: {e:?}")))?;
+        let view = unsafe { self.device.create_image_view(&create_info, None) }.map_err(|e| {
+            RhiError::TextureCreationError(format!("image view creation failed: {e:?}"))
+        })?;
 
         let mut out = TextureView::from_parts(texture.clone(), desc.clone());
         out.set_backend(GpuResource {
             handle: view.as_raw(),
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
-        self.track(TrackedKind::ImageView, view.as_raw(), 0, 0);
+        let (slot, generation) = self.track(TrackedKind::ImageView, view.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
     fn create_sampler(&self, desc: &SamplerDesc) -> RhiResult<Sampler> {
+        if !desc.is_valid() {
+            return Err(RhiError::ValidationError(
+                "invalid sampler description".into(),
+            ));
+        }
         // Anisotropy means *more than one* sample, so the predicate is `> 1.0`.
         //
         // It used to be `> 0.0`, which meant a sampler asked for one sample
@@ -1942,9 +2755,18 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: sampler.as_raw(),
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
-        self.track(TrackedKind::Sampler, sampler.as_raw(), 0, 0);
+        let (slot, generation) = self.track(TrackedKind::Sampler, sampler.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
@@ -1968,8 +2790,14 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             // Without this the device may read the previous contents of the
             // range: fine on a coherent integrated heap, stale on a discrete
             // card, where host writes only reach the GPU after a flush.
-            self.allocator
-                .flush(vk::DeviceMemory::from_raw(gpu.memory), data.len() as u64)?;
+            let alloc = VulkanAllocation {
+                memory: vk::DeviceMemory::from_raw(gpu.memory),
+                offset: gpu.memory_offset,
+                size: gpu.alloc_size,
+                memory_type_index: gpu.memory_type_index,
+                mapped_ptr: gpu.mapped,
+            };
+            self.allocator.flush(&alloc, data.len() as u64)?;
             return Ok(());
         }
 
@@ -1979,14 +2807,22 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                 "buffer memory is not host mapped and the buffer lacks transfer usage".into(),
             ));
         }
-        let (staging, staging_memory, ptr) = self.create_staging_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let (staging, staging_alloc, ptr, staging_size) =
+            self.create_staging_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let _staging_guard = StagingBufferGuard {
+            device: self,
+            buffer: staging,
+            alloc: staging_alloc,
+            size: staging_size,
+            armed: true,
+        };
         // SAFETY: ptr points into live device memory mapping (from create_staging_buffer), large enough for data.len().
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
         }
-        self.allocator.flush(staging_memory, data.len() as u64)?;
+        self.allocator.flush(&staging_alloc, data.len() as u64)?;
         let dst = vk::Buffer::from_raw(gpu.handle);
-        let result = self.submit_one_shot(|cb| {
+        self.submit_one_shot(|cb| {
             // SAFETY: cb is a valid command buffer in recording state (owned by this device); staging
             // and dst are valid buffers on this device; region covers full valid range of both buffers.
             unsafe {
@@ -1998,22 +2834,24 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                 self.device.cmd_copy_buffer(cb, staging, dst, &[region]);
             }
             Ok(())
-        });
-        self.destroy_staging_buffer(staging, staging_memory);
-        result
+        })
     }
 
     fn upload_texture(&self, texture: &Texture, data: &[u8]) -> RhiResult<()> {
+        texture.desc().validate()?;
         let Some(gpu) = texture.backend() else {
-            return Err(RhiError::BackendError("texture has no GPU image backing".into()));
+            return Err(RhiError::BackendError(
+                "texture has no GPU image backing".into(),
+            ));
         };
         if texture.array_layers() > 1 {
             return Err(RhiError::NotSupported(
                 "multi-layer texture upload is not supported yet".into(),
             ));
         }
-        let mip_dims: Vec<(u32, u32, u32)> =
-            (0..texture.mip_levels()).map(|m| texture.mip_size(m)).collect();
+        let mip_dims: Vec<(u32, u32, u32)> = (0..texture.mip_levels())
+            .map(|m| texture.mip_size(m))
+            .collect();
         let (regions, total) = Self::texture_upload_regions(texture.format(), &mip_dims)?;
 
         // Bug №177: the size is the plane contract, exactly — data larger than
@@ -2047,12 +2885,20 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             base_array_layer: 0,
             layer_count: texture.array_layers(),
         };
-        let (staging, staging_memory, ptr) = self.create_staging_buffer(total, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let (staging, staging_alloc, ptr, staging_size) =
+            self.create_staging_buffer(total, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let _staging_guard = StagingBufferGuard {
+            device: self,
+            buffer: staging,
+            alloc: staging_alloc,
+            size: staging_size,
+            armed: true,
+        };
         // SAFETY: ptr points into live staging buffer mapping, large enough for `total` bytes (checked above).
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, total as usize);
         }
-        self.allocator.flush(staging_memory, total)?;
+        self.allocator.flush(&staging_alloc, total)?;
         let sampled = texture.is_sampled();
         let result = self.submit_one_shot(|cb| {
             // SAFETY: cb valid, in recording state; image valid and owned by this device; layout
@@ -2095,7 +2941,7 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                         dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                         image,
                         subresource_range: range,
-..Default::default()
+                        ..Default::default()
                     };
                     self.device.cmd_pipeline_barrier(
                         cb,
@@ -2110,7 +2956,6 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             }
             Ok(())
         });
-        self.destroy_staging_buffer(staging, staging_memory);
         // Bug #644: the tracker has to know where the image ended up.
         //
         // The two barriers above are written straight into the command buffer,
@@ -2174,7 +3019,9 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         }
         let words: Vec<u32> = desc
             .code
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let create_info = vk::ShaderModuleCreateInfo {
@@ -2190,9 +3037,18 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: shader.as_raw(),
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
-        self.track(TrackedKind::ShaderModule, shader.as_raw(), 0, 0);
+        let (slot, generation) = self.track(TrackedKind::ShaderModule, shader.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
@@ -2223,9 +3079,19 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: layout.as_raw(),
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
-        self.track(TrackedKind::DescriptorSetLayout, layout.as_raw(), 0, 0);
+        let (slot, generation) =
+            self.track(TrackedKind::DescriptorSetLayout, layout.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
@@ -2274,18 +3140,25 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: vk_set.as_raw(),
             memory: pool.as_raw(),
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         // The pool owns the set: freeing the pool frees every set allocated from
         // it, so the set itself is tracked as zero-`object` rather than tracked
         // separately. Recording the pool is what actually stops the leak.
-        self.track(TrackedKind::DescriptorPool, pool.as_raw(), 0, 0);
+        self.track(TrackedKind::DescriptorPool, pool.as_raw(), None);
         Ok(out)
     }
 
     fn write_descriptors(&self, set: &DescriptorSet, writes: &[DescriptorWrite]) -> RhiResult<()> {
         let Some(set_backend) = set.backend() else {
-            return Err(RhiError::BackendError("descriptor set has no GPU backing".into()));
+            return Err(RhiError::BackendError(
+                "descriptor set has no GPU backing".into(),
+            ));
         };
         let dst_set = vk::DescriptorSet::from_raw(set_backend.handle);
         let mut buffer_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
@@ -2293,15 +3166,12 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         let mut planned: Vec<(u32, u32, vk::DescriptorType, usize, usize)> = Vec::new();
 
         for write in writes {
-            let binding = set
-                .layout()
-                .binding(write.dst_binding)
-                .ok_or_else(|| {
-                    RhiError::BackendError(format!(
-                        "descriptor binding {} not declared in layout",
-                        write.dst_binding
-                    ))
-                })?;
+            let binding = set.layout().binding(write.dst_binding).ok_or_else(|| {
+                RhiError::BackendError(format!(
+                    "descriptor binding {} not declared in layout",
+                    write.dst_binding
+                ))
+            })?;
             let ty = convert::descriptor_type(binding.ty);
             for (i, info) in write.descriptors.iter().enumerate() {
                 let array_element = write.dst_array_element + i as u32;
@@ -2317,7 +3187,13 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                             offset: *offset,
                             range: *size,
                         });
-                        planned.push((write.dst_binding, array_element, ty, buffer_infos.len() - 1, usize::MAX));
+                        planned.push((
+                            write.dst_binding,
+                            array_element,
+                            ty,
+                            buffer_infos.len() - 1,
+                            usize::MAX,
+                        ));
                     }
                     DescriptorInfo::Sampler(sampler) => {
                         let sampler_handle = sampler
@@ -2333,7 +3209,13 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                             image_view: vk::ImageView::null(),
                             image_layout: vk::ImageLayout::UNDEFINED,
                         });
-                        planned.push((write.dst_binding, array_element, ty, usize::MAX, image_infos.len() - 1));
+                        planned.push((
+                            write.dst_binding,
+                            array_element,
+                            ty,
+                            usize::MAX,
+                            image_infos.len() - 1,
+                        ));
                     }
                     DescriptorInfo::Texture(view, sampler) => {
                         let Some(v) = view.backend() else {
@@ -2365,7 +3247,9 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                         };
                         if let Some(s) = sampler {
-                            if is_depth && !s.is_comparison() && s.desc().mag_filter == crate::FilterMode::Linear
+                            if is_depth
+                                && !s.is_comparison()
+                                && s.desc().mag_filter == crate::FilterMode::Linear
                             {
                                 return Err(RhiError::BackendError(
                                     "a depth texture may only be sampled with a comparison sampler \
@@ -2390,7 +3274,13 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                             image_view: vk::ImageView::from_raw(v.handle),
                             image_layout,
                         });
-                        planned.push((write.dst_binding, array_element, ty, usize::MAX, image_infos.len() - 1));
+                        planned.push((
+                            write.dst_binding,
+                            array_element,
+                            ty,
+                            usize::MAX,
+                            image_infos.len() - 1,
+                        ));
                     }
                     DescriptorInfo::AccelerationStructure(_) => {
                         return Err(RhiError::NotSupported(
@@ -2437,6 +3327,11 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         desc: &ComputePipelineDesc,
         layout: &DescriptorSetLayout,
     ) -> RhiResult<ComputePipeline> {
+        if !desc.is_valid() {
+            return Err(RhiError::PipelineCreationError(
+                "compute pipeline description is invalid".into(),
+            ));
+        }
         let Some(shader_backend) = desc.shader_module().backend() else {
             return Err(RhiError::BackendError(
                 "compute shader module has no GPU backing".into(),
@@ -2474,11 +3369,8 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         // SAFETY: device valid; create_info valid (shader module and layout are live handles on this device).
         // Bug №787: the device's pipeline cache, not `null()` — see `pipeline_cache_handle`.
         let mut pipeline = unsafe {
-            self.device.create_compute_pipelines(
-                self.pipeline_cache_handle(),
-                &[create_info],
-                None,
-            )
+            self.device
+                .create_compute_pipelines(self.pipeline_cache_handle(), &[create_info], None)
         }
         .map_err(|e| RhiError::PipelineCreationError(format!("create compute pipeline: {e:?}")))?;
         let pipeline = pipeline.remove(0);
@@ -2487,21 +3379,20 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: pipeline.as_raw(),
             memory: pipeline_layout.as_raw(),
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         // Layout before pipeline, so reverse-order teardown destroys the pipeline first.
-        self.track(
-            TrackedKind::PipelineLayout,
-            pipeline_layout.as_raw(),
-            0,
-            0,
-        );
-        self.track(
-            TrackedKind::ComputePipeline,
-            pipeline.as_raw(),
-            0,
-            0,
-        );
+        let _ = self.track(TrackedKind::PipelineLayout, pipeline_layout.as_raw(), None);
+        let (slot, generation) = self.track(TrackedKind::ComputePipeline, pipeline.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
@@ -2514,15 +3405,15 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         group_count_z: u32,
     ) -> RhiResult<()> {
         let Some(backend) = pipeline.backend() else {
-            return Err(RhiError::BackendError("compute pipeline has no GPU backing".into()));
+            return Err(RhiError::BackendError(
+                "compute pipeline has no GPU backing".into(),
+            ));
         };
         let vk_pipeline = vk::Pipeline::from_raw(backend.handle);
         let vk_layout = vk::PipelineLayout::from_raw(backend.memory);
         let vk_sets: Option<Vec<vk::DescriptorSet>> = sets
             .iter()
-            .map(|s| {
-                s.backend().map(|g| vk::DescriptorSet::from_raw(g.handle))
-            })
+            .map(|s| s.backend().map(|g| vk::DescriptorSet::from_raw(g.handle)))
             .collect();
         let vk_sets = vk_sets.ok_or_else(|| {
             RhiError::BackendError("bound descriptor set has no GPU backing".into())
@@ -2544,11 +3435,11 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                         &[],
                     );
                 }
-                self.device.cmd_dispatch(cb, group_count_x, group_count_y, group_count_z);
+                self.device
+                    .cmd_dispatch(cb, group_count_x, group_count_y, group_count_z);
                 let barrier = vk::MemoryBarrier {
                     src_access_mask: vk::AccessFlags::SHADER_WRITE,
-                    dst_access_mask: vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::TRANSFER_READ,
+                    dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
                     ..Default::default()
                 };
                 self.device.cmd_pipeline_barrier(
@@ -2572,8 +3463,14 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         if backend.mapped == 0 {
             return Ok(());
         }
-        self.allocator
-            .invalidate(vk::DeviceMemory::from_raw(backend.memory), buffer.size())
+        let alloc = VulkanAllocation {
+            memory: vk::DeviceMemory::from_raw(backend.memory),
+            offset: backend.memory_offset,
+            size: backend.alloc_size,
+            memory_type_index: backend.memory_type_index,
+            mapped_ptr: backend.mapped,
+        };
+        self.allocator.invalidate(&alloc, buffer.size())
     }
 
     fn download_buffer(&self, buffer: &Buffer, offset: u64, size: u64) -> RhiResult<Vec<u8>> {
@@ -2583,7 +3480,10 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         if size == 0 {
             return Ok(Vec::new());
         }
-        if offset.checked_add(size).is_none_or(|end| end > buffer.size()) {
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > buffer.size())
+        {
             return Err(RhiError::BackendError(format!(
                 "download range {}..{} exceeds buffer size {}",
                 offset,
@@ -2592,7 +3492,15 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             )));
         }
         let src = vk::Buffer::from_raw(backend.handle);
-        let (staging, staging_memory, ptr) = self.create_staging_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let (staging, staging_alloc, ptr, staging_size) =
+            self.create_staging_buffer(size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let _staging_guard = StagingBufferGuard {
+            device: self,
+            buffer: staging,
+            alloc: staging_alloc,
+            size: staging_size,
+            armed: true,
+        };
         let result = self.submit_one_shot(|cb| {
             // SAFETY: cb valid, in recording state; src and staging are valid buffers on this device;
             // barrier covers the exact [offset, offset+size) range being copied, which was bounds-checked above.
@@ -2626,16 +3534,16 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             Ok(())
         });
         if let Err(e) = result {
-            self.destroy_staging_buffer(staging, staging_memory);
             return Err(e);
         }
         // The device wrote this range; without an invalidate the host may read the
         // contents the range held before the copy.
-        self.allocator.invalidate(staging_memory, size)?;
+        if let Err(e) = self.allocator.invalidate(&staging_alloc, size) {
+            return Err(e);
+        }
         // SAFETY: ptr is the live mapped pointer from create_staging_buffer, covering `size` bytes;
-        // to_vec() copies out before staging buffer is destroyed on the next line.
+        // to_vec() copies out before staging buffer is destroyed by the guard.
         let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
-        self.destroy_staging_buffer(staging, staging_memory);
         Ok(data)
     }
 
@@ -2648,200 +3556,37 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         let Some(backend) = texture.backend() else {
             return Err(RhiError::BackendError("texture has no GPU backing".into()));
         };
-        let planes = Self::copy_planes_for(texture.format()).ok_or_else(|| {
-            RhiError::NotSupported(format!(
-                "downloads for texture format {:?} are not supported",
-                texture.format()
-            ))
-        })?;
-        // Bug №177: the readback plane follows the FORMAT, not the usage
-        // flags. `is_depth_stencil()` is a usage predicate, so a depth format
-        // without the attachment usage took the COLOR branch (an invalid
-        // aspect for a depth image) and `S8_UINT` took DEPTH. The first plane
-        // of the copy planes is the one the readback returns: DEPTH for a
-        // depth format, STENCIL for a stencil-only one, COLOR otherwise. Its
-        // size is the plane's transfer size — 4 bytes per texel for D32S8's
-        // depth plane, not format_size's whole-format 8 — so the readback
-        // returns that plane and nothing else.
-        let (aspect, plane_bpp) = planes[0];
-        let bpp = plane_bpp as u64;
-        let (width, height, depth) = texture.mip_size(mip_level);
-        let row_pitch = align_up(width as u64 * bpp, 4);
-        let total = row_pitch
-            .checked_mul(height as u64)
-            .and_then(|v| v.checked_mul(depth as u64))
-            .ok_or_else(|| RhiError::BackendError("texture download size overflow".into()))?;
-        if total == 0 {
-            return Ok(Vec::new());
-        }
-
-        let image = vk::Image::from_raw(backend.handle);
-        let (staging, staging_memory, ptr) =
-            self.create_staging_buffer(total, vk::BufferUsageFlags::TRANSFER_DST)?;
-
-        // Bug №299: the old layout came from the usage flags, which say what an
-        // image *may* be used for, not where it is. A texture declared
-        // `COLOR_ATTACHMENT` may equally be in `SHADER_READ_ONLY_OPTIMAL`, and a
-        // barrier claiming `COLOR_ATTACHMENT_OPTIMAL` for an image in
-        // `TRANSFER_SRC_OPTIMAL` is `VUID-vkCmdDraw-None-09600` — reported at a
-        // draw, nowhere near the cause, with the readback returning nothing.
-        //
-        // So the layout is read from tracking. An untracked image means the tracker
-        // has no opinion — a swapchain image, whose layout belongs to whoever owns
-        // it — and that case now fails loudly instead of guessing. Guessing is what
-        // made this wrong in the first place.
         let old_layout = self.image_layout(backend.handle).ok_or_else(|| {
             RhiError::BackendError(
                 "cannot download a texture whose layout is not tracked: the backend \
                  does not know what layout this image is in, and guessing from its \
                  usage flags produces an invalid barrier. Images created through this \
                  device are tracked; images adopted from elsewhere (swapchain) are \
-                 not, and must be transitioned by the caller first"
+                 not, and must be transitioned by the caller first. Use \
+                 download_texture_with_layout for externally-owned images when the \
+                 caller knows the current layout."
                     .into(),
             )
         })?;
-
-        // The access masks follow from the *old* layout, not from usage. A layout
-        // says who last touched the image, which is exactly what a barrier's source
-        // access has to describe.
-        let (src_access, src_stage) = match old_layout {
-            l if l == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            ),
-            l if l == vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-            ),
-            // A depth image that has been read by a shader - the shadow map
-            // after the lighting pass has sampled it - sits in this layout, and
-            // the fallback below claims `SHADER_WRITE` at the fragment stage.
-            // That is the wrong access and the wrong stage: the depth was
-            // written by the depth test, in the late fragment tests, and the
-            // copy could therefore read the depth *before* the write landed.
-            // The symptom is a shadow map that reads back as nothing but the
-            // clear value, with no error anywhere: the barrier is legal, it
-            // just does not wait for what it has to wait for.
-            l if l == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL => (
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ,
-                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
-            ),
-            l if l == vk::ImageLayout::TRANSFER_DST_OPTIMAL => (
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::TRANSFER,
-            ),
-            l if l == vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
-                // The image was already a transfer source — a previous readback
-                // left it there, and the tracker now says so (Bug #644). Without
-                // this arm the fallback claimed `SHADER_WRITE`, which is both the
-                // wrong access and the wrong stage: the spec wants
-                // `TRANSFER_READ` for a source that was read by a transfer.
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::TRANSFER,
-            ),
-            l if l == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
-                vk::AccessFlags::SHADER_READ,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-            ),
-            _ => (vk::AccessFlags::SHADER_WRITE, vk::PipelineStageFlags::FRAGMENT_SHADER),
-        };
-
-        let result = self.submit_one_shot(|cb| {
-            // SAFETY: cb valid, in recording state; image is a live image on this device;
-            // barrier describes the exact mip/layer being downloaded and matches the layout
-            // transition (old_layout -> TRANSFER_SRC_OPTIMAL) before the copy below.
-            unsafe {
-                let barrier = vk::ImageMemoryBarrier {
-                    src_access_mask: src_access,
-                    dst_access_mask: vk::AccessFlags::TRANSFER_READ,
-                    old_layout,
-                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
-                        base_mip_level: mip_level,
-                        level_count: 1,
-                        base_array_layer: array_layer,
-                        layer_count: 1,
-                    },
-                    ..Default::default()
-                };
-                self.device.cmd_pipeline_barrier(
-                    cb,
-                    // Bug №299: was `ALL_COMMANDS` with no reason. That is legal and
-                    // it is also the weakest possible statement — it says nothing
-                    // about which access is being waited for, so a later refactor can
-                    // change `src_access_mask` and the stage mask stays as wide as
-                    // everything, hiding the mistake. The stage now follows the
-                    // layout the image is actually in.
-                    src_stage,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    std::slice::from_ref(&barrier),
-                );
-                let region = vk::BufferImageCopy {
-                    buffer_offset: 0,
-                    buffer_row_length: (row_pitch / bpp) as u32,
-                    buffer_image_height: 0,
-                    image_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: aspect,
-                        mip_level,
-                        base_array_layer: array_layer,
-                        layer_count: 1,
-                    },
-                    image_offset: vk::Offset3D::default(),
-                    image_extent: vk::Extent3D {
-                        width,
-                        height,
-                        depth,
-                    },
-                };
-                self.device.cmd_copy_image_to_buffer(
-                    cb,
-                    image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    staging,
-                    &[region],
-                );
-            }
-            Ok(())
-        });
-        if let Err(e) = result {
-            self.destroy_staging_buffer(staging, staging_memory);
-            return Err(e);
-        }
-
-        // Bug #644: the readback moved the image into `TRANSFER_SRC_OPTIMAL`
-        // and did not put it back, so the tracker had to be told or the next
-        // barrier would name a layout the image is no longer in. The old
-        // layout is not restored on purpose — the image really is in
-        // `TRANSFER_SRC_OPTIMAL` now, and a tracker that claimed otherwise
-        // would be the same class of lie this function was fixed for.
-        self.note_image_layout(backend.handle, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-
-        // Same reason as the buffer readback: the device wrote this range, so the host
-        // must not read it before the write is made visible.
-        self.allocator.invalidate(staging_memory, total)?;
-        // SAFETY: ptr is the live mapped pointer from create_staging_buffer, covering `total` bytes;
-        // raw is used to copy out rows before staging buffer is destroyed at end of function.
-        let raw = unsafe { std::slice::from_raw_parts(ptr, total as usize) };
-        let tight_row = width as usize * bpp as usize;
-        let mut out = Vec::with_capacity(tight_row * height as usize * depth as usize);
-        for z in 0..depth as usize {
-            for y in 0..height as usize {
-                let start = (z * height as usize + y) * row_pitch as usize;
-                out.extend_from_slice(&raw[start..start + tight_row]);
-            }
-        }
-        self.destroy_staging_buffer(staging, staging_memory);
-        Ok(out)
+        self.download_texture_with_vk_layout(texture, mip_level, array_layer, old_layout, true)
     }
 
+    fn download_texture_with_layout(
+        &self,
+        texture: &Texture,
+        mip_level: u32,
+        array_layer: u32,
+        layout: crate::resource::TextureLayout,
+    ) -> RhiResult<Vec<u8>> {
+        let vk_layout = convert::texture_layout(layout);
+        // If the backend tracks this image, keep tracker consistent. For
+        // externally-owned/untracked images (swapchain), caller owns layout.
+        let tracked = texture
+            .backend()
+            .and_then(|b| self.image_layout(b.handle))
+            .is_some();
+        self.download_texture_with_vk_layout(texture, mip_level, array_layer, vk_layout, tracked)
+    }
     fn create_render_pass(&self, desc: &RenderPassDesc) -> RhiResult<RenderPass> {
         let attachments: Vec<vk::AttachmentDescription> = desc
             .attachments
@@ -2902,10 +3647,13 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                         layout: convert::texture_layout(r.layout),
                     })
                     .collect(),
-                depth: s.depth_stencil_attachment.as_ref().map(|r| vk::AttachmentReference {
-                    attachment: r.attachment,
-                    layout: convert::texture_layout(r.layout),
-                }),
+                depth: s
+                    .depth_stencil_attachment
+                    .as_ref()
+                    .map(|r| vk::AttachmentReference {
+                        attachment: r.attachment,
+                        layout: convert::texture_layout(r.layout),
+                    }),
                 preserve: s.preserve_attachments.clone(),
             })
             .collect();
@@ -2991,9 +3739,18 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: render_pass.as_raw(),
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
-        self.track(TrackedKind::RenderPass, render_pass.as_raw(), 0, 0);
+        let (slot, generation) = self.track(TrackedKind::RenderPass, render_pass.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
@@ -3034,9 +3791,18 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: framebuffer.as_raw(),
             memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
-        self.track(TrackedKind::Framebuffer, framebuffer.as_raw(), 0, 0);
+        let (slot, generation) = self.track(TrackedKind::Framebuffer, framebuffer.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
@@ -3046,6 +3812,11 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         render_pass: &RenderPass,
         set_layouts: &[&DescriptorSetLayout],
     ) -> RhiResult<GraphicsPipeline> {
+        if !desc.is_valid() {
+            return Err(RhiError::PipelineCreationError(
+                "graphics pipeline description is invalid".into(),
+            ));
+        }
         let Some(render_pass_backend) = render_pass.backend() else {
             return Err(RhiError::BackendError(
                 "graphics pipeline render pass has no GPU backing".into(),
@@ -3091,11 +3862,9 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
                 ));
             };
             module_handles.push(vk::ShaderModule::from_raw(module.handle));
-            entry_names.push(
-                CString::new(stage.entry_point.as_bytes()).map_err(|_| {
-                    RhiError::ShaderCompilationError("invalid entry point name".into())
-                })?,
-            );
+            entry_names.push(CString::new(stage.entry_point.as_bytes()).map_err(|_| {
+                RhiError::ShaderCompilationError("invalid entry point name".into())
+            })?);
         }
         let stages: Vec<vk::PipelineShaderStageCreateInfo> = desc
             .shader_stages
@@ -3187,20 +3956,21 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
             ..Default::default()
         };
 
-        let depth_stencil = desc.depth_stencil_state.as_ref().map(|d| {
-            vk::PipelineDepthStencilStateCreateInfo {
-                depth_test_enable: d.depth_test_enable as u32,
-                depth_write_enable: d.depth_write_enable as u32,
-                depth_compare_op: convert::compare_op(d.depth_compare_op),
-                depth_bounds_test_enable: d.depth_bounds_test_enable as u32,
-                min_depth_bounds: d.min_depth_bounds,
-                max_depth_bounds: d.max_depth_bounds,
-                stencil_test_enable: d.stencil_test_enable as u32,
-                front: convert::stencil_op_state(&d.front),
-                back: convert::stencil_op_state(&d.back),
-                ..Default::default()
-            }
-        });
+        let depth_stencil =
+            desc.depth_stencil_state
+                .as_ref()
+                .map(|d| vk::PipelineDepthStencilStateCreateInfo {
+                    depth_test_enable: d.depth_test_enable as u32,
+                    depth_write_enable: d.depth_write_enable as u32,
+                    depth_compare_op: convert::compare_op(d.depth_compare_op),
+                    depth_bounds_test_enable: d.depth_bounds_test_enable as u32,
+                    min_depth_bounds: d.min_depth_bounds,
+                    max_depth_bounds: d.max_depth_bounds,
+                    stencil_test_enable: d.stencil_test_enable as u32,
+                    front: convert::stencil_op_state(&d.front),
+                    back: convert::stencil_op_state(&d.back),
+                    ..Default::default()
+                });
 
         let blend_attachments: Vec<vk::PipelineColorBlendAttachmentState> = desc
             .color_blend_state
@@ -3297,18 +4067,22 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         out.set_backend(GpuResource {
             handle: pipeline.as_raw(),
             memory: pipeline_layout.as_raw(),
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         // The layout is registered before the pipeline that uses it, so unwinding the
         // reverse order destroys the pipeline first. Registering it after would
         // leave the pipeline referring to a destroyed layout.
-        self.track(
-            TrackedKind::PipelineLayout,
-            pipeline_layout.as_raw(),
-            0,
-            0,
-        );
-        self.track(TrackedKind::GraphicsPipeline, pipeline.as_raw(), 0, 0);
+        let _ = self.track(TrackedKind::PipelineLayout, pipeline_layout.as_raw(), None);
+        let (slot, generation) = self.track(TrackedKind::GraphicsPipeline, pipeline.as_raw(), None);
+        if let Some(b) = out.backend_mut() {
+            b.slot = slot;
+            b.generation = generation;
+        }
         Ok(out)
     }
 
@@ -3410,18 +4184,19 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         // attachment with a load operation and no clear value is invalid, so
         // `clear` is mandatory and the value must reach the CPU.
         let mut desc = self.presentation_render_pass_desc(format)?;
-        desc.attachments.push(crate::command::pass::render::AttachmentDescription {
-            format: depth_format,
-            samples: SampleCount::X1,
-            load_op: crate::command::pass::render::LoadOp::Clear,
-            store_op: crate::command::pass::render::StoreOp::Store,
-            stencil_load_op: crate::command::pass::render::LoadOp::DontCare,
-            stencil_store_op: crate::command::pass::render::StoreOp::DontCare,
-            initial_layout: TextureLayout::Undefined,
-            // Stays a depth attachment: nothing else reads it, and the next
-            // frame clears it again anyway.
-            final_layout: TextureLayout::DepthStencilAttachmentOptimal,
-        });
+        desc.attachments
+            .push(crate::command::pass::render::AttachmentDescription {
+                format: depth_format,
+                samples: SampleCount::X1,
+                load_op: crate::command::pass::render::LoadOp::Clear,
+                store_op: crate::command::pass::render::StoreOp::Store,
+                stencil_load_op: crate::command::pass::render::LoadOp::DontCare,
+                stencil_store_op: crate::command::pass::render::StoreOp::DontCare,
+                initial_layout: TextureLayout::Undefined,
+                // Stays a depth attachment: nothing else reads it, and the next
+                // frame clears it again anyway.
+                final_layout: TextureLayout::DepthStencilAttachmentOptimal,
+            });
         desc.subpasses[0].depth_stencil_attachment =
             Some(crate::command::pass::render::AttachmentReference {
                 attachment: 1,
@@ -3453,7 +4228,9 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         index_buffer: Option<(&Buffer, u32)>,
         index_type: IndexType,
         vertex_count: u32,
+        instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
         index_count: u32,
         first_index: u32,
         vertex_offset: i32,
@@ -3525,17 +4302,17 @@ fn render_finished_semaphore(&self) -> vk::Semaphore {
         if index_buffer.is_some() {
             commands.push(crate::command::commands::Command::DrawIndexed {
                 index_count,
-                instance_count: 1,
+                instance_count,
                 first_index,
                 vertex_offset,
-                first_instance: 0,
+                first_instance,
             });
         } else {
             commands.push(crate::command::commands::Command::Draw {
                 vertex_count,
-                instance_count: 1,
+                instance_count,
                 first_vertex,
-                first_instance: 0,
+                first_instance,
             });
         }
 
@@ -3561,28 +4338,39 @@ impl Drop for VulkanLogicalDeviceResource {
             // is still valid — stored as a plain field it would only run its
             // own `Drop` after this body, i.e. after `vkDestroyDevice` below.
             drop(self.pipeline_cache.take());
-            // Reported, not ignored. A nonzero count means the caller created
-            // something this backend has no kind recorded for, and that leak is
-            // then the backend's fault rather than the caller's.
+            // #177/#277: device-lifetime sync/command objects are tracked, so
+            // destroy_tracked releases them consistently with RHI resources.
             let leaked = self.destroy_tracked();
             if leaked > 0 {
-                eprintln!("[rhi/vulkan] released {leaked} GPU objects at device teardown");
+                eprintln!(
+                    "[rhi/vulkan] released {leaked} GPU objects at device teardown: {}",
+                    self.tracked_object_summary()
+                );
             }
-            for fence in &self.submit_fences {
-            self.device.destroy_fence(*fence, None);
-        }
-        // The present semaphores live in a mutex because the pool grows when a
-        // swapchain with more images is built.
-        if let Ok(pool) = self.render_finished.lock() {
-            for semaphore in pool.iter().chain(self.image_acquired.iter()) {
-                self.device.destroy_semaphore(*semaphore, None);
+            // #834/#805: destroy reusable staging buffers. They are not tracked
+            // as RHI resources, so drain them explicitly before device teardown.
+            let staging = match self.staging_pool.lock() {
+                Ok(mut pool) => std::mem::take(&mut *pool),
+                Err(poisoned) => {
+                    eprintln!(
+                        "[rhi/vulkan] staging pool lock poisoned during teardown; draining recovered pool"
+                    );
+                    std::mem::take(&mut *poisoned.into_inner())
+                }
+            };
+            if !staging.is_empty() {
+                let staging_bytes: u64 = staging.iter().map(|b| b.buffer_size).sum();
+                eprintln!(
+                    "[rhi/vulkan] draining {} pooled staging buffer(s) ({} bytes) at device teardown",
+                    staging.len(),
+                    staging_bytes
+                );
             }
-        }
-              // Every per-slot fence and semaphore above is destroyed in the same
-              // loop. `device_wait_idle` above has already drained the device, so
-              // none of them can still be referenced by an in-flight present.
-              self.device.destroy_command_pool(self.command_pool, None);
-              self.device.destroy_device(None);
+            for buf in staging {
+                self.device.destroy_buffer(buf.buffer, None);
+                self.allocator.free(&buf.alloc);
+            }
+            self.device.destroy_device(None);
         }
     }
 }
@@ -3679,7 +4467,7 @@ fn submit_semaphores(
 
 #[cfg(test)]
 mod teardown_coverage {
-    use super::{ALL_TRACKED_KINDS, TrackedKind, TEARDOWN_ORDER};
+    use super::{TrackedKind, ALL_TRACKED_KINDS, TEARDOWN_ORDER};
     use crate::backend::common::ReleaseKind;
     #[test]
     fn teardown_order_covers_every_tracked_kind() {
@@ -3724,6 +4512,7 @@ mod teardown_coverage {
             ReleaseKind::Sampler,
             ReleaseKind::ShaderModule,
             ReleaseKind::DescriptorSetLayout,
+            ReleaseKind::DescriptorSet,
             ReleaseKind::DescriptorPool,
             ReleaseKind::PipelineLayout,
             ReleaseKind::RenderPass,
@@ -3742,8 +4531,7 @@ mod teardown_coverage {
                 .filter(|other| TrackedKind::from_release(**other) == mapped)
                 .count();
             assert_eq!(
-                duplicates,
-                1,
+                duplicates, 1,
                 "{kind:?} and {duplicates} other release kinds all map to {mapped:?}"
             );
         }
@@ -3857,8 +4645,7 @@ mod presentation_semaphores {
         // One-shot work signals nothing, so there is no present semaphore to
         // hand it — the call below does not even take one.
 
-        let (wait, signal) =
-            submit_semaphores(SubmitKind::OneShot, 0, &image_acquired, None);
+        let (wait, signal) = submit_semaphores(SubmitKind::OneShot, 0, &image_acquired, None);
         assert!(
             wait.is_none(),
             "one-shot work must not wait on the presentation engine's handover \
@@ -3935,7 +4722,10 @@ mod depth_stencil_copy_planes {
             .expect("a depth/stencil format must be uploadable");
         assert_eq!(
             planes,
-            vec![(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)],
+            vec![
+                (vk::ImageAspectFlags::DEPTH, 4),
+                (vk::ImageAspectFlags::STENCIL, 1)
+            ],
             "D32S8: the DEPTH plane takes 4 bytes per texel, STENCIL takes 1 — \
              format_size's whole-format 8 describes neither plane"
         );
@@ -3943,7 +4733,10 @@ mod depth_stencil_copy_planes {
             .expect("a depth/stencil format must be uploadable");
         assert_eq!(
             planes,
-            vec![(vk::ImageAspectFlags::DEPTH, 4), (vk::ImageAspectFlags::STENCIL, 1)]
+            vec![
+                (vk::ImageAspectFlags::DEPTH, 4),
+                (vk::ImageAspectFlags::STENCIL, 1)
+            ]
         );
     }
 
@@ -4005,7 +4798,10 @@ mod depth_stencil_copy_planes {
             regions[1].image_subresource.aspect_mask,
             vk::ImageAspectFlags::DEPTH
         );
-        assert_eq!(regions[1].buffer_offset, 16384, "mip 1 sits after mip 0 of the depth plane");
+        assert_eq!(
+            regions[1].buffer_offset, 16384,
+            "mip 1 sits after mip 0 of the depth plane"
+        );
         assert_eq!(
             regions[2].image_subresource.aspect_mask,
             vk::ImageAspectFlags::STENCIL
@@ -4036,5 +4832,81 @@ mod depth_stencil_copy_planes {
         assert_eq!(regions[0].buffer_offset, 0);
         assert_eq!(regions[0].buffer_row_length, 64);
         assert_eq!(total, 64 * 64 * 4);
+    }
+}
+
+#[cfg(test)]
+mod slot_registry_tests {
+    use super::SlotRegistry;
+
+    #[test]
+    fn allocate_returns_nonzero_slot_and_generation() {
+        let mut reg = SlotRegistry::new();
+        let (slot, gen) = reg.allocate();
+        assert_ne!(slot, 0);
+        assert_ne!(gen, 0);
+        assert!(reg.is_alive(slot, gen));
+    }
+
+    #[test]
+    fn release_retires_slot_and_rejects_stale_generation() {
+        let mut reg = SlotRegistry::new();
+        let (slot, gen) = reg.allocate();
+        assert!(reg.release(slot, gen));
+        assert!(!reg.is_alive(slot, gen));
+        // stale generation must be rejected
+        assert!(!reg.release(slot, gen));
+    }
+
+    #[test]
+    fn reused_slot_gets_new_generation() {
+        let mut reg = SlotRegistry::new();
+        let (slot, gen1) = reg.allocate();
+        assert!(reg.release(slot, gen1));
+        let (slot2, gen2) = reg.allocate();
+        assert_eq!(slot, slot2, "freed slot should be reused");
+        assert_ne!(gen1, gen2, "reused slot must bump generation");
+        assert!(reg.is_alive(slot2, gen2));
+        assert!(
+            !reg.release(slot2, gen1),
+            "old generation must not release reused slot"
+        );
+    }
+
+    #[test]
+    fn generation_zero_is_legacy_raw_fallback() {
+        let mut reg = SlotRegistry::new();
+        assert!(reg.release(0, 0));
+        assert!(reg.release(123, 0));
+    }
+}
+
+#[cfg(test)]
+mod staging_pool_helpers {
+    use super::staging_size_class;
+
+    /// Bug #834: staging uploads/downloads reuse size-classed buffers. The class
+    /// must round up to a power of two and never return zero/smaller than the
+    /// minimum class, otherwise a tiny request could thrash allocations or an
+    /// oversized request could be placed into an undersized pooled buffer.
+    #[test]
+    fn staging_size_class_rounds_up_to_power_of_two_with_minimum() {
+        assert_eq!(staging_size_class(0), 4096);
+        assert_eq!(staging_size_class(1), 4096);
+        assert_eq!(staging_size_class(4096), 4096);
+        assert_eq!(staging_size_class(4097), 8192);
+        assert_eq!(staging_size_class(8192), 8192);
+        assert_eq!(staging_size_class(8193), 16384);
+        assert_eq!(staging_size_class(64 * 1024), 64 * 1024);
+    }
+
+    /// #834/#805 hardening: extreme values must not panic. If the next power of
+    /// two is not representable, fall back to the clamped size.
+    #[test]
+    fn staging_size_class_extreme_values_do_not_panic() {
+        assert_eq!(staging_size_class(u64::MAX), u64::MAX);
+        let above_half = (1u64 << 63) + 1;
+        assert_eq!(staging_size_class(above_half), above_half);
+        assert_eq!(staging_size_class(1u64 << 63), 1u64 << 63);
     }
 }

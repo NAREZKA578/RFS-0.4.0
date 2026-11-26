@@ -35,9 +35,9 @@ use std::time::Duration;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use rfs_client::render::graph::node::RenderPassNode;
 use rfs_client::render::graph::RenderGraph;
+use rfs_client::render::particles::{ParticleEmitter, ParticleEmitterConfig, ParticleSystem};
 use rfs_client::render::passes::particle_composite::ParticleCompositePass;
 use rfs_client::render::passes::particles::{ParticleConfig, ParticlePass};
-use rfs_client::render::particles::{ParticleEmitter, ParticleEmitterConfig, ParticleSystem};
 use rfs_client::render::scene::Scene;
 use rfs_client::render::{EmitterShape, RenderContext};
 use rhi::core::device::DeviceDesc;
@@ -53,12 +53,12 @@ use rhi::{
 };
 
 const EXTENT: u32 = 64;
-const PARTICLE_SHADER: &[u8] = include_bytes!("../assets/shaders/particle.spv");
-const PATTERN_SHADER: &[u8] = include_bytes!("../assets/shaders/fullscreen.spv");
+const PARTICLE_SHADER: &[u8] = include_bytes!("../../../assets/shaders/particle.spv");
+const PATTERN_SHADER: &[u8] = include_bytes!("../../../assets/shaders/fullscreen.spv");
 // The composite draws no shader of its own: it reuses the resolve program —
 // one oversized triangle from the vertex index, the source read with
 // `textureLoad`.
-const COMPOSITE_SHADER: &[u8] = include_bytes!("../assets/shaders/composite.spv");
+const COMPOSITE_SHADER: &[u8] = include_bytes!("../../../assets/shaders/composite.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -234,6 +234,8 @@ fn the_composite_blends_the_particles_over_a_preserved_frame() {
             &[],
             None,
             3,
+            1,
+            0,
             0,
             &[ClearValue::color(0.0, 0.0, 0.0, 1.0)],
         )
@@ -546,6 +548,8 @@ fn the_composite_composites_nothing_when_nothing_is_live() {
             &[],
             None,
             3,
+            1,
+            0,
             0,
             &[ClearValue::color(0.0, 0.0, 0.0, 1.0)],
         )

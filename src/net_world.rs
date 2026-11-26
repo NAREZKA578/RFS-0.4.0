@@ -125,7 +125,7 @@ const HULL_TILT_BLEND: f32 = 0.55;
 // ------------------------------------------------------------- slots
 
 /// One computed transform, ready to be written into a scene entity.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct StoredTransform {
     position: Vec3,
     rotation: Quat,
@@ -231,12 +231,8 @@ impl ServerWorldView {
                 scale: 1.0,
             });
 
-        let ship_slots = Self::spawn_pool(
-            scene,
-            "server ship",
-            SERVER_SHIP_POOL,
-            ship_mesh.cloned(),
-        );
+        let ship_slots =
+            Self::spawn_pool(scene, "server ship", SERVER_SHIP_POOL, ship_mesh.cloned());
         let player_mesh = Self::marker_mesh(device, "server-player", SERVER_PLAYER_SIZE)?;
         let projectile_mesh =
             Self::marker_mesh(device, "server-projectile", SERVER_PROJECTILE_SIZE)?;
@@ -326,8 +322,32 @@ impl ServerWorldView {
         // protocol's whole known world, so absence here is the protocol
         // telling us the entity is gone from view.
         Self::release_absent(&mut self.ships, &mut self.ship_slots, &snapshot.entities);
-        Self::release_absent(&mut self.players, &mut self.player_slots, &snapshot.entities);
+        Self::release_absent(
+            &mut self.players,
+            &mut self.player_slots,
+            &snapshot.entities,
+        );
         self.release_projectiles_absent(&snapshot.projectiles);
+
+        // Reset all still-claimed slots to the parked sentinel so persistent
+        // entities are rewritten this frame, while a duplicate entity id in the
+        // same snapshot can be detected after its first real write (#918).
+        let parked = PoolSlot::parked_transform();
+        for &slot in self.ships.values() {
+            if let Some(entry) = self.ship_slots.get_mut(slot) {
+                entry.content = Some(parked);
+            }
+        }
+        for &slot in self.players.values() {
+            if let Some(entry) = self.player_slots.get_mut(slot) {
+                entry.content = Some(parked);
+            }
+        }
+        for &slot in self.projectiles.values() {
+            if let Some(entry) = self.projectile_slots.get_mut(slot) {
+                entry.content = Some(parked);
+            }
+        }
 
         self.drawn_ships = 0;
         self.drawn_players = 0;
@@ -358,13 +378,11 @@ impl ServerWorldView {
         // in the view — interest never drops our own hull, but a kick, a
         // layer stall or a bug must not leave the camera chasing a ghost —
         // it clears until the hull is seen again.
-        if !self.our_ship.map_or(false, |ship| {
+        if !self.our_ship.is_some_and(|ship| {
             snapshot
                 .entities
                 .iter()
-                .any(|entity| {
-                    entity.entity_type == EntityType::Ship && entity.entity_id.0 == ship
-                })
+                .any(|entity| entity.entity_type == EntityType::Ship && entity.entity_id.0 == ship)
         }) {
             self.anchor = None;
             self.hull_drive = None;
@@ -383,9 +401,10 @@ impl ServerWorldView {
             .copied()
             .collect();
         for id in absent {
-            let slot = map.remove(&id).expect("the map just listed it");
-            if let Some(entry) = slots.get_mut(slot) {
-                entry.content = None;
+            if let Some(slot) = map.remove(&id) {
+                if let Some(entry) = slots.get_mut(slot) {
+                    entry.content = None;
+                }
             }
         }
     }
@@ -399,9 +418,10 @@ impl ServerWorldView {
             .copied()
             .collect();
         for id in absent {
-            let slot = self.projectiles.remove(&id).expect("the map just listed it");
-            if let Some(entry) = self.projectile_slots.get_mut(slot) {
-                entry.content = None;
+            if let Some(slot) = self.projectiles.remove(&id) {
+                if let Some(entry) = self.projectile_slots.get_mut(slot) {
+                    entry.content = None;
+                }
             }
         }
     }
@@ -419,9 +439,7 @@ impl ServerWorldView {
     fn report_overflow(&mut self, kind: usize, label: &str) {
         if !self.overflow_reported[kind] {
             self.overflow_reported[kind] = true;
-            eprintln!(
-                "[net_world] {label} pool full: further entities this session are not drawn"
-            );
+            eprintln!("[net_world] {label} pool full: further entities this session are not drawn");
         }
     }
 
@@ -444,7 +462,16 @@ impl ServerWorldView {
                 }
             },
         };
-        let (target, rotation, scale) = Self::hull_transform(&entity.transform, &self.ship_fit, ocean);
+        // Bug №918: dedup by entity id within a frame to avoid double-count and
+        // duplicate slot writes from adversarial/malformed full-state snapshots.
+        if matches!(
+            self.ship_slots[slot].content,
+            Some(c) if c != PoolSlot::parked_transform()
+        ) {
+            return;
+        }
+        let (target, rotation, scale) =
+            Self::hull_transform(&entity.transform, &self.ship_fit, ocean);
         self.ship_slots[slot].content = Some(StoredTransform {
             position: Self::hull_mesh_position(target, rotation, scale, &self.ship_fit),
             rotation,
@@ -459,7 +486,10 @@ impl ServerWorldView {
             // The snapshot carries our hull's own drive report; the station
             // and compartment details stay undrawn, but the throttle and the
             // speed they measure are the diagnostics line's facts.
-            self.hull_drive = entity.ship_data.as_ref().map(|data| (data.throttle, data.speed));
+            self.hull_drive = entity
+                .ship_data
+                .as_ref()
+                .map(|data| (data.throttle, data.speed));
         }
     }
 
@@ -500,6 +530,14 @@ impl ServerWorldView {
                 }
             },
         };
+        // Bug №918: dedup by entity id within a frame to avoid double-count and
+        // duplicate slot writes from adversarial/malformed full-state snapshots.
+        if matches!(
+            self.player_slots[slot].content,
+            Some(c) if c != PoolSlot::parked_transform()
+        ) {
+            return;
+        }
         // A crew member rides the hull: the server already places them in
         // world space on the deck, so the mapping is the plain waterline
         // shift plus the wave under their feet.
@@ -538,6 +576,14 @@ impl ServerWorldView {
                     }
                 },
             };
+            // Bug №918: dedup by entity id within a frame to avoid double-count and
+            // duplicate slot writes from adversarial/malformed full-state snapshots.
+            if matches!(
+                self.projectile_slots[slot].content,
+                Some(c) if c != PoolSlot::parked_transform()
+            ) {
+                continue;
+            }
             // A shell flies above the sea: the level shift aligns it with
             // everything else, the wave does not chase it.
             self.projectile_slots[slot].content = Some(StoredTransform {
@@ -782,10 +828,7 @@ mod tests {
         }
     }
 
-    fn snapshot_at(
-        entities: Vec<EntitySnapshot>,
-        shells: Vec<ProjectileSnapshot>,
-    ) -> Snapshot {
+    fn snapshot_at(entities: Vec<EntitySnapshot>, shells: Vec<ProjectileSnapshot>) -> Snapshot {
         Snapshot {
             tick: Tick(1),
             time: 0.0,
@@ -803,11 +846,7 @@ mod tests {
             .find(|entity| entity.name() == label)
             .unwrap_or_else(|| panic!("{label} is not in the scene"));
         let transform = entity.transform().expect("the slot has a transform");
-        (
-            transform.position,
-            transform.rotation,
-            transform.scale,
-        )
+        (transform.position, transform.rotation, transform.scale)
     }
 
     #[test]
@@ -824,20 +863,19 @@ mod tests {
         // against the same field the sea is drawn from.
         ocean.waves_mut().set_height_scale(0.0);
         // Identity server rotation and scale, on the spawn line.
-        let server = ServerTransform::new(
-            Vec3f::new(3000.0, 0.0, 100.0),
-            Quatf::IDENTITY,
-            Vec3f::ONE,
-        );
-        let (target, rotation, scale) =
-            ServerWorldView::hull_transform(&server, &fit, &ocean);
+        let server =
+            ServerTransform::new(Vec3f::new(3000.0, 0.0, 100.0), Quatf::IDENTITY, Vec3f::ONE);
+        let (target, rotation, scale) = ServerWorldView::hull_transform(&server, &fit, &ocean);
 
         // The hull's world anchor is the server position with the waterline
         // shifted onto the drawn surface — the same field the sea is drawn
         // from, not a second source of truth; the drawn scale carries the
         // fit.
         let surface = ocean.height_at(target.x, target.z);
-        assert!((target.y - surface).abs() < 1e-4, "target {target:?} vs surface {surface}");
+        assert!(
+            (target.y - surface).abs() < 1e-4,
+            "target {target:?} vs surface {surface}"
+        );
         assert!(target.x == 3000.0 && target.z == 100.0);
         assert!((scale.x - 4.0).abs() < 1e-5);
 
@@ -867,11 +905,7 @@ mod tests {
             center: Vec3::ZERO,
             scale: 1.0,
         };
-        let server = ServerTransform::new(
-            Vec3f::new(1.0, 0.0, 1.0),
-            Quatf::IDENTITY,
-            Vec3f::ONE,
-        );
+        let server = ServerTransform::new(Vec3f::new(1.0, 0.0, 1.0), Quatf::IDENTITY, Vec3f::ONE);
         let (target, rotation, _) = ServerWorldView::hull_transform(&server, &fit, &ocean);
         // A hull at the server's waterline (y = 0) rides the calm surface:
         // exactly the level.
@@ -993,9 +1027,7 @@ mod tests {
         );
         view.apply(&first, &ocean);
         view.sync(&mut scene);
-        let anchor = view
-            .anchor()
-            .expect("the case-blind name binds our hull");
+        let anchor = view.anchor().expect("the case-blind name binds our hull");
         assert!((anchor.x - 3000.0).abs() < 1e-4, "{anchor:?}");
     }
 

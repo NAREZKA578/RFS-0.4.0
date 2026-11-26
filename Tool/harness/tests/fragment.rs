@@ -1,6 +1,6 @@
 // Moved out of crates/net/src/fragment.rs (side-only testing rule).
 use rfs_core::packet::PacketType;
-use rfs_net::{FragmentAssembler, make_fragments};
+use rfs_net::{make_fragments, FragmentAssembler};
 
 #[test]
 fn fragment_roundtrip_in_order() {

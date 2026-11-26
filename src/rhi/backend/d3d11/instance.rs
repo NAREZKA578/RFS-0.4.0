@@ -10,16 +10,18 @@ use crate::core::{
 };
 use crate::error::{RhiError, RhiResult};
 use crate::types::GraphicsApi;
-use crate::{Extent3D, Features, Limits, MemoryHeapFlags, MemoryPropertyFlags, QueueFlags, SampleCount};
+use crate::{
+    Extent3D, Features, Limits, MemoryHeapFlags, MemoryPropertyFlags, QueueFlags, SampleCount,
+};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_DRIVER_TYPE_UNKNOWN,
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
-    D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, ID3D11Device, ID3D11DeviceContext,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, IDXGIAdapter1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 
 use super::device::{D3D11Device, DxCom};
@@ -78,8 +80,11 @@ impl D3D11Backend {
                 }
             };
             let name = String::from_utf16_lossy(
-                &desc.Description
-                    [..desc.Description.iter().position(|c| *c == 0).unwrap_or(desc.Description.len())],
+                &desc.Description[..desc
+                    .Description
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(desc.Description.len())],
             );
             adapters.push(AdapterInfo {
                 adapter: DxCom(adapter),
@@ -132,7 +137,8 @@ impl D3D11Backend {
         })?;
         let is_software = desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
 
-        let queue_flags = QueueFlags::GRAPHICS | QueueFlags::COMPUTE | QueueFlags::TRANSFER | QueueFlags::PRESENT;
+        let queue_flags =
+            QueueFlags::GRAPHICS | QueueFlags::COMPUTE | QueueFlags::TRANSFER | QueueFlags::PRESENT;
         Ok(PhysicalDevice {
             name: info.name.clone(),
             vendor_id: desc.VendorId,
@@ -203,7 +209,11 @@ impl D3D11Backend {
                 flags: queue_flags,
                 queue_count: 1,
                 timestamp_valid_bits: 64,
-                min_image_transfer_granularity: Extent3D { width: 1, height: 1, depth: 1 },
+                min_image_transfer_granularity: Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
             }],
         })
     }
@@ -217,11 +227,17 @@ impl D3D11Backend {
     fn create_device_objects(
         adapter: &DxCom<IDXGIAdapter1>,
         validation: bool,
-    ) -> RhiResult<(DxCom<ID3D11Device>, DxCom<ID3D11DeviceContext>, D3D_FEATURE_LEVEL)> {
+    ) -> RhiResult<(
+        DxCom<ID3D11Device>,
+        DxCom<ID3D11DeviceContext>,
+        D3D_FEATURE_LEVEL,
+    )> {
         let levels: &[D3D_FEATURE_LEVEL] = &[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let step = |flags: D3D11_CREATE_DEVICE_FLAG| -> windows::core::Result<
-            (Option<ID3D11Device>, Option<ID3D11DeviceContext>, D3D_FEATURE_LEVEL),
-        > {
+        let step = |flags: D3D11_CREATE_DEVICE_FLAG| -> windows::core::Result<(
+            Option<ID3D11Device>,
+            Option<ID3D11DeviceContext>,
+            D3D_FEATURE_LEVEL,
+        )> {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             let mut level = D3D_FEATURE_LEVEL_11_0;
@@ -244,13 +260,15 @@ impl D3D11Backend {
             Ok((device, context, level))
         };
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-        let attempt = if validation { flags | D3D11_CREATE_DEVICE_DEBUG } else { flags };
+        let attempt = if validation {
+            flags | D3D11_CREATE_DEVICE_DEBUG
+        } else {
+            flags
+        };
         match step(attempt) {
             Ok((device, context, level)) => {
                 let device = device.ok_or_else(|| {
-                    RhiError::DeviceCreationError(
-                        "D3D11CreateDevice returned no device".into(),
-                    )
+                    RhiError::DeviceCreationError("D3D11CreateDevice returned no device".into())
                 })?;
                 let context = context.ok_or_else(|| {
                     RhiError::DeviceCreationError(
@@ -267,12 +285,11 @@ impl D3D11Backend {
                     "[rhi][d3d11] device creation with the debug layer failed ({e}); \
                      retrying without it - D3D11 validation diagnostics are off"
                 );
-                let (device, context, level) = step(flags)
-                    .map_err(|e2| RhiError::DeviceCreationError(format!("D3D11CreateDevice failed: {e2}")))?;
+                let (device, context, level) = step(flags).map_err(|e2| {
+                    RhiError::DeviceCreationError(format!("D3D11CreateDevice failed: {e2}"))
+                })?;
                 let device = device.ok_or_else(|| {
-                    RhiError::DeviceCreationError(
-                        "D3D11CreateDevice returned no device".into(),
-                    )
+                    RhiError::DeviceCreationError("D3D11CreateDevice returned no device".into())
                 })?;
                 let context = context.ok_or_else(|| {
                     RhiError::DeviceCreationError(
@@ -315,7 +332,10 @@ impl Backend for D3D11Backend {
         let queues = vec![Queue {
             family_index: 0,
             index: 0,
-            flags: QueueFlags::GRAPHICS | QueueFlags::COMPUTE | QueueFlags::TRANSFER | QueueFlags::PRESENT,
+            flags: QueueFlags::GRAPHICS
+                | QueueFlags::COMPUTE
+                | QueueFlags::TRANSFER
+                | QueueFlags::PRESENT,
         }];
         let resource = Box::new(D3D11Device::new(device, context, &physical.clone(), level));
         Ok(Device::from_parts(physical.clone(), queues, resource))

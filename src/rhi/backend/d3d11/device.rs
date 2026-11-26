@@ -20,51 +20,47 @@ use crate::pipeline::graphics::{
     RasterizerState, StencilOpState, VertexInputRate, VertexInputState,
 };
 use crate::resource::{
-    Buffer, BufferDesc, GpuResource, Sampler, SamplerDesc, Texture, TextureDesc,
-    TextureView, TextureViewDesc,
+    Buffer, BufferDesc, GpuResource, Sampler, SamplerDesc, Texture, TextureDesc, TextureView,
+    TextureViewDesc,
 };
-use crate::TextureDimensions;
 use crate::shader::module::{ShaderFormat, ShaderModule, ShaderModuleDesc};
 use crate::types::*;
+use crate::TextureDimensions;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use windows::core::{HRESULT, Interface};
+use windows::core::{Interface, HRESULT};
 use windows::Win32::Foundation::S_FALSE;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_INDEX_BUFFER,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
-    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-    D3D11_BLEND_ZERO, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV,
-    D3D11_BUFFER_UAV_FLAG_RAW, D3D11_BUFFEREX_SRV, D3D11_BUFFEREX_SRV_FLAG_RAW,
-    D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_CPU_ACCESS_READ,
-    D3D11_CPU_ACCESS_WRITE,
-    D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK_ALL,
-    D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_DEPTH_STENCIL_VIEW_DESC, D3D11_DEPTH_STENCIL_DESC,
-    D3D11_DSV_DIMENSION_TEXTURE2D, D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,
-    D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS, D3D11_INPUT_ELEMENT_DESC,
-    D3D11_INPUT_PER_INSTANCE_DATA, D3D11_INPUT_PER_VERTEX_DATA,     D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_MAP_WRITE_DISCARD,
-    D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D,
-    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_DESC, D3D11_SIGNATURE_PARAMETER_DESC, D3D11_TEX2D_DSV,
-    D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEX3D_SRV, D3D11_TEXTURE2D_DESC,
-    D3D11_TEXTURE3D_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UAV_DIMENSION_BUFFER,
-    D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_USAGE, D3D11_USAGE_DYNAMIC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
-    ID3D11Asynchronous, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader,
-    ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-    ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader, ID3D11Query,
-    ID3D11RasterizerState,
-    ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState, ID3D11ShaderReflection,
-    ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11Texture3D, ID3D11UnorderedAccessView, ID3D11VertexShader,
-};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DReflect;
 use windows::Win32::Graphics::Direct3D::D3D10_NAME_UNDEFINED;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL;
-use windows::Win32::Graphics::Direct3D::Fxc::D3DReflect;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Asynchronous, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader,
+    ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+    ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader, ID3D11Query, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11Resource, ID3D11SamplerState, ID3D11ShaderReflection,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11Texture3D, ID3D11UnorderedAccessView,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL,
+    D3D11_BIND_INDEX_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_UNORDERED_ACCESS, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO, D3D11_BOX, D3D11_BUFFEREX_SRV,
+    D3D11_BUFFEREX_SRV_FLAG_RAW, D3D11_BUFFER_DESC, D3D11_BUFFER_UAV, D3D11_BUFFER_UAV_FLAG_RAW,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
+    D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCIL_VIEW_DESC,
+    D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_DSV_DIMENSION_TEXTURE2D,
+    D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
+    D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_INSTANCE_DATA, D3D11_INPUT_PER_VERTEX_DATA,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_MAP_WRITE_DISCARD,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+    D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SHADER_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SIGNATURE_PARAMETER_DESC, D3D11_TEX2D_DSV,
+    D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEX3D_SRV, D3D11_TEXTURE2D_DESC,
+    D3D11_TEXTURE3D_DESC, D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_USAGE_STAGING,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
 };
@@ -167,15 +163,21 @@ pub(crate) struct FramebufferEntry {
 pub(crate) enum WriteKind {
     /// A constant buffer, bound whole. D3D11 binds constant buffers without
     /// offsets, so a write carrying a non-zero offset is refused.
-    Constant { buffer: DxCom<ID3D11Buffer> },
-    Texture { srv: DxCom<ID3D11ShaderResourceView> },
+    Constant {
+        buffer: DxCom<ID3D11Buffer>,
+    },
+    Texture {
+        srv: DxCom<ID3D11ShaderResourceView>,
+    },
     /// A storage binding. Compute gets the UAV when there is one; graphics
     /// stages read only, so they always get the SRV.
     Storage {
         uav: Option<DxCom<ID3D11UnorderedAccessView>>,
         srv: Option<DxCom<ID3D11ShaderResourceView>>,
     },
-    Sampler { sampler: DxCom<ID3D11SamplerState> },
+    Sampler {
+        sampler: DxCom<ID3D11SamplerState>,
+    },
     CombinedTextureSampler {
         srv: DxCom<ID3D11ShaderResourceView>,
         sampler: DxCom<ID3D11SamplerState>,
@@ -278,11 +280,11 @@ impl D3D11Device {
         feature_level: D3D_FEATURE_LEVEL,
     ) -> Self {
         unsafe {
-            let mt: ID3D11Multithread = device
-                .0
-                .cast()
-                .expect("the device context1 / multithread cast cannot fail on a real device");
-            let _ = mt.SetMultithreadProtected(true);
+            if let Ok(mt) = device.0.cast::<ID3D11Multithread>() {
+                // Best-effort: enable multithread protection when supported.
+                // Failure to enable is non-fatal for device creation.
+                let _ = mt.SetMultithreadProtected(true);
+            }
         }
         let level = feature_level.0 as u32;
         let (cbs, samplers, uavs) = if level >= 45312 {
@@ -294,13 +296,11 @@ impl D3D11Device {
             ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x: false.into(),
         };
         let queried = unsafe {
-            device
-                .0
-                .CheckFeatureSupport(
-                    D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,
-                    &mut hw as *mut _ as *mut core::ffi::c_void,
-                    std::mem::size_of::<D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS>() as u32,
-                )
+            device.0.CheckFeatureSupport(
+                D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,
+                &mut hw as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS>() as u32,
+            )
         };
         // Bug №739: the query succeeding is not the support — it only says
         // the query was understood. The answer is the flag itself: a device
@@ -317,7 +317,12 @@ impl D3D11Device {
             handles: Mutex::new(HandleTable::default()),
             next_id: AtomicU64::new(1),
             sets: Mutex::new(HashMap::new()),
-            caps: StageCaps { constant_buffers: cbs, samplers, srvs: 128, uavs },
+            caps: StageCaps {
+                constant_buffers: cbs,
+                samplers,
+                srvs: 128,
+                uavs,
+            },
             uav_support,
         }
     }
@@ -328,10 +333,9 @@ impl D3D11Device {
     /// and structured-buffer UAV stages ride on. The query succeeding says
     /// nothing about that path; only the flag does. Kept a pure function so
     /// both flag values are unit-testable without a device of either shape.
-    fn uav_support_from_options(
-        hw: &D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
-    ) -> bool {
-        hw.ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x.as_bool()
+    fn uav_support_from_options(hw: &D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS) -> bool {
+        hw.ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x
+            .as_bool()
     }
 
     pub(crate) fn next_handle(&self) -> u64 {
@@ -383,14 +387,11 @@ impl D3D11Device {
         f: impl FnOnce(&D3DObject) -> RhiResult<R>,
     ) -> RhiResult<R> {
         let table = self.handles.lock().unwrap();
-        let object = table
-            .map
-            .get(&handle)
-            .ok_or_else(|| {
-                RhiError::InternalError(format!(
-                    "{what} handle {handle} is not tracked by the D3D11 backend"
-                ))
-            })?;
+        let object = table.map.get(&handle).ok_or_else(|| {
+            RhiError::InternalError(format!(
+                "{what} handle {handle} is not tracked by the D3D11 backend"
+            ))
+        })?;
         f(object)
     }
 
@@ -467,7 +468,12 @@ impl D3D11Device {
             }
             // Uploads map with WRITE_DISCARD per call; D3D11 never hands out a
             // stable mapping to the caller.
-            Ok((D3D11_USAGE_DYNAMIC, bind, D3D11_CPU_ACCESS_WRITE.0 as u32, misc))
+            Ok((
+                D3D11_USAGE_DYNAMIC,
+                bind,
+                D3D11_CPU_ACCESS_WRITE.0 as u32,
+                misc,
+            ))
         } else {
             Ok((D3D11_USAGE_DEFAULT, bind, 0, misc))
         }
@@ -486,18 +492,22 @@ impl D3D11Device {
         &self,
         buffer: &ID3D11Buffer,
         desc: &D3D11_BUFFER_DESC,
-    ) -> RhiResult<(Option<DxCom<ID3D11ShaderResourceView>>, Option<DxCom<ID3D11UnorderedAccessView>>)> {
+    ) -> RhiResult<(
+        Option<DxCom<ID3D11ShaderResourceView>>,
+        Option<DxCom<ID3D11UnorderedAccessView>>,
+    )> {
         if self.uav_support {
             let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_BUFFEREX,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                    BufferEx: D3D11_BUFFEREX_SRV {
-                        FirstElement: 0,
-                        NumElements: desc.ByteWidth / 4,
-                        Flags: D3D11_BUFFEREX_SRV_FLAG_RAW.0 as u32,
+                Anonymous:
+                    windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        BufferEx: D3D11_BUFFEREX_SRV {
+                            FirstElement: 0,
+                            NumElements: desc.ByteWidth / 4,
+                            Flags: D3D11_BUFFEREX_SRV_FLAG_RAW.0 as u32,
+                        },
                     },
-                },
             };
             let mut srv: Option<ID3D11ShaderResourceView> = None;
             unsafe {
@@ -505,23 +515,26 @@ impl D3D11Device {
                     .0
                     .CreateShaderResourceView(buffer, Some(&srv_desc), Some(&mut srv))
             }
-            .map_err(|e| {
-                RhiError::BufferCreationError(format!("raw storage-buffer SRV: {e}"))
-            })?;
+            .map_err(|e| RhiError::BufferCreationError(format!("raw storage-buffer SRV: {e}")))?;
             let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D11_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: desc.ByteWidth / 4,
-                        Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
+                Anonymous:
+                    windows::Win32::Graphics::Direct3D11::D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D11_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: desc.ByteWidth / 4,
+                            Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32,
+                        },
                     },
-                },
             };
             let mut uav: Option<ID3D11UnorderedAccessView> = None;
-            unsafe { self.device.0.CreateUnorderedAccessView(buffer, Some(&uav_desc), Some(&mut uav)) }
-                .map_err(|e| RhiError::BufferCreationError(format!("raw storage-buffer UAV: {e}")))?;
+            unsafe {
+                self.device
+                    .0
+                    .CreateUnorderedAccessView(buffer, Some(&uav_desc), Some(&mut uav))
+            }
+            .map_err(|e| RhiError::BufferCreationError(format!("raw storage-buffer UAV: {e}")))?;
             let srv = srv.ok_or_else(|| {
                 RhiError::BufferCreationError("raw storage-buffer SRV: no object returned".into())
             })?;
@@ -551,8 +564,7 @@ impl D3D11Device {
             ));
         }
         let mut bind = 0u32;
-        if desc.usage.contains(TextureUsage::SAMPLED)
-            || desc.usage.contains(TextureUsage::STORAGE)
+        if desc.usage.contains(TextureUsage::SAMPLED) || desc.usage.contains(TextureUsage::STORAGE)
         {
             bind |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
         }
@@ -613,19 +625,24 @@ impl D3D11Device {
                     MipLevels: desc.mip_levels,
                     ArraySize: desc.array_layers,
                     Format: typeless,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: bind,
                     CPUAccessFlags: 0,
                     MiscFlags: 0,
                 };
                 let mut out: Option<ID3D11Texture2D> = None;
-                unsafe { self.device.0.CreateTexture2D(&d, None, Some(&mut out)) }.map_err(|e| {
-                    RhiError::TextureCreationError(format!(
-                        "CreateTexture2D 1D {}x{}: {e}",
-                        desc.width, desc.height
-                    ))
-                })?;
+                unsafe { self.device.0.CreateTexture2D(&d, None, Some(&mut out)) }.map_err(
+                    |e| {
+                        RhiError::TextureCreationError(format!(
+                            "CreateTexture2D 1D {}x{}: {e}",
+                            desc.width, desc.height
+                        ))
+                    },
+                )?;
                 let resource = out
                     .ok_or_else(|| RhiError::TextureCreationError("no texture object".into()))?
                     .cast::<ID3D11Resource>()
@@ -644,8 +661,7 @@ impl D3D11Device {
                 }
                 if desc.sample_count.as_count() > 1 {
                     return Err(RhiError::NotSupported(
-                        "multisampled textures are not supported by the D3D11 backend yet"
-                            .into(),
+                        "multisampled textures are not supported by the D3D11 backend yet".into(),
                     ));
                 }
                 let array = if desc.dimensions == TextureDimensions::Cube {
@@ -659,19 +675,24 @@ impl D3D11Device {
                     MipLevels: desc.mip_levels,
                     ArraySize: array,
                     Format: typeless,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: bind,
                     CPUAccessFlags: 0,
                     MiscFlags: 0,
                 };
                 let mut out: Option<ID3D11Texture2D> = None;
-                unsafe { self.device.0.CreateTexture2D(&d, None, Some(&mut out)) }.map_err(|e| {
-                    RhiError::TextureCreationError(format!(
-                        "CreateTexture2D {}x{}: {e}",
-                        desc.width, desc.height
-                    ))
-                })?;
+                unsafe { self.device.0.CreateTexture2D(&d, None, Some(&mut out)) }.map_err(
+                    |e| {
+                        RhiError::TextureCreationError(format!(
+                            "CreateTexture2D {}x{}: {e}",
+                            desc.width, desc.height
+                        ))
+                    },
+                )?;
                 let resource = out
                     .ok_or_else(|| RhiError::TextureCreationError("no texture object".into()))?
                     .cast::<ID3D11Resource>()
@@ -693,12 +714,14 @@ impl D3D11Device {
                     MiscFlags: 0,
                 };
                 let mut out: Option<ID3D11Texture3D> = None;
-                unsafe { self.device.0.CreateTexture3D(&d, None, Some(&mut out)) }.map_err(|e| {
-                    RhiError::TextureCreationError(format!(
-                        "CreateTexture3D {}x{}x{}: {e}",
-                        desc.width, desc.height, desc.depth
-                    ))
-                })?;
+                unsafe { self.device.0.CreateTexture3D(&d, None, Some(&mut out)) }.map_err(
+                    |e| {
+                        RhiError::TextureCreationError(format!(
+                            "CreateTexture3D {}x{}x{}: {e}",
+                            desc.width, desc.height, desc.depth
+                        ))
+                    },
+                )?;
                 let resource = out
                     .ok_or_else(|| RhiError::TextureCreationError("no texture object".into()))?
                     .cast::<ID3D11Resource>()
@@ -719,11 +742,7 @@ impl D3D11Device {
     }
 
     pub(crate) fn create_texture_inner(&self, desc: &TextureDesc) -> RhiResult<u64> {
-        if !desc.is_valid() {
-            return Err(RhiError::TextureCreationError(
-                "the texture description is invalid".into(),
-            ));
-        }
+        desc.validate()?;
         let (resource, typed, base) = self.create_texture_object(desc)?;
         let roles = self.create_view_roles(&resource.0, desc, typed, base)?;
         let handle = self.next_handle();
@@ -797,8 +816,12 @@ impl D3D11Device {
                 },
             };
             let mut out: Option<ID3D11ShaderResourceView> = None;
-            unsafe { self.device.0.CreateShaderResourceView(resource, Some(&desc), Some(&mut out)) }
-                .map_err(|e| RhiError::TextureCreationError(format!("CreateSRV: {e}")))?;
+            unsafe {
+                self.device
+                    .0
+                    .CreateShaderResourceView(resource, Some(&desc), Some(&mut out))
+            }
+            .map_err(|e| RhiError::TextureCreationError(format!("CreateSRV: {e}")))?;
             srv = Some(DxCom(out.ok_or_else(|| {
                 RhiError::TextureCreationError("CreateSRV returned no view".into())
             })?));
@@ -813,14 +836,21 @@ impl D3D11Device {
                 },
             };
             let mut out: Option<ID3D11RenderTargetView> = None;
-            unsafe { self.device.0.CreateRenderTargetView(resource, Some(&desc), Some(&mut out)) }
-                .map_err(|e| RhiError::TextureCreationError(format!("CreateRTV: {e}")))?;
+            unsafe {
+                self.device
+                    .0
+                    .CreateRenderTargetView(resource, Some(&desc), Some(&mut out))
+            }
+            .map_err(|e| RhiError::TextureCreationError(format!("CreateRTV: {e}")))?;
             rtv = Some(DxCom(out.ok_or_else(|| {
                 RhiError::TextureCreationError("CreateRTV returned no view".into())
             })?));
         }
 
-        if texture.usage.contains(TextureUsage::DEPTH_STENCIL_ATTACHMENT) {
+        if texture
+            .usage
+            .contains(TextureUsage::DEPTH_STENCIL_ATTACHMENT)
+        {
             let desc = D3D11_DEPTH_STENCIL_VIEW_DESC {
                 Format: typed,
                 ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D,
@@ -830,8 +860,12 @@ impl D3D11Device {
                 },
             };
             let mut out: Option<ID3D11DepthStencilView> = None;
-            unsafe { self.device.0.CreateDepthStencilView(resource, Some(&desc), Some(&mut out)) }
-                .map_err(|e| RhiError::TextureCreationError(format!("CreateDSV: {e}")))?;
+            unsafe {
+                self.device
+                    .0
+                    .CreateDepthStencilView(resource, Some(&desc), Some(&mut out))
+            }
+            .map_err(|e| RhiError::TextureCreationError(format!("CreateDSV: {e}")))?;
             dsv = Some(DxCom(out.ok_or_else(|| {
                 RhiError::TextureCreationError("CreateDSV returned no view".into())
             })?));
@@ -846,13 +880,18 @@ impl D3D11Device {
             let desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
                 Format: base,
                 ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
-                },
+                Anonymous:
+                    windows::Win32::Graphics::Direct3D11::D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+                    },
             };
             let mut out: Option<ID3D11UnorderedAccessView> = None;
-            unsafe { self.device.0.CreateUnorderedAccessView(resource, Some(&desc), Some(&mut out)) }
-                .map_err(|e| RhiError::TextureCreationError(format!("CreateUAV: {e}")))?;
+            unsafe {
+                self.device
+                    .0
+                    .CreateUnorderedAccessView(resource, Some(&desc), Some(&mut out))
+            }
+            .map_err(|e| RhiError::TextureCreationError(format!("CreateUAV: {e}")))?;
             uav = Some(DxCom(out.ok_or_else(|| {
                 RhiError::TextureCreationError("CreateUAV returned no view".into())
             })?));
@@ -872,10 +911,15 @@ impl BackendResource for D3D11Device {
     }
 
     fn create_buffer(&self, desc: &BufferDesc) -> RhiResult<Buffer> {
-        if !desc.is_valid() {
-            return Err(RhiError::BufferCreationError(
-                "the buffer description is invalid".into(),
-            ));
+        desc.validate().map_err(|e| {
+            RhiError::BufferCreationError(format!("invalid buffer description: {e}"))
+        })?;
+        // Bug №816: D3D11 buffer sizes are expressed as u32 ByteWidth.
+        if desc.size > u32::MAX as u64 {
+            return Err(RhiError::BufferCreationError(format!(
+                "buffer size {} exceeds D3D11 ByteWidth (u32::MAX)",
+                desc.size
+            )));
         }
         let (usage, bind, cpu_access, misc) = Self::buffer_flags(desc)?;
         let d3d_desc = D3D11_BUFFER_DESC {
@@ -887,7 +931,12 @@ impl BackendResource for D3D11Device {
             StructureByteStride: 0,
         };
         let mut buffer: Option<ID3D11Buffer> = None;
-        unsafe { self.device.0.CreateBuffer(&d3d_desc, None, Some(&mut buffer)) }.map_err(|e| {
+        unsafe {
+            self.device
+                .0
+                .CreateBuffer(&d3d_desc, None, Some(&mut buffer))
+        }
+        .map_err(|e| {
             RhiError::BufferCreationError(format!("CreateBuffer of {} bytes: {e}", desc.size))
         })?;
         let buffer = buffer.ok_or_else(|| {
@@ -912,14 +961,23 @@ impl BackendResource for D3D11Device {
             }),
         );
         let mut out = Buffer::from_desc(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
     fn upload_buffer(&self, buffer: &Buffer, data: &[u8]) -> RhiResult<()> {
-        let gpu = buffer.backend().ok_or_else(|| {
-            RhiError::BackendError("the buffer has no GPU backing".into())
-        })?;
+        let gpu = buffer
+            .backend()
+            .ok_or_else(|| RhiError::BackendError("the buffer has no GPU backing".into()))?;
         if data.len() as u64 > buffer.size() {
             return Err(RhiError::BackendError(format!(
                 "upload of {} bytes overflows a {}-byte buffer",
@@ -951,11 +1009,7 @@ impl BackendResource for D3D11Device {
                     .map_err(|e| RhiError::BackendError(format!("buffer Map: {e}")))?;
             }
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    mapped.pData as *mut u8,
-                    data.len(),
-                );
+                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped.pData as *mut u8, data.len());
                 self.context.0.Unmap(&resource, 0);
             }
             Ok(())
@@ -966,20 +1020,34 @@ impl BackendResource for D3D11Device {
     fn create_texture(&self, desc: &TextureDesc) -> RhiResult<Texture> {
         let handle = self.create_texture_inner(desc)?;
         let mut out = Texture::from_desc(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
-    fn create_texture_view(&self, texture: &Texture, desc: &TextureViewDesc) -> RhiResult<TextureView> {
-        let gpu = texture.backend().ok_or_else(|| {
-            RhiError::BackendError("the texture has no GPU backing".into())
-        })?;
+    fn create_texture_view(
+        &self,
+        texture: &Texture,
+        desc: &TextureViewDesc,
+    ) -> RhiResult<TextureView> {
+        let gpu = texture
+            .backend()
+            .ok_or_else(|| RhiError::BackendError("the texture has no GPU backing".into()))?;
         self.with_object(gpu.handle, "texture", |object| {
             let D3DObject::Texture(entry) = object else {
                 return Err(RhiError::InternalError(
                     "a texture handle lost its kind".into(),
                 ));
             };
+            desc.validate(texture)?;
             if let Some(format) = desc.format {
                 if format != entry.desc.format {
                     return Err(RhiError::NotSupported(format!(
@@ -1029,16 +1097,32 @@ impl BackendResource for D3D11Device {
             MaxLOD: desc.max_lod,
         };
         let mut out: Option<ID3D11SamplerState> = None;
-        unsafe { self.device.0.CreateSamplerState(&sampler_desc, Some(&mut out)) }.map_err(|e| {
-            RhiError::TextureCreationError(format!("CreateSamplerState: {e}"))
-        })?;
+        unsafe {
+            self.device
+                .0
+                .CreateSamplerState(&sampler_desc, Some(&mut out))
+        }
+        .map_err(|e| RhiError::TextureCreationError(format!("CreateSamplerState: {e}")))?;
         let sampler = out.ok_or_else(|| {
             RhiError::TextureCreationError("CreateSamplerState returned no state".into())
         })?;
         let handle = self.next_handle();
-        self.handles.lock().unwrap().map.insert(handle, D3DObject::Sampler(DxCom(sampler)));
+        self.handles
+            .lock()
+            .unwrap()
+            .map
+            .insert(handle, D3DObject::Sampler(DxCom(sampler)));
         let mut out_sampler = Sampler::from_desc(desc.clone());
-        out_sampler.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out_sampler.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out_sampler)
     }
 
@@ -1053,6 +1137,7 @@ impl BackendResource for D3D11Device {
                 ));
             };
             let desc = entry.desc.clone();
+            desc.validate()?;
             // The upload contract is the one the Vulkan and D3D12 backends
             // carry today (bug №738): the mip chain of layer 0 fills from one
             // tightly packed buffer, and anything wider is refused rather
@@ -1085,8 +1170,7 @@ impl BackendResource for D3D11Device {
             for mip in 0..count {
                 let mip_w = (desc.width >> mip.min(31)).max(1);
                 let mip_h = (desc.height >> mip.min(31)).max(1);
-                let row_bytes =
-                    convert::row_pitch(desc.format, mip_w) as usize;
+                let row_bytes = convert::row_pitch(desc.format, mip_w) as usize;
                 needed += mip_h as usize * row_bytes;
                 mip_rows.push((mip_h as usize, row_bytes));
             }
@@ -1118,7 +1202,10 @@ impl BackendResource for D3D11Device {
                         entry.desc.format
                     ))
                 })?,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: 0,
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -1130,24 +1217,18 @@ impl BackendResource for D3D11Device {
             let st_res = st.ok_or_else(|| {
                 RhiError::BackendError("the staging texture object was not created".into())
             })?;
-            let st_res: ID3D11Resource = st_res.cast().map_err(|e| {
-                RhiError::BackendError(format!("staging resource cast: {e}"))
-            })?;
+            let st_res: ID3D11Resource = st_res
+                .cast()
+                .map_err(|e| RhiError::BackendError(format!("staging resource cast: {e}")))?;
             let mut cursor = 0usize;
             for (mip, (rows, row_bytes)) in mip_rows.iter().enumerate() {
                 let mut mapped: D3D11_MAPPED_SUBRESOURCE = unsafe { std::mem::zeroed() };
                 unsafe {
-                    self.context.0.Map(
-                        &st_res,
-                        mip as u32,
-                        D3D11_MAP_WRITE,
-                        0,
-                        Some(&mut mapped),
-                    )
+                    self.context
+                        .0
+                        .Map(&st_res, mip as u32, D3D11_MAP_WRITE, 0, Some(&mut mapped))
                 }
-                .map_err(|e| {
-                    RhiError::BackendError(format!("staging Map for mip {mip}: {e}"))
-                })?;
+                .map_err(|e| RhiError::BackendError(format!("staging Map for mip {mip}: {e}")))?;
                 // SAFETY: the mapped region is at least `rows * RowPitch`
                 // bytes tall with `RowPitch >= row_bytes`, and the source
                 // cursor stays inside `data` by the `needed` check above.
@@ -1169,9 +1250,7 @@ impl BackendResource for D3D11Device {
             // staging mirrors the target's full mip chain (a one-mip staging
             // used to make the copy silently copy nothing — bug №738) and
             // every Map/creation error travels to the caller.
-            unsafe {
-                self.context.0.CopyResource(&entry.resource.0, &st_res)
-            };
+            unsafe { self.context.0.CopyResource(&entry.resource.0, &st_res) };
             Ok(())
         })
     }
@@ -1208,7 +1287,16 @@ impl BackendResource for D3D11Device {
             }),
         );
         let mut out = ShaderModule::new(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
@@ -1220,9 +1308,22 @@ impl BackendResource for D3D11Device {
         // pipeline is created. Keep the layout at its description so writes can
         // still be checked there.
         let handle = self.next_handle();
-        self.handles.lock().unwrap().map.insert(handle, D3DObject::Layout);
+        self.handles
+            .lock()
+            .unwrap()
+            .map
+            .insert(handle, D3DObject::Layout);
         let mut out = DescriptorSetLayout::new(_desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
@@ -1234,7 +1335,16 @@ impl BackendResource for D3D11Device {
         }
         let handle = self.next_handle();
         let mut set = DescriptorSet::new(layout.clone());
-        set.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        set.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(set)
     }
 
@@ -1246,17 +1356,62 @@ impl BackendResource for D3D11Device {
         let entries = sets.entry(gpu.handle).or_insert_with(Vec::new);
         for write in writes {
             let binding = write.dst_binding;
-            let layout_binding = set
-                .layout()
-                .binding(binding)
-                .ok_or_else(|| {
-                    RhiError::BackendError(format!(
-                        "binding {} is not in the set layout, so D3D11 cannot know \
+            let layout_binding = set.layout().binding(binding).ok_or_else(|| {
+                RhiError::BackendError(format!(
+                    "binding {} is not in the set layout, so D3D11 cannot know \
                          the slot the write belongs to",
-                        binding
-                    ))
+                    binding
+                ))
+            })?;
+            // Bug №814: validate the destination range against the declared array size.
+            let write_end = (write.dst_array_element as u64)
+                .checked_add(write.descriptors.len() as u64)
+                .ok_or_else(|| {
+                    RhiError::BackendError(
+                        "descriptor write range overflows in D3D11 backend".into(),
+                    )
                 })?;
+            if write_end > layout_binding.count as u64 {
+                return Err(RhiError::BackendError(format!(
+                    "descriptor write to binding {} exceeds array count ({} + {} > {})",
+                    binding,
+                    write.dst_array_element,
+                    write.descriptors.len(),
+                    layout_binding.count
+                )));
+            }
             for (element, info) in write.descriptors.iter().enumerate() {
+                // Bug #1007: reject descriptor writes whose payload kind does
+                // not match the layout binding type, instead of silently
+                // recording an incompatible write.
+                match (&layout_binding.ty, info) {
+                    (DescriptorType::Sampler, DescriptorInfo::Sampler(_)) => {}
+                    (
+                        DescriptorType::UniformBuffer | DescriptorType::DynamicUniformBuffer,
+                        DescriptorInfo::Buffer(buf, _, _),
+                    ) if buf.desc().usage.contains(BufferUsage::UNIFORM) => {}
+                    (
+                        DescriptorType::StorageBuffer | DescriptorType::DynamicStorageBuffer,
+                        DescriptorInfo::Buffer(buf, _, _),
+                    ) if buf.desc().usage.contains(BufferUsage::STORAGE) => {}
+                    (
+                        DescriptorType::SampledTexture | DescriptorType::InputAttachment,
+                        DescriptorInfo::Texture(_, None),
+                    ) => {}
+                    (
+                        DescriptorType::CombinedTextureSampler,
+                        DescriptorInfo::Texture(_, Some(_)),
+                    ) => {}
+                    (DescriptorType::StorageTexture, DescriptorInfo::Texture(_, _)) => {}
+                    _ => {
+                        return Err(RhiError::BackendError(format!(
+                            "descriptor write type mismatch at binding {}: layout {:?}, write {:?}",
+                            binding,
+                            layout_binding.ty,
+                            std::mem::discriminant(info)
+                        )));
+                    }
+                }
                 entries.push(SetWrite {
                     binding,
                     base_element: write.dst_array_element + element as u32,
@@ -1274,6 +1429,11 @@ impl BackendResource for D3D11Device {
         desc: &ComputePipelineDesc,
         layout: &DescriptorSetLayout,
     ) -> RhiResult<ComputePipeline> {
+        if !desc.is_valid() {
+            return Err(RhiError::PipelineCreationError(
+                "compute pipeline description is invalid".into(),
+            ));
+        }
         let Some(module_gpu) = desc.shader_module().backend() else {
             return Err(RhiError::BackendError(
                 "a compute pipeline shader module has no GPU backing".into(),
@@ -1298,8 +1458,12 @@ impl BackendResource for D3D11Device {
             ));
         }
         let mut out: Option<ID3D11ComputeShader> = None;
-        unsafe { self.device.0.CreateComputeShader(&code, None, Some(&mut out)) }
-            .map_err(|e| RhiError::PipelineCreationError(format!("CreateComputeShader: {e}")))?;
+        unsafe {
+            self.device
+                .0
+                .CreateComputeShader(&code, None, Some(&mut out))
+        }
+        .map_err(|e| RhiError::PipelineCreationError(format!("CreateComputeShader: {e}")))?;
         let cs = DxCom(out.ok_or_else(|| {
             RhiError::PipelineCreationError("CreateComputeShader returned no shader".into())
         })?);
@@ -1312,7 +1476,12 @@ impl BackendResource for D3D11Device {
         pipeline.set_backend(GpuResource {
             handle,
             memory: layout_gpu.handle,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
             mapped: 0,
+            slot: 0,
+            generation: 0,
         });
         Ok(pipeline)
     }
@@ -1364,9 +1533,9 @@ impl BackendResource for D3D11Device {
         if size == 0 {
             return Ok(Vec::new());
         }
-        let gpu = buffer.backend().ok_or_else(|| {
-            RhiError::BackendError("the buffer has no GPU backing".into())
-        })?;
+        let gpu = buffer
+            .backend()
+            .ok_or_else(|| RhiError::BackendError("the buffer has no GPU backing".into()))?;
         let end = offset.saturating_add(size);
         if end > buffer.size() {
             return Err(RhiError::BackendError(format!(
@@ -1399,9 +1568,11 @@ impl BackendResource for D3D11Device {
                     "a buffer handle lost its kind".into(),
                 ));
             };
-            let src: ID3D11Resource = entry.buffer.0.cast().map_err(|e| {
-                RhiError::InternalError(format!("buffer resource cast: {e}"))
-            })?;
+            let src: ID3D11Resource = entry
+                .buffer
+                .0
+                .cast()
+                .map_err(|e| RhiError::InternalError(format!("buffer resource cast: {e}")))?;
             let region = D3D11_BOX {
                 left: offset as u32,
                 right: end as u32,
@@ -1447,9 +1618,9 @@ impl BackendResource for D3D11Device {
         mip_level: u32,
         array_layer: u32,
     ) -> RhiResult<Vec<u8>> {
-        let gpu = texture.backend().ok_or_else(|| {
-            RhiError::BackendError("the texture has no GPU backing".into())
-        })?;
+        let gpu = texture
+            .backend()
+            .ok_or_else(|| RhiError::BackendError("the texture has no GPU backing".into()))?;
         self.with_object(gpu.handle, "texture", |object| {
             let D3DObject::Texture(entry) = object else {
                 return Err(RhiError::InternalError(
@@ -1457,16 +1628,22 @@ impl BackendResource for D3D11Device {
                 ));
             };
             let desc = &entry.desc;
+            let effective_array_layers = if desc.dimensions == crate::types::TextureDimensions::Cube
+            {
+                desc.array_layers * 6
+            } else {
+                desc.array_layers
+            };
             if mip_level >= desc.mip_levels {
                 return Err(RhiError::BackendError(format!(
                     "mip level {} is outside a {}-level texture",
                     mip_level, desc.mip_levels
                 )));
             }
-            if array_layer >= desc.array_layers {
+            if array_layer >= effective_array_layers {
                 return Err(RhiError::BackendError(format!(
                     "array layer {} is outside a {}-layer texture",
-                    array_layer, desc.array_layers
+                    array_layer, effective_array_layers
                 )));
             }
             if desc.depth > 1 {
@@ -1477,16 +1654,13 @@ impl BackendResource for D3D11Device {
                 ));
             }
             let format = convert::dxgi_format(desc.format).ok_or_else(|| {
-                RhiError::BackendError(format!(
-                    "no D3D11 staging format for {:?}",
-                    desc.format
-                ))
+                RhiError::BackendError(format!("no D3D11 staging format for {:?}", desc.format))
             })?;
             let staging = D3D11_TEXTURE2D_DESC {
                 Width: desc.width,
                 Height: desc.height,
                 MipLevels: desc.mip_levels,
-                ArraySize: desc.array_layers,
+                ArraySize: effective_array_layers,
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -1503,12 +1677,11 @@ impl BackendResource for D3D11Device {
             let st = st.ok_or_else(|| {
                 RhiError::BackendError("the download staging texture was not created".into())
             })?;
-            let st_res: ID3D11Resource = st.cast().map_err(|e| {
-                RhiError::BackendError(format!("staging resource cast: {e}"))
-            })?;
+            let st_res: ID3D11Resource = st
+                .cast()
+                .map_err(|e| RhiError::BackendError(format!("staging resource cast: {e}")))?;
             unsafe { self.context.0.CopyResource(&st_res, &entry.resource.0) };
-            let subresource =
-                Self::subresource_index(desc, mip_level, array_layer);
+            let subresource = Self::subresource_index(desc, mip_level, array_layer);
             let mip_w = (desc.width >> mip_level).max(1);
             let mip_h = (desc.height >> mip_level).max(1);
             let row_bytes = convert::row_pitch(desc.format, mip_w) as usize;
@@ -1540,7 +1713,16 @@ impl BackendResource for D3D11Device {
             .map
             .insert(handle, D3DObject::Pass(desc.clone()));
         let mut out = RenderPass::new(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
@@ -1549,9 +1731,7 @@ impl BackendResource for D3D11Device {
         let mut dsv = None;
         for attachment in &desc.attachments {
             let view_gpu = attachment.texture_view.backend().ok_or_else(|| {
-                RhiError::BackendError(
-                    "a framebuffer attachment has no GPU backing".into(),
-                )
+                RhiError::BackendError("a framebuffer attachment has no GPU backing".into())
             })?;
             let (rtv, depth) = self.with_object(view_gpu.handle, "texture view", |object| {
                 let D3DObject::Texture(entry) = object else {
@@ -1580,9 +1760,9 @@ impl BackendResource for D3D11Device {
                 ));
             }
         }
-        if rtvs.is_empty() {
+        if rtvs.is_empty() && dsv.is_none() {
             return Err(RhiError::BackendError(
-                "a D3D11 framebuffer needs at least one colour attachment".into(),
+                "a D3D11 framebuffer needs at least one colour or depth attachment".into(),
             ));
         }
         let entry = FramebufferEntry {
@@ -1598,7 +1778,16 @@ impl BackendResource for D3D11Device {
             .map
             .insert(handle, D3DObject::Framebuffer(entry));
         let mut out = Framebuffer::new(desc.clone());
-        out.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        out.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(out)
     }
 
@@ -1608,6 +1797,11 @@ impl BackendResource for D3D11Device {
         render_pass: &RenderPass,
         set_layouts: &[&DescriptorSetLayout],
     ) -> RhiResult<GraphicsPipeline> {
+        if !desc.is_valid() {
+            return Err(RhiError::PipelineCreationError(
+                "graphics pipeline description is invalid".into(),
+            ));
+        }
         if !render_pass.has_gpu_backing() {
             return Err(RhiError::BackendError(
                 "the graphics pipeline's render pass has no GPU backing".into(),
@@ -1664,10 +1858,8 @@ impl BackendResource for D3D11Device {
             .color_blend_state
             .as_ref()
             .map(|state| {
-                let object = self.create_blend_state(
-                    state,
-                    desc.multisample_state.alpha_to_coverage_enable,
-                )?;
+                let object = self
+                    .create_blend_state(state, desc.multisample_state.alpha_to_coverage_enable)?;
                 Ok((object, state.blend_constants))
             })
             .transpose()?;
@@ -1712,7 +1904,16 @@ impl BackendResource for D3D11Device {
             .map
             .insert(handle, D3DObject::GraphicsPipeline(entry));
         let mut pipeline = GraphicsPipeline::new(desc.clone());
-        pipeline.set_backend(GpuResource { handle, memory: 0, mapped: 0 });
+        pipeline.set_backend(GpuResource {
+            handle,
+            memory: 0,
+            memory_offset: 0,
+            alloc_size: 0,
+            memory_type_index: 0,
+            mapped: 0,
+            slot: 0,
+            generation: 0,
+        });
         Ok(pipeline)
     }
 
@@ -1804,6 +2005,60 @@ impl BackendResource for D3D11Device {
         let _ = view.backend();
     }
 
+    fn release_buffer(&self, buffer: &crate::resource::Buffer) {
+        let Some(gpu) = buffer.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::Buffer, gpu.handle);
+    }
+
+    fn release_sampler(&self, sampler: &crate::resource::Sampler) {
+        let Some(gpu) = sampler.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::Sampler, gpu.handle);
+    }
+
+    fn release_shader_module(&self, module: &crate::shader::module::ShaderModule) {
+        let Some(gpu) = module.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::ShaderModule, gpu.handle);
+    }
+
+    fn release_descriptor_set_layout(
+        &self,
+        layout: &crate::descriptor::layout::DescriptorSetLayout,
+    ) {
+        let Some(gpu) = layout.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::DescriptorSetLayout, gpu.handle);
+    }
+
+    fn release_descriptor_set(&self, set: &crate::descriptor::set::DescriptorSet) {
+        let Some(gpu) = set.backend() else {
+            return;
+        };
+        if gpu.memory != 0 {
+            self.release(ReleaseKind::DescriptorPool, gpu.memory);
+        }
+    }
+
+    fn release_render_pass(&self, pass: &crate::command::pass::render::RenderPass) {
+        let Some(gpu) = pass.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::RenderPass, gpu.handle);
+    }
+
+    fn release_graphics_pipeline(&self, pipeline: &crate::pipeline::GraphicsPipeline) {
+        let Some(gpu) = pipeline.backend() else {
+            return;
+        };
+        self.release(ReleaseKind::GraphicsPipeline, gpu.handle);
+    }
+
     fn tracked_object_count(&self) -> usize {
         self.handles.lock().unwrap().map.len()
     }
@@ -1859,7 +2114,9 @@ impl BackendResource for D3D11Device {
         index_buffer: Option<(&Buffer, u32)>,
         index_type: IndexType,
         vertex_count: u32,
+        instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
         index_count: u32,
         first_index: u32,
         vertex_offset: i32,
@@ -1902,17 +2159,17 @@ impl BackendResource for D3D11Device {
         if index_buffer.is_some() {
             commands.push(Command::DrawIndexed {
                 index_count,
-                instance_count: 1,
+                instance_count,
                 first_index,
                 vertex_offset,
-                first_instance: 0,
+                first_instance,
             });
         } else {
             commands.push(Command::Draw {
                 vertex_count,
-                instance_count: 1,
+                instance_count,
                 first_vertex,
-                first_instance: 0,
+                first_instance,
             });
         }
         commands.push(Command::EndRenderPass);
@@ -1925,7 +2182,8 @@ impl D3D11Device {
     pub(crate) fn build_write(&self, info: &DescriptorInfo) -> RhiResult<WriteKind> {
         let slot_err = |what: &'static str| {
             RhiError::BackendError(format!(
-                "the resource behind a {} write has no GPU backing", what
+                "the resource behind a {} write has no GPU backing",
+                what
             ))
         };
         match info {
@@ -1972,9 +2230,10 @@ impl D3D11Device {
                 Ok(WriteKind::Texture { srv })
             }
             DescriptorInfo::Buffer(buffer, offset, _) => {
-                let binding = buffer.desc().usage.intersects(
-                    BufferUsage::UNIFORM | BufferUsage::STORAGE,
-                );
+                let binding = buffer
+                    .desc()
+                    .usage
+                    .intersects(BufferUsage::UNIFORM | BufferUsage::STORAGE);
                 if !binding {
                     return Err(RhiError::BackendError(
                         "the buffer write is not a uniform or storage buffer".into(),
@@ -1996,7 +2255,9 @@ impl D3D11Device {
                         ));
                     }
                     if entry.usage.contains(BufferUsage::UNIFORM) {
-                        Ok(WriteKind::Constant { buffer: entry.buffer.clone() })
+                        Ok(WriteKind::Constant {
+                            buffer: entry.buffer.clone(),
+                        })
                     } else {
                         Ok(WriteKind::Storage {
                             uav: entry.uav.clone(),
@@ -2028,14 +2289,15 @@ impl D3D11Device {
                     "a pipeline shader module has no GPU backing".into(),
                 )
             })?;
-            let (code, format) = self.with_object(module_gpu.handle, "shader module", |object| {
-                let D3DObject::Shader(entry) = object else {
-                    return Err(RhiError::InternalError(
-                        "a shader handle lost its kind".into(),
-                    ));
-                };
-                Ok((entry.code.clone(), entry.format))
-            })?;
+            let (code, format) =
+                self.with_object(module_gpu.handle, "shader module", |object| {
+                    let D3DObject::Shader(entry) = object else {
+                        return Err(RhiError::InternalError(
+                            "a shader handle lost its kind".into(),
+                        ));
+                    };
+                    Ok((entry.code.clone(), entry.format))
+                })?;
             if !matches!(format, ShaderFormat::Dxil) {
                 return Err(RhiError::PipelineCreationError(
                     "D3D11 pipelines accept DXBC/DXIL shader modules only".into(),
@@ -2044,14 +2306,18 @@ impl D3D11Device {
             match stage.stage {
                 ShaderStage::VERTEX => {
                     let mut out: Option<ID3D11VertexShader> = None;
-                    unsafe { self.device.0.CreateVertexShader(&code, None, Some(&mut out)) }
-                        .map_err(|e| {
-                            RhiError::PipelineCreationError(format!(
-                                "CreateVertexShader: {e}"
-                            ))
-                        })?;
+                    unsafe {
+                        self.device
+                            .0
+                            .CreateVertexShader(&code, None, Some(&mut out))
+                    }
+                    .map_err(|e| {
+                        RhiError::PipelineCreationError(format!("CreateVertexShader: {e}"))
+                    })?;
                     vs = Some(DxCom(out.ok_or_else(|| {
-                        RhiError::PipelineCreationError("CreateVertexShader returned no shader".into())
+                        RhiError::PipelineCreationError(
+                            "CreateVertexShader returned no shader".into(),
+                        )
                     })?));
                     vs_code = Some(code);
                 }
@@ -2059,12 +2325,12 @@ impl D3D11Device {
                     let mut out: Option<ID3D11PixelShader> = None;
                     unsafe { self.device.0.CreatePixelShader(&code, None, Some(&mut out)) }
                         .map_err(|e| {
-                            RhiError::PipelineCreationError(format!(
-                                "CreatePixelShader: {e}"
-                            ))
+                            RhiError::PipelineCreationError(format!("CreatePixelShader: {e}"))
                         })?;
                     ps = Some(DxCom(out.ok_or_else(|| {
-                        RhiError::PipelineCreationError("CreatePixelShader returned no shader".into())
+                        RhiError::PipelineCreationError(
+                            "CreatePixelShader returned no shader".into(),
+                        )
                     })?));
                 }
                 _ => {
@@ -2107,11 +2373,7 @@ impl D3D11Device {
         let d = D3D11_RASTERIZER_DESC {
             FillMode: fill,
             CullMode: cull,
-            FrontCounterClockwise: matches!(
-                desc.front_face,
-                FrontFace::CounterClockwise
-            )
-            .into(),
+            FrontCounterClockwise: matches!(desc.front_face, FrontFace::CounterClockwise).into(),
             DepthBias: if desc.depth_bias_enable {
                 desc.depth_bias_constant as i32
             } else {
@@ -2129,9 +2391,8 @@ impl D3D11Device {
             AntialiasedLineEnable: false.into(),
         };
         let mut out: Option<ID3D11RasterizerState> = None;
-        unsafe { self.device.0.CreateRasterizerState(&d, Some(&mut out)) }.map_err(|e| {
-            RhiError::PipelineCreationError(format!("CreateRasterizerState: {e}"))
-        })?;
+        unsafe { self.device.0.CreateRasterizerState(&d, Some(&mut out)) }
+            .map_err(|e| RhiError::PipelineCreationError(format!("CreateRasterizerState: {e}")))?;
         Ok(DxCom(out.ok_or_else(|| {
             RhiError::PipelineCreationError("CreateRasterizerState returned no state".into())
         })?))
@@ -2145,10 +2406,7 @@ impl D3D11Device {
         match &write.kind {
             WriteKind::Constant { buffer } => {
                 unsafe {
-                    ctx.CSSetConstantBuffers(
-                        write.binding,
-                        Some(&[Some(buffer.0.clone())][..]),
-                    )
+                    ctx.CSSetConstantBuffers(write.binding, Some(&[Some(buffer.0.clone())][..]))
                 };
             }
             WriteKind::Storage { uav, srv } => {
@@ -2163,10 +2421,7 @@ impl D3D11Device {
                     };
                 } else if let Some(srv) = srv {
                     unsafe {
-                        ctx.CSSetShaderResources(
-                            write.binding,
-                            Some(&[Some(srv.0.clone())][..]),
-                        )
+                        ctx.CSSetShaderResources(write.binding, Some(&[Some(srv.0.clone())][..]))
                     };
                 } else {
                     return Err(RhiError::BackendError(
@@ -2176,32 +2431,16 @@ impl D3D11Device {
             }
             WriteKind::Texture { srv } => {
                 unsafe {
-                    ctx.CSSetShaderResources(
-                        write.binding,
-                        Some(&[Some(srv.0.clone())][..]),
-                    )
+                    ctx.CSSetShaderResources(write.binding, Some(&[Some(srv.0.clone())][..]))
                 };
             }
             WriteKind::Sampler { sampler } => {
-                unsafe {
-                    ctx.CSSetSamplers(
-                        write.binding,
-                        Some(&[Some(sampler.0.clone())][..]),
-                    )
-                };
+                unsafe { ctx.CSSetSamplers(write.binding, Some(&[Some(sampler.0.clone())][..])) };
             }
-            WriteKind::CombinedTextureSampler { srv, sampler } => {
-                unsafe {
-                    ctx.CSSetShaderResources(
-                        write.binding,
-                        Some(&[Some(srv.0.clone())][..]),
-                    );
-                    ctx.CSSetSamplers(
-                        write.binding,
-                        Some(&[Some(sampler.0.clone())][..]),
-                    );
-                }
-            }
+            WriteKind::CombinedTextureSampler { srv, sampler } => unsafe {
+                ctx.CSSetShaderResources(write.binding, Some(&[Some(srv.0.clone())][..]));
+                ctx.CSSetSamplers(write.binding, Some(&[Some(sampler.0.clone())][..]));
+            },
         }
         Ok(())
     }
@@ -2230,10 +2469,7 @@ impl D3D11Device {
                 let views = [Some(srv.0.clone())];
                 unsafe { ctx.VSSetShaderResources(write.binding, Some(&views[..])) };
             }
-            (
-                ShaderStage::VERTEX,
-                WriteKind::CombinedTextureSampler { srv, sampler },
-            ) => {
+            (ShaderStage::VERTEX, WriteKind::CombinedTextureSampler { srv, sampler }) => {
                 let views = [Some(srv.0.clone())];
                 unsafe { ctx.VSSetShaderResources(write.binding, Some(&views[..])) };
                 let samplers = [Some(sampler.0.clone())];
@@ -2262,10 +2498,7 @@ impl D3D11Device {
                 let views = [Some(srv.0.clone())];
                 unsafe { ctx.PSSetShaderResources(write.binding, Some(&views[..])) };
             }
-            (
-                ShaderStage::FRAGMENT,
-                WriteKind::CombinedTextureSampler { srv, sampler },
-            ) => {
+            (ShaderStage::FRAGMENT, WriteKind::CombinedTextureSampler { srv, sampler }) => {
                 let views = [Some(srv.0.clone())];
                 unsafe { ctx.PSSetShaderResources(write.binding, Some(&views[..])) };
                 let samplers = [Some(sampler.0.clone())];
@@ -2311,37 +2544,38 @@ impl D3D11Device {
                     .into(),
             ));
         }
-        let template = match state.attachments.first() {
-            Some(first) => D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: first.blend_enable.into(),
-                SrcBlend: convert::d3d_blend_factor(first.src_color_blend_factor),
-                DestBlend: convert::d3d_blend_factor(first.dst_color_blend_factor),
-                BlendOp: convert::d3d_blend_op(first.color_blend_op),
-                SrcBlendAlpha: convert::d3d_blend_factor(first.src_alpha_blend_factor),
-                DestBlendAlpha: convert::d3d_blend_factor(first.dst_alpha_blend_factor),
-                BlendOpAlpha: convert::d3d_blend_op(first.alpha_blend_op),
-                RenderTargetWriteMask: convert::d3d_color_write(first.color_write_mask).0 as u8,
-            },
-            None => D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: false.into(),
-                SrcBlend: D3D11_BLEND_ONE,
-                DestBlend: D3D11_BLEND_ZERO,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_ZERO,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            },
+        let default_rt = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: false.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_ZERO,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_ZERO,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
         };
+        let mut render_targets = [default_rt; 8];
+        for (i, att) in state.attachments.iter().take(8).enumerate() {
+            render_targets[i] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: att.blend_enable.into(),
+                SrcBlend: convert::d3d_blend_factor(att.src_color_blend_factor),
+                DestBlend: convert::d3d_blend_factor(att.dst_color_blend_factor),
+                BlendOp: convert::d3d_blend_op(att.color_blend_op),
+                SrcBlendAlpha: convert::d3d_blend_factor(att.src_alpha_blend_factor),
+                DestBlendAlpha: convert::d3d_blend_factor(att.dst_alpha_blend_factor),
+                BlendOpAlpha: convert::d3d_blend_op(att.alpha_blend_op),
+                RenderTargetWriteMask: convert::d3d_color_write(att.color_write_mask).0 as u8,
+            };
+        }
+        let independent = state.attachments.len() > 1;
         let d = D3D11_BLEND_DESC {
             AlphaToCoverageEnable: alpha_to_coverage.into(),
-            IndependentBlendEnable: false.into(),
-            RenderTarget: [template; 8],
+            IndependentBlendEnable: independent.into(),
+            RenderTarget: render_targets,
         };
         let mut out: Option<ID3D11BlendState> = None;
-        unsafe { self.device.0.CreateBlendState(&d, Some(&mut out)) }.map_err(|e| {
-            RhiError::PipelineCreationError(format!("CreateBlendState: {e}"))
-        })?;
+        unsafe { self.device.0.CreateBlendState(&d, Some(&mut out)) }
+            .map_err(|e| RhiError::PipelineCreationError(format!("CreateBlendState: {e}")))?;
         Ok(DxCom(out.ok_or_else(|| {
             RhiError::PipelineCreationError("CreateBlendState returned no state".into())
         })?))
@@ -2357,6 +2591,15 @@ impl D3D11Device {
             StencilPassOp: convert::d3d_stencil_op(s.pass_op),
             StencilFunc: convert::d3d_compare_func(s.compare_op),
         };
+        if state.stencil_test_enable
+            && (state.front.compare_mask != state.back.compare_mask
+                || state.front.write_mask != state.back.write_mask)
+        {
+            return Err(RhiError::NotSupported(
+                "D3D11 depth-stencil has single read/write mask; front/back masks differ (Bug #1008)"
+                    .into(),
+            ));
+        }
         let d = D3D11_DEPTH_STENCIL_DESC {
             DepthEnable: state.depth_test_enable.into(),
             DepthWriteMask: if state.depth_write_enable {
@@ -2403,9 +2646,7 @@ impl D3D11Device {
                 .0
                 .CreateInputLayout(&elements, vs_code, Some(&mut out))
         }
-        .map_err(|e| {
-            RhiError::PipelineCreationError(format!("CreateInputLayout: {e}"))
-        })?;
+        .map_err(|e| RhiError::PipelineCreationError(format!("CreateInputLayout: {e}")))?;
         Ok(Some(DxCom(out.ok_or_else(|| {
             RhiError::PipelineCreationError("CreateInputLayout returned no layout".into())
         })?)))
@@ -2461,13 +2702,11 @@ impl D3D11Device {
         let mut elements = Vec::new();
         for parameter in 0..shader_desc.InputParameters {
             let mut param = D3D11_SIGNATURE_PARAMETER_DESC::default();
-            unsafe { reflector.GetInputParameterDesc(parameter, &mut param) }.map_err(
-                |e| {
-                    RhiError::PipelineCreationError(format!(
-                        "vertex shader input parameter {parameter}: {e}"
-                    ))
-                },
-            )?;
+            unsafe { reflector.GetInputParameterDesc(parameter, &mut param) }.map_err(|e| {
+                RhiError::PipelineCreationError(format!(
+                    "vertex shader input parameter {parameter}: {e}"
+                ))
+            })?;
             // System-value inputs (SV_VertexID and friends) sit in the
             // signature without consuming a vertex-buffer attribute: they
             // must not swallow a real attribute's location (SV_VertexID
@@ -2504,6 +2743,29 @@ impl D3D11Device {
                         attribute.location, attribute.binding
                     ))
                 })?;
+            // Bug №815: validate that the attribute fits within the declared slot stride.
+            let attr_size = crate::pipeline::graphics::format_size(attribute.format);
+            if slot.stride > 0 {
+                let end = (attribute.offset as u64)
+                    .checked_add(attr_size as u64)
+                    .ok_or_else(|| {
+                        RhiError::PipelineCreationError(format!(
+                            "vertex attribute at location {} has overflowing extent",
+                            attribute.location
+                        ))
+                    })?;
+                if end > slot.stride as u64 {
+                    return Err(RhiError::PipelineCreationError(format!(
+                        "vertex attribute at location {} (offset {} + size {}) exceeds \
+                         binding {} stride {}",
+                        attribute.location,
+                        attribute.offset,
+                        attr_size,
+                        attribute.binding,
+                        slot.stride
+                    )));
+                }
+            }
             let instance = matches!(slot.input_rate, VertexInputRate::Instance);
             elements.push(D3D11_INPUT_ELEMENT_DESC {
                 SemanticName: param.SemanticName,
@@ -2604,7 +2866,10 @@ mod wait_idle_event_contract {
     fn completion_reads_as_idle() {
         // S_OK (0): the event query fired, so everything queued before it
         // has finished — the one state allowed to read as "idle".
-        assert!(matches!(event_query_state(HRESULT(0)), EventQueryState::Ready));
+        assert!(matches!(
+            event_query_state(HRESULT(0)),
+            EventQueryState::Ready
+        ));
     }
 
     #[test]
@@ -2635,13 +2900,13 @@ mod vertex_signature_contract {
     use super::*;
     use crate::backend::d3d11::compile::compile_hlsl;
 
-    const TWO_INPUT_VS: &[u8] = b"struct VSIn { float3 pos : TEXCOORD0; float4 col : TEXCOORD1; };\n\
+    const TWO_INPUT_VS: &[u8] =
+        b"struct VSIn { float3 pos : TEXCOORD0; float4 col : TEXCOORD1; };\n\
          struct VOut { float4 pos : SV_Position; float4 col : COLOR0; };\n\
          VOut main(VSIn input) { VOut o = (VOut)0; o.pos = float4(input.pos, 1.0); \
          o.col = input.col; return o; }\n";
 
-    const VERTEX_ID_VS: &[u8] =
-        b"struct VOut { float4 pos : SV_Position; };\n\
+    const VERTEX_ID_VS: &[u8] = b"struct VOut { float4 pos : SV_Position; };\n\
          VOut main(uint id : SV_VertexID) { \
          VOut o = (VOut)0; float2 xy = float2(id == 1 ? 3.0 : -1.0, id == 2 ? 3.0 : -1.0); \
          o.pos = float4(xy, 0.0, 1.0); return o; }\n";
@@ -2691,7 +2956,10 @@ mod vertex_signature_contract {
             elements.is_empty(),
             "SV_VertexID-only shaders carry no vertex inputs; saw {elements:?}"
         );
-        assert!(reflector.is_some(), "empty still reflects through an object");
+        assert!(
+            reflector.is_some(),
+            "empty still reflects through an object"
+        );
     }
 
     #[test]

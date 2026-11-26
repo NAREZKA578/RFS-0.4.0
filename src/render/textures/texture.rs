@@ -3,14 +3,12 @@
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
 use crate::rhi::{
-    Format, Texture as RhiTexture, TextureUsage as RhiTextureUsage,
-    TextureView as RhiTextureView,
+    Format, Texture as RhiTexture, TextureUsage as RhiTextureUsage, TextureView as RhiTextureView,
 };
 use std::sync::Arc;
 
 /// Texture type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextureType {
     #[default]
     Texture2D,
@@ -21,10 +19,8 @@ pub enum TextureType {
     RenderTarget,
 }
 
-
 /// Texture format (maps to RHI format)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextureFormat {
     #[default]
     RGBA8,
@@ -67,7 +63,6 @@ impl From<TextureFormat> for Format {
         }
     }
 }
-
 
 /// Texture usage
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,8 +110,7 @@ impl From<TextureUsage> for RhiTextureUsage {
 }
 
 /// Texture wrap mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextureWrapMode {
     #[default]
     Repeat,
@@ -125,10 +119,8 @@ pub enum TextureWrapMode {
     ClampToBorder,
 }
 
-
 /// Texture filter mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum TextureFilterMode {
     Nearest,
     #[default]
@@ -140,8 +132,11 @@ pub enum TextureFilterMode {
     Anisotropic,
 }
 
-
 /// Sampler description
+///
+/// Bug №124: this is a higher-level texture-manager contract. It is intentionally
+/// different from `rhi::resource::sampler::SamplerDesc`; convert at the render/RHI
+/// boundary via [`SamplerDesc::to_rhi`].
 #[derive(Debug, Clone)]
 pub struct SamplerDesc {
     pub wrap_mode: TextureWrapMode,
@@ -167,6 +162,105 @@ impl Default for SamplerDesc {
     }
 }
 
+impl SamplerDesc {
+    /// Convert this render-level sampler description to the canonical RHI sampler
+    /// description.
+    ///
+    /// Bug №124: the two types are separate contracts. This bridge preserves the
+    /// render-side fields that have direct RHI equivalents; border color is mapped
+    /// to the closest RHI enum value.
+    pub fn to_rhi(&self) -> crate::rhi::resource::sampler::SamplerDesc {
+        use crate::rhi::resource::sampler as rhi_sampler;
+
+        let wrap_mode = match self.wrap_mode {
+            TextureWrapMode::Repeat => rhi_sampler::AddressMode::Repeat,
+            TextureWrapMode::MirroredRepeat => rhi_sampler::AddressMode::MirroredRepeat,
+            TextureWrapMode::ClampToEdge => rhi_sampler::AddressMode::ClampToEdge,
+            TextureWrapMode::ClampToBorder => rhi_sampler::AddressMode::ClampToBorder,
+        };
+
+        let (mag_filter, min_filter, mipmap_mode) = match self.filter_mode {
+            TextureFilterMode::Nearest => (
+                rhi_sampler::FilterMode::Nearest,
+                rhi_sampler::FilterMode::Nearest,
+                rhi_sampler::FilterMode::Nearest,
+            ),
+            TextureFilterMode::Linear => (
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Linear,
+            ),
+            TextureFilterMode::NearestMipmapNearest => (
+                rhi_sampler::FilterMode::Nearest,
+                rhi_sampler::FilterMode::Nearest,
+                rhi_sampler::FilterMode::Nearest,
+            ),
+            TextureFilterMode::NearestMipmapLinear => (
+                rhi_sampler::FilterMode::Nearest,
+                rhi_sampler::FilterMode::Nearest,
+                rhi_sampler::FilterMode::Linear,
+            ),
+            TextureFilterMode::LinearMipmapNearest => (
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Nearest,
+            ),
+            TextureFilterMode::LinearMipmapLinear => (
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Linear,
+            ),
+            TextureFilterMode::Anisotropic => (
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Linear,
+                rhi_sampler::FilterMode::Linear,
+            ),
+        };
+
+        let border_color = match self.border_color {
+            [r, g, b, a] if r <= 0.0 && g <= 0.0 && b <= 0.0 && a <= 0.0 => {
+                rhi_sampler::BorderColor::FloatTransparentBlack
+            }
+            [r, g, b, _] if r <= 0.0 && g <= 0.0 && b <= 0.0 => {
+                rhi_sampler::BorderColor::FloatOpaqueBlack
+            }
+            [r, g, b, _] if r >= 1.0 && g >= 1.0 && b >= 1.0 => {
+                rhi_sampler::BorderColor::FloatOpaqueWhite
+            }
+            _ => rhi_sampler::BorderColor::FloatTransparentBlack,
+        };
+
+        rhi_sampler::SamplerDesc {
+            mag_filter,
+            min_filter,
+            mipmap_mode,
+            address_mode_u: wrap_mode,
+            address_mode_v: wrap_mode,
+            address_mode_w: wrap_mode,
+            mip_lod_bias: self.lod_bias,
+            max_anisotropy: self.anisotropy,
+            compare_enable: false,
+            compare_op: rhi_sampler::CompareOp::Never,
+            min_lod: self.min_lod,
+            max_lod: self.max_lod,
+            border_color,
+            unnormalized_coordinates: false,
+        }
+    }
+}
+
+impl From<SamplerDesc> for crate::rhi::resource::sampler::SamplerDesc {
+    fn from(desc: SamplerDesc) -> Self {
+        desc.to_rhi()
+    }
+}
+
+impl From<&SamplerDesc> for crate::rhi::resource::sampler::SamplerDesc {
+    fn from(desc: &SamplerDesc) -> Self {
+        desc.to_rhi()
+    }
+}
+
 /// Texture struct (wraps RHI texture)
 #[derive(Debug, Clone)]
 pub struct Texture {
@@ -183,8 +277,6 @@ pub struct Texture {
     pub rhi_texture: Arc<RhiTexture>,
     /// Default view
     pub default_view: Arc<RhiTextureView>,
-    /// Array of views (for cube maps, arrays, mip levels)
-    pub views: Vec<Arc<RhiTextureView>>,
     /// Sampler
     pub sampler: Option<Arc<crate::rhi::Sampler>>,
 }
@@ -210,13 +302,70 @@ impl Texture {
     ) -> crate::rhi::RhiResult<Self> {
         let rhi_format = Format::from(format);
         let rhi_usage = RhiTextureUsage::from(usage);
+        let dimensions = match texture_type {
+            TextureType::Texture3D => crate::rhi::TextureDimensions::D3,
+            TextureType::TextureCube => crate::rhi::TextureDimensions::Cube,
+            _ => crate::rhi::TextureDimensions::D2,
+        };
+        let desc = crate::rhi::TextureDesc {
+            width,
+            height,
+            depth,
+            mip_levels,
+            array_layers: layers.max(1),
+            format: rhi_format,
+            usage: rhi_usage,
+            sample_count: crate::rhi::SampleCount::X1,
+            dimensions,
+            sharing_mode: crate::rhi::SharingMode::Exclusive,
+            queue_family_indices: Vec::new(),
+        };
 
-        let rhi_texture = device
-            .create_texture(width, height, depth, rhi_format, rhi_usage, mip_levels)
-            .map_err(|e| crate::rhi::RhiError::BackendError(format!("the texture '{name}': {e}")))?;
+        let rhi_texture = device.create_texture_from_desc(&desc).map_err(|e| {
+            crate::rhi::RhiError::BackendError(format!("the texture '{name}': {e}"))
+        })?;
 
         let rhi_texture = Arc::new(rhi_texture);
-        let default_view = Arc::new(rhi_texture.create_view(Default::default()));
+        let view_desc = crate::rhi::TextureViewDesc {
+            texture: (*rhi_texture).clone(),
+            format: None,
+            view_type: match rhi_texture.desc().dimensions {
+                crate::rhi::TextureDimensions::D1 => crate::rhi::TextureViewType::D1,
+                crate::rhi::TextureDimensions::D2 => {
+                    if rhi_texture.desc().array_layers > 1 {
+                        crate::rhi::TextureViewType::D2Array
+                    } else {
+                        crate::rhi::TextureViewType::D2
+                    }
+                }
+                crate::rhi::TextureDimensions::D3 => crate::rhi::TextureViewType::D3,
+                crate::rhi::TextureDimensions::Cube => {
+                    if rhi_texture.desc().array_layers > 6 {
+                        crate::rhi::TextureViewType::CubeArray
+                    } else {
+                        crate::rhi::TextureViewType::Cube
+                    }
+                }
+            },
+            aspects: if rhi_texture.desc().format.is_depth() {
+                crate::rhi::TextureAspectFlags::DEPTH
+            } else {
+                crate::rhi::TextureAspectFlags::COLOR
+            },
+            base_mip_level: 0,
+            mip_level_count: rhi_texture.desc().mip_levels,
+            base_array_layer: 0,
+            array_layer_count: rhi_texture.desc().array_layers,
+        };
+        let default_view = Arc::new(
+            device
+                .create_texture_view(&rhi_texture, &view_desc)
+                .map_err(|e| {
+                    crate::rhi::RhiError::BackendError(format!(
+                        "the texture '{name}' default view: {e}"
+                    ))
+                })?,
+        );
 
         Ok(Self {
             name: name.to_string(),
@@ -230,7 +379,6 @@ impl Texture {
             usage,
             rhi_texture,
             default_view,
-            views: Vec::new(),
             sampler: None,
         })
     }
@@ -326,37 +474,6 @@ impl Texture {
         &self.default_view
     }
 
-    /// Get a specific view
-    pub fn get_view(&self, index: usize) -> Option<&Arc<RhiTextureView>> {
-        self.views.get(index)
-    }
-
-    /// Create a view for a specific layer (for cube maps, arrays)
-    pub fn create_layer_view(&mut self, layer: u32, mip_level: u32) -> Arc<RhiTextureView> {
-        let view = self.rhi_texture.create_view(crate::rhi::TextureViewDesc {
-            base_array_layer: layer,
-            array_layer_count: 1,
-            base_mip_level: mip_level,
-            mip_level_count: 1,
-            ..Default::default()
-        });
-        let view = Arc::new(view);
-        self.views.push(view.clone());
-        view
-    }
-
-    /// Create a view for a specific mip level
-    pub fn create_mip_view(&mut self, mip_level: u32) -> Arc<RhiTextureView> {
-        let view = self.rhi_texture.create_view(crate::rhi::TextureViewDesc {
-            base_mip_level: mip_level,
-            mip_level_count: 1,
-            ..Default::default()
-        });
-        let view = Arc::new(view);
-        self.views.push(view.clone());
-        view
-    }
-
     /// Create a sampler.
     ///
     /// Returns the backend's refusal (bug №642) instead of dropping it: a
@@ -367,28 +484,11 @@ impl Texture {
         device: &Arc<crate::rhi::Device>,
         desc: &SamplerDesc,
     ) -> crate::rhi::RhiResult<()> {
-        let wrap_mode = match desc.wrap_mode {
-            TextureWrapMode::Repeat => crate::rhi::AddressMode::Repeat,
-            TextureWrapMode::MirroredRepeat => crate::rhi::AddressMode::MirroredRepeat,
-            TextureWrapMode::ClampToEdge => crate::rhi::AddressMode::ClampToEdge,
-            TextureWrapMode::ClampToBorder => crate::rhi::AddressMode::ClampToBorder,
-        };
-
-        let filter_mode = match desc.filter_mode {
-            TextureFilterMode::Nearest => crate::rhi::FilterMode::Nearest,
-            TextureFilterMode::Linear => crate::rhi::FilterMode::Linear,
-            TextureFilterMode::NearestMipmapNearest => crate::rhi::FilterMode::Nearest,
-            TextureFilterMode::NearestMipmapLinear => crate::rhi::FilterMode::Linear,
-            TextureFilterMode::LinearMipmapNearest => crate::rhi::FilterMode::Linear,
-            TextureFilterMode::LinearMipmapLinear => crate::rhi::FilterMode::Linear,
-            TextureFilterMode::Anisotropic => crate::rhi::FilterMode::Linear,
-        };
-
-        let sampler = device
-            .create_sampler(wrap_mode, filter_mode, desc.anisotropy)
-            .map_err(|e| {
-                crate::rhi::RhiError::BackendError(format!("the sampler for '{}': {e}", self.name))
-            })?;
+        // Bug №124: convert at render/RHI boundary instead of dropping LOD/border/mipmap fields.
+        let rhi_desc = desc.to_rhi();
+        let sampler = device.create_sampler_from_desc(&rhi_desc).map_err(|e| {
+            crate::rhi::RhiError::BackendError(format!("the sampler for '{}': {e}", self.name))
+        })?;
         self.sampler = Some(Arc::new(sampler));
         Ok(())
     }
@@ -527,7 +627,10 @@ mod bug_116 {
 
     #[test]
     fn other_usages_are_unchanged() {
-        assert_eq!(RhiTextureUsage::from(TextureUsage::Diffuse), RhiTextureUsage::SAMPLED);
+        assert_eq!(
+            RhiTextureUsage::from(TextureUsage::Diffuse),
+            RhiTextureUsage::SAMPLED
+        );
         assert!(RhiTextureUsage::from(TextureUsage::Depth)
             .contains(RhiTextureUsage::DEPTH_STENCIL_ATTACHMENT));
         assert!(RhiTextureUsage::from(TextureUsage::RenderTarget)

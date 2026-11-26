@@ -1,8 +1,10 @@
 use rfs_core::entity::EntityId;
-use rfs_damage::graph::{DamageGraph, CompartmentNode, BulkheadEdge};
+use rfs_damage::graph::{BulkheadEdge, CompartmentNode, DamageGraph};
 use rfs_damage::propagation::*;
 
-fn comp_id(n: u64) -> EntityId { EntityId::new(n) }
+fn comp_id(n: u64) -> EntityId {
+    EntityId::new(n)
+}
 
 fn build_graph_two_compartments() -> (DamageGraph, EntityId, EntityId, EntityId) {
     let id_a = comp_id(1);
@@ -50,7 +52,8 @@ fn breach_and_water_intake() {
     assert!(breached);
 
     let events = sys.update(&mut graph, 1.0);
-    let intake: Vec<_> = events.iter()
+    let intake: Vec<_> = events
+        .iter()
         .filter(|e| e.event_type == PropagationEventType::WaterIntake)
         .collect();
     assert!(!intake.is_empty());
@@ -129,13 +132,15 @@ fn flooded_event_fires_once() {
 
     let mut sys = PropagationSystem::new(PropagationConfig::default());
     let events1 = sys.update(&mut graph, 1.0 / 30.0);
-    let flooded1: Vec<_> = events1.iter()
+    let flooded1: Vec<_> = events1
+        .iter()
         .filter(|e| e.event_type == PropagationEventType::CompartmentFlooded)
         .collect();
     assert_eq!(flooded1.len(), 1);
 
     let events2 = sys.update(&mut graph, 1.0 / 30.0);
-    let flooded2: Vec<_> = events2.iter()
+    let flooded2: Vec<_> = events2
+        .iter()
         .filter(|e| e.event_type == PropagationEventType::CompartmentFlooded)
         .collect();
     assert!(flooded2.is_empty());
@@ -219,7 +224,8 @@ fn pump_reduces_water() {
 
     let level_before = graph.get_compartment(id_a).unwrap().current_level;
     let events = sys.update(&mut graph, 1.0);
-    let pumped: Vec<_> = events.iter()
+    let pumped: Vec<_> = events
+        .iter()
         .filter(|e| e.event_type == PropagationEventType::WaterPumped)
         .collect();
     assert!(!pumped.is_empty());
@@ -243,7 +249,8 @@ fn water_flows_through_open_bulkhead() {
     let mut sys = PropagationSystem::new(PropagationConfig::default());
     let events = sys.update(&mut graph, 1.0);
 
-    let flow_events: Vec<_> = events.iter()
+    let flow_events: Vec<_> = events
+        .iter()
         .filter(|e| e.event_type == PropagationEventType::WaterFlow)
         .collect();
     assert!(!flow_events.is_empty());
@@ -257,7 +264,8 @@ fn water_blocked_by_sealed_bulkhead() {
     let mut sys = PropagationSystem::new(PropagationConfig::default());
     let events = sys.update(&mut graph, 1.0);
 
-    let flow_events: Vec<_> = events.iter()
+    let flow_events: Vec<_> = events
+        .iter()
         .filter(|e| e.event_type == PropagationEventType::WaterFlow)
         .collect();
     assert!(flow_events.is_empty());

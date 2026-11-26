@@ -50,11 +50,11 @@ use rfs_client::render::passes::ui::{UIConfig, UIPass};
 use rfs_client::render::scene::Scene;
 use rfs_client::render::textures::{Texture, TextureFormat, TextureUsage as RenderTextureUsage};
 use rfs_client::render::ui::hud::{
-    HUDAlignment, HUDDamageIndicator, HUDObjective, HUDElement, ShipHUDInfo,
+    HUDAlignment, HUDDamageIndicator, HUDElement, HUDObjective, ShipHUDInfo,
 };
 use rfs_client::render::ui::menu::{MenuItem, MenuItemType, MenuType};
-use rfs_client::render::ui::minimap::{MinimapElementType, MinimapElement};
-use rfs_client::render::ui::{HUD, Menu, Minimap, UiBatch, UiGates, UiModel};
+use rfs_client::render::ui::minimap::{MinimapElement, MinimapElementType};
+use rfs_client::render::ui::{Menu, Minimap, UiBatch, UiGates, UiModel, HUD};
 use rfs_client::render::RenderContext;
 
 // ---------------------------------------------------------------------------
@@ -131,9 +131,17 @@ fn alignment_math_lands_where_it_promises() {
         other => panic!("expected a Rectangle, got {other:?}"),
     };
     assert_eq!(batch.commands.len(), 3);
-    assert_eq!(at(0), (620.0, 30.0), "TopRight hugs the right edge (640 - 20)");
+    assert_eq!(
+        at(0),
+        (620.0, 30.0),
+        "TopRight hugs the right edge (640 - 20)"
+    );
     assert_eq!(at(1), (330.0, 250.0), "Center stops at the midpoints");
-    assert_eq!(at(2), (620.0, 450.0), "BottomRight is mirrored on both axes");
+    assert_eq!(
+        at(2),
+        (620.0, 450.0),
+        "BottomRight is mirrored on both axes"
+    );
 }
 
 /// Elements draw stable-sorted by `z_index` ascending; the crosshair follows
@@ -361,14 +369,36 @@ fn objectives_stack_and_their_done_flag_colours_them() {
     hud.to_commands(&mut batch);
 
     let as_text = |command: &UiCommand| match command {
-        UiCommand::Text { content, x, y, color, .. } => (content.clone(), (*x, *y), *color),
+        UiCommand::Text {
+            content,
+            x,
+            y,
+            color,
+            ..
+        } => (content.clone(), (*x, *y), *color),
         other => panic!("expected a Text, got {other:?}"),
     };
-    assert_eq!(batch.commands.len(), 2, "the invisible objective compiles nothing");
-    assert_eq!(as_text(&batch.commands[0]).1, (1672.0, 16.0), "stacked objectives hang in the top-right margin");
+    assert_eq!(
+        batch.commands.len(),
+        2,
+        "the invisible objective compiles nothing"
+    );
+    assert_eq!(
+        as_text(&batch.commands[0]).1,
+        (1672.0, 16.0),
+        "stacked objectives hang in the top-right margin"
+    );
     assert_eq!(as_text(&batch.commands[0]).2, [1.0, 1.0, 1.0, 1.0]);
-    assert_eq!(as_text(&batch.commands[1]).1, (700.0, 90.0), "an explicit objective position wins");
-    assert_eq!(as_text(&batch.commands[1]).2, [0.35, 0.9, 0.35, 1.0], "completed objectives read green");
+    assert_eq!(
+        as_text(&batch.commands[1]).1,
+        (700.0, 90.0),
+        "an explicit objective position wins"
+    );
+    assert_eq!(
+        as_text(&batch.commands[1]).2,
+        [0.35, 0.9, 0.35, 1.0],
+        "completed objectives read green"
+    );
 }
 
 /// The compass is an outline and an "N" label anchored bottom-centre, so its
@@ -384,13 +414,29 @@ fn the_compass_docks_above_the_bottom_edge() {
 
     assert_eq!(batch.commands.len(), 2, "outline + label");
     match &batch.commands[0] {
-        UiCommand::RectangleOutline { x, y, width, height, thickness, .. } => {
-            assert_eq!((*x, *y, *width, *height, *thickness), (960.0, 980.0, 200.0, 40.0, 2.0));
+        UiCommand::RectangleOutline {
+            x,
+            y,
+            width,
+            height,
+            thickness,
+            ..
+        } => {
+            assert_eq!(
+                (*x, *y, *width, *height, *thickness),
+                (960.0, 980.0, 200.0, 40.0, 2.0)
+            );
         }
         other => panic!("expected an outline, got {other:?}"),
     }
     match &batch.commands[1] {
-        UiCommand::Text { content, x, y, size, .. } => {
+        UiCommand::Text {
+            content,
+            x,
+            y,
+            size,
+            ..
+        } => {
             assert_eq!(content, "N");
             // The compass spans 960..1160 horizontally, so its centre — and
             // the label's left edge — sit at 1060 - 7.
@@ -410,12 +456,20 @@ fn damage_indicators_draw_lines_and_skip_zero_length() {
         Vec2::new(1.0, 0.0),
         1.0,
     ));
-    hud.add_damage_indicator(HUDDamageIndicator::new(Vec2::new(600.0, 600.0), Vec2::ZERO, 1.0));
+    hud.add_damage_indicator(HUDDamageIndicator::new(
+        Vec2::new(600.0, 600.0),
+        Vec2::ZERO,
+        1.0,
+    ));
 
     let mut batch = UiBatch::default();
     hud.to_commands(&mut batch);
 
-    assert_eq!(batch.commands.len(), 1, "the zero-length indicator must not compile");
+    assert_eq!(
+        batch.commands.len(),
+        1,
+        "the zero-length indicator must not compile"
+    );
     assert_eq!(
         batch.commands[0],
         UiCommand::Line {
@@ -468,8 +522,8 @@ fn the_pause_menu_compiles_its_documented_geometry() {
     assert_eq!(
         batch.commands[2],
         UiCommand::Rectangle {
-            x: 34.0,             // 10 + 24 pad
-            y: 74.0,             // 10 + 64 header
+            x: 34.0, // 10 + 24 pad
+            y: 74.0, // 10 + 64 header
             width: 200.0,
             height: 40.0,
             color: [1.0, 1.0, 0.5, 1.0],
@@ -543,20 +597,46 @@ fn every_menu_item_type_compiles_its_documented_shape() {
     // [2] checkbox outline, [3] checked fill — the checkbox is row 0.
     let box_y = 64.0 + (40.0 - 20.0) * 0.5; // vertically centred in the 40px row
     match &batch.commands[2] {
-        UiCommand::RectangleOutline { x, y, width, height, thickness, .. } => {
-            assert_eq!((*x, *y, *width, *height, *thickness), (24.0, box_y, 20.0, 20.0, 2.0));
+        UiCommand::RectangleOutline {
+            x,
+            y,
+            width,
+            height,
+            thickness,
+            ..
+        } => {
+            assert_eq!(
+                (*x, *y, *width, *height, *thickness),
+                (24.0, box_y, 20.0, 20.0, 2.0)
+            );
         }
         other => panic!("expected the checkbox square, got {other:?}"),
     }
     match &batch.commands[3] {
-        UiCommand::Rectangle { x, y, width, height, .. } => {
+        UiCommand::Rectangle {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => {
             assert_eq!((*x, *y, *width, *height), (28.0, box_y + 4.0, 12.0, 12.0));
         }
         other => panic!("expected the checked fill, got {other:?}"),
     }
     match &batch.commands[5] {
-        UiCommand::ProgressBar { x, y, progress, width, height, .. } => {
-            assert_eq!((*x, *y, *progress, *width, *height), (300.0, 100.0, 0.25, 200.0, 40.0));
+        UiCommand::ProgressBar {
+            x,
+            y,
+            progress,
+            width,
+            height,
+            ..
+        } => {
+            assert_eq!(
+                (*x, *y, *progress, *width, *height),
+                (300.0, 100.0, 0.25, 200.0, 40.0)
+            );
         }
         other => panic!("expected the slider bar, got {other:?}"),
     }
@@ -649,7 +729,11 @@ fn gates_decide_which_parts_compile() {
     let mut hudless = UiBatch::default();
     model.compile_into(
         &mut hudless,
-        UiGates { hud: false, menu: true, minimap: true },
+        UiGates {
+            hud: false,
+            menu: true,
+            minimap: true,
+        },
     );
 
     let hud_command = UiCommand::Rectangle {
@@ -675,10 +759,10 @@ fn gates_decide_which_parts_compile() {
 // ---------------------------------------------------------------------------
 
 const EXTENT: u32 = 256;
-const GEOMETRY_SPIRV: &[u8] = include_bytes!("../assets/shaders/ui_geom.spv");
-const TEXTURE_SPIRV: &[u8] = include_bytes!("../assets/shaders/ui_tex.spv");
+const GEOMETRY_SPIRV: &[u8] = include_bytes!("../../../assets/shaders/ui_geom.spv");
+const TEXTURE_SPIRV: &[u8] = include_bytes!("../../../assets/shaders/ui_tex.spv");
 /// The full-colour image shader the bridge loads after `initialize`.
-const IMAGE_SPIRV: &[u8] = include_bytes!("../assets/shaders/ui.spv");
+const IMAGE_SPIRV: &[u8] = include_bytes!("../../../assets/shaders/ui.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&rhi::RhiConfig {
@@ -692,7 +776,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -755,7 +842,11 @@ fn crosshair_model() -> UiModel {
             .with_size(Vec2::new(64.0, 4.0))
             .with_alignment(HUDAlignment::TopLeft),
     );
-    UiModel { hud, menu: None, minimap: None }
+    UiModel {
+        hud,
+        menu: None,
+        minimap: None,
+    }
 }
 
 /// A model carrying one texture-backed element at the pixel-test geometry.
@@ -768,7 +859,11 @@ fn probe_model(media: &Arc<Texture>) -> UiModel {
             .with_alignment(HUDAlignment::TopLeft)
             .with_texture(Arc::clone(media)),
     );
-    UiModel { hud, menu: None, minimap: None }
+    UiModel {
+        hud,
+        menu: None,
+        minimap: None,
+    }
 }
 
 /// One `UIPass` frame against the staged context: the pass's own `execute`,
@@ -838,7 +933,12 @@ fn two_elements_sharing_a_texture_name_one_id() {
     );
     for command in &batch.commands {
         match command {
-            UiCommand::Image { texture_id, width, height, .. } => {
+            UiCommand::Image {
+                texture_id,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*texture_id, batch.textures[0].0);
                 assert_eq!((*width, *height), (60.0, 30.0));
             }
@@ -867,12 +967,19 @@ fn the_pass_compiles_and_records_the_model_it_is_given() {
             .with_texture(Arc::clone(&media)),
     );
 
-    let config = UIConfig { debug_marker: false, ..Default::default() };
+    let config = UIConfig {
+        debug_marker: false,
+        ..Default::default()
+    };
     let mut pass = UIPass::new(config).with_model(Arc::new(Mutex::new(model)));
 
     let (outcome, commands) = one_frame(&mut pass, &mut context);
 
-    assert!(outcome.recorded, "the pass skipped, reason {:?} — the model must record", outcome.reason);
+    assert!(
+        outcome.recorded,
+        "the pass skipped, reason {:?} — the model must record",
+        outcome.reason
+    );
     let stats = pass.stats();
     assert_eq!(
         stats.commands_processed, 2,
@@ -919,11 +1026,14 @@ fn the_hud_gate_drops_the_model_from_the_frame() {
         "the skip must name the empty queue, not another exit"
     );
     assert_eq!(
-        pass.stats().commands_processed, 0,
+        pass.stats().commands_processed,
+        0,
         "a gated-off HUD must not put commands in the queue"
     );
     assert!(
-        !commands.iter().any(|c| matches!(c, Command::DrawIndexed { .. })),
+        !commands
+            .iter()
+            .any(|c| matches!(c, Command::DrawIndexed { .. })),
         "a gated-off HUD reached the command list as a draw"
     );
 }
@@ -979,11 +1089,14 @@ fn a_compiled_element_reaches_the_pixels_it_names() {
     for (id, rhi_texture) in &batch.textures {
         ui.add_texture(*id, Arc::clone(rhi_texture));
     }
-    ui.submit_commands(batch.commands).expect("submit the compiled batch");
+    ui.submit_commands(batch.commands)
+        .expect("submit the compiled batch");
 
     let framebuffer = device
         .create_gpu_framebuffer(&rfs_client::rhi::FramebufferDesc {
-            render_pass: ui.render_pass().expect("the UI must expose its render pass"),
+            render_pass: ui
+                .render_pass()
+                .expect("the UI must expose its render pass"),
             attachments: vec![rfs_client::rhi::FramebufferAttachment {
                 texture_view: view,
                 layer: 0,
@@ -1036,7 +1149,12 @@ fn a_compiled_element_reaches_the_pixels_it_names() {
 
     let center = ((32 + 80) as usize * (EXTENT as usize) + 32 + 80) * 4;
     assert_eq!(
-        [bytes[center], bytes[center + 1], bytes[center + 2], bytes[center + 3]],
+        [
+            bytes[center],
+            bytes[center + 1],
+            bytes[center + 2],
+            bytes[center + 3]
+        ],
         [255u8, 0, 0, 255],
         "the centre of the element is not the uploaded red"
     );

@@ -36,7 +36,7 @@ use glam::Vec2;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Compiled from `assets/shaders/ui_geom.wgsl`. The RHI takes SPIR-V as bytes
+/// Compiled from the canonical UI shader source in `assets/shaders/`. The RHI takes SPIR-V as bytes
 /// rather than reading a path, so it does not need to know where assets live.
 ///
 /// The path reaches into `Tool/client_tests`, which is the convention
@@ -44,14 +44,12 @@ use std::sync::{Arc, Mutex};
 /// currently exist. It couples the render crate to another workspace and will
 /// break if the layout moves, so it is worth moving the compiled output next to
 /// the source rather than spreading a third path convention.
-const UI_GEOM_SPV: &[u8] =
-    include_bytes!("../../../Tool/client_tests/assets/shaders/ui_geom.spv");
+const UI_GEOM_SPV: &[u8] = include_bytes!("../../../assets/shaders/ui_geom.spv");
 
 /// The textured pipeline, used for glyphs and images. Optional: if it is missing
 /// the renderer still draws solid geometry and reports text as skipped, which
 /// beats refusing to start.
-const UI_TEX_SPV: &[u8] =
-    include_bytes!("../../../Tool/client_tests/assets/shaders/ui_tex.spv");
+const UI_TEX_SPV: &[u8] = include_bytes!("../../../assets/shaders/ui_tex.spv");
 
 /// The full-colour image pipeline. Optional in exactly the same sense as
 /// `UI_TEX_SPV`: until it is loaded, images draw through the glyph pipeline,
@@ -60,8 +58,7 @@ const UI_TEX_SPV: &[u8] =
 /// invisible through it (`UiRenderer::load_image_shader` states the why).
 /// Models carry images now, so this is loaded with everything else; a load
 /// failure is reported once and never stops the frame.
-const UI_IMAGE_SPV: &[u8] =
-    include_bytes!("../../../Tool/client_tests/assets/shaders/ui.spv");
+const UI_IMAGE_SPV: &[u8] = include_bytes!("../../../assets/shaders/ui.spv");
 
 /// UI configuration.
 #[derive(Debug, Clone)]
@@ -99,10 +96,10 @@ pub struct UIPass {
     ui: Option<UiRenderer>,
     /// The extent the renderer was initialized for, so a resize is noticed.
     built_for: Option<(u32, u32)>,
-        /// Reported once per change rather than every frame, which would drown the
-        /// log at 60 Hz.
-        reported_init: bool,
-        reported_resize: bool,
+    /// Reported once per change rather than every frame, which would drown the
+    /// log at 60 Hz.
+    reported_init: bool,
+    reported_resize: bool,
     /// The UI's data model, compiled into commands every frame. Shared, not
     /// owned: the game side publishes HUD/menu/minimap state from its own
     /// thread, and the pass snapshots it at its own cadence. `None` is a valid
@@ -131,8 +128,8 @@ impl UIPass {
             name: "ui".to_string(),
             config,
             ui: None,
-        built_for: None,
-        reported_init: false,
+            built_for: None,
+            reported_init: false,
             reported_resize: false,
             model: None,
             reported_image_shader: false,
@@ -186,10 +183,9 @@ impl UIPass {
         width: u32,
         height: u32,
     ) {
-        let needs_build = self
-            .ui
-            .as_ref()
-            .map_or(true, |ui| !ui.is_initialized() || self.built_for != Some((width, height)));
+        let needs_build = self.ui.as_ref().map_or(true, |ui| {
+            !ui.is_initialized() || self.built_for != Some((width, height))
+        });
 
         if !needs_build {
             return;
@@ -225,7 +221,9 @@ impl UIPass {
                 // failure mention is the only signal.
                 if let Err(e) = ui.load_image_shader(UI_IMAGE_SPV) {
                     if !self.reported_image_shader {
-                        eprintln!("[ui] image pipeline failed to load, images will be skipped: {e}");
+                        eprintln!(
+                            "[ui] image pipeline failed to load, images will be skipped: {e}"
+                        );
                         self.reported_image_shader = true;
                     }
                 }

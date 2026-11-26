@@ -15,22 +15,22 @@
 //! An `example` rather than a `bin` on purpose: the crate is a library and this
 //! must not change what ships.
 
-use winit::raw_window_handle::HasWindowHandle;
 use rhi::present::{PresentMode, Swapchain, SwapchainRequest};
+use winit::raw_window_handle::HasWindowHandle;
 // `PrimitiveTopology` exists in both `rhi::types` and `rhi::pipeline::graphics`,
 // so the glob re-exports make the short name ambiguous; named explicitly.
 use rhi::pipeline::graphics::PrimitiveTopology;
 use rhi::{
-    ClearValue, ColorBlendAttachment, ColorBlendState, ColorComponentFlags,
-    ColorTargetDesc, Device, DeviceDesc, Features, GraphicsPipeline, GraphicsPipelineDesc,
-    InputAssemblyState, MultisampleState, PipelineShaderStage, RasterizerState, RenderPass,
-    RhiConfig, RhiResult, SampleCount, ShaderFormat, ShaderModuleDesc, ShaderStage,
+    ClearValue, ColorBlendAttachment, ColorBlendState, ColorComponentFlags, ColorTargetDesc,
+    Device, DeviceDesc, Features, GraphicsPipeline, GraphicsPipelineDesc, InputAssemblyState,
+    MultisampleState, PipelineShaderStage, RasterizerState, RenderPass, RhiConfig, RhiResult,
+    SampleCount, ShaderFormat, ShaderModuleDesc, ShaderStage,
 };
 
 /// The compiled shader, produced ahead of time from
-/// `Tool/client_tests/assets/shaders/fullscreen.wgsl` by
+/// `assets/shaders/fullscreen.wgsl` by
 /// `cargo test -p client_tests --test compile_shaders -- --ignored`.
-const SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/fullscreen.spv");
+const SHADER: &[u8] = include_bytes!("../assets/shaders/fullscreen.spv");
 
 fn all_channels() -> ColorComponentFlags {
     ColorComponentFlags::R
@@ -52,7 +52,10 @@ fn open_device() -> RhiResult<Device> {
     let Some(first) = devices.first() else {
         panic!("no Vulkan device available");
     };
-    let desc = DeviceDesc { features: Features::default(), ..Default::default() };
+    let desc = DeviceDesc {
+        features: Features::default(),
+        ..Default::default()
+    };
     backend.create_device(first, &desc)
 }
 
@@ -76,9 +79,7 @@ fn run() -> RhiResult<()> {
         winit::raw_window_handle::RawWindowHandle::Win32(win32) => (
             win32.hwnd.get() as u64,
             win32.hinstance.map(|h| h.get() as u64).ok_or_else(|| {
-                rhi::RhiError::BackendError(
-                    "Win32 window handle carries no HINSTANCE".into(),
-                )
+                rhi::RhiError::BackendError("Win32 window handle carries no HINSTANCE".into())
             })?,
         ),
         other => {
@@ -119,60 +120,61 @@ fn run() -> RhiResult<()> {
     // would keep drawing into images the compositor no longer shows.
     let mut recreate_requested = false;
 
-    event_loop.run(move |event, control_flow| {
-        control_flow.set_control_flow(winit::event_loop::ControlFlow::Poll);
+    event_loop
+        .run(move |event, control_flow| {
+            control_flow.set_control_flow(winit::event_loop::ControlFlow::Poll);
 
-        match event {
-            winit::event::Event::WindowEvent { event, .. } => match event {
-                winit::event::WindowEvent::CloseRequested => control_flow.exit(),
-                winit::event::WindowEvent::KeyboardInput { event, .. }
-                    if event.logical_key
-                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
-                {
-                    control_flow.exit()
-                }
-                winit::event::WindowEvent::Resized(size) => {
-                    recreate_requested = true;
-                    let _ = size;
-                }
-                _ => {}
-            },
-            winit::event::Event::AboutToWait => {
-                if recreate_requested {
-                    recreate_requested = false;
-                    let size = window.inner_size();
-                    let request = SwapchainRequest {
-                        width: size.width.max(1),
-                        height: size.height.max(1),
-                        present_mode: PresentMode::Mailbox,
-                    };
-                    match device.create_swapchain(&surface, request, Some(&mut swapchain)) {
-                        Ok(next) => swapchain = next,
+            match event {
+                winit::event::Event::WindowEvent { event, .. } => match event {
+                    winit::event::WindowEvent::CloseRequested => control_flow.exit(),
+                    winit::event::WindowEvent::KeyboardInput { event, .. }
+                        if event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
+                    {
+                        control_flow.exit()
+                    }
+                    winit::event::WindowEvent::Resized(size) => {
+                        recreate_requested = true;
+                        let _ = size;
+                    }
+                    _ => {}
+                },
+                winit::event::Event::AboutToWait => {
+                    if recreate_requested {
+                        recreate_requested = false;
+                        let size = window.inner_size();
+                        let request = SwapchainRequest {
+                            width: size.width.max(1),
+                            height: size.height.max(1),
+                            present_mode: PresentMode::Mailbox,
+                        };
+                        match device.create_swapchain(&surface, request, Some(&mut swapchain)) {
+                            Ok(next) => swapchain = next,
+                            Err(e) => {
+                                eprintln!("swapchain recreate failed: {e}");
+                                control_flow.exit();
+                                return;
+                            }
+                        }
+                    }
+
+                    // `OUT_OF_DATE` is the *normal* response to a resize: the
+                    // image we drew into is no longer displayed. Rebuild and skip
+                    // this frame. Exiting here — which the first version of this
+                    // example did — makes the window quit the moment it is dragged.
+                    match draw_frame(&device, &mut swapchain, &render_pass, &pipeline) {
+                        Ok(()) => {}
+                        Err(rhi::RhiError::SwapchainOutOfDate) => recreate_requested = true,
                         Err(e) => {
-                            eprintln!("swapchain recreate failed: {e}");
+                            eprintln!("frame failed: {e}");
                             control_flow.exit();
-                            return;
                         }
                     }
                 }
-
-                // `OUT_OF_DATE` is the *normal* response to a resize: the
-                // image we drew into is no longer displayed. Rebuild and skip
-                // this frame. Exiting here — which the first version of this
-                // example did — makes the window quit the moment it is dragged.
-                match draw_frame(&device, &mut swapchain, &render_pass, &pipeline) {
-                    Ok(()) => {}
-                    Err(rhi::RhiError::SwapchainOutOfDate) => recreate_requested = true,
-                    Err(e) => {
-                        eprintln!("frame failed: {e}");
-                        control_flow.exit();
-                    }
-                }
+                _ => {}
             }
-            _ => {}
-        }
-    })
-    .map_err(|e| rhi::RhiError::BackendError(format!("event loop: {e}")))
+        })
+        .map_err(|e| rhi::RhiError::BackendError(format!("event loop: {e}")))
 }
 
 /// Acquire, render, wait, present.
@@ -220,6 +222,8 @@ fn draw_frame(
         &[],
         None,
         3,
+        1,
+        0,
         0,
         &[ClearValue::color(0.0, 0.0, 0.0, 1.0)],
     )?;
@@ -232,8 +236,7 @@ fn draw_frame(
     // semaphore is re-signalled while a previous present may still hold it
     // (VUID-vkQueueSubmit-pSignalSemaphores-00067). This example presents once and
     // exits, so there is no second frame to collide with.
-    swapchain
-        .present(acquired.image_index, rhi::ash::vk::Semaphore::null())?;
+    swapchain.present(acquired.image_index, rhi::ash::vk::Semaphore::null())?;
     Ok(())
 }
 
@@ -245,9 +248,7 @@ fn build_pipeline(device: &Device, render_pass: &RenderPass) -> RhiResult<Graphi
             entry_point: Some("vs_main".into()),
             name: Some("fullscreen".into()),
         })
-        .map_err(|e| {
-            rhi::RhiError::BackendError(format!("the fullscreen shader module: {e}"))
-        })?;
+        .map_err(|e| rhi::RhiError::BackendError(format!("the fullscreen shader module: {e}")))?;
     device.create_gpu_graphics_pipeline(
         &GraphicsPipelineDesc {
             shader_stages: vec![

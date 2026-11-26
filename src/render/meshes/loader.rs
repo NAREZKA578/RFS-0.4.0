@@ -90,8 +90,20 @@ impl MeshLoader {
                     for fv in &face_vertices {
                         let mut components = fv.split('/');
                         let pos_idx: i32 = components.next()?.parse().ok()?;
-                        let tex_idx = components.next().and_then(|s| if s.is_empty() { None } else { s.parse::<i32>().ok() });
-                        let norm_idx = components.next().and_then(|s| if s.is_empty() { None } else { s.parse::<i32>().ok() });
+                        let tex_idx = components.next().and_then(|s| {
+                            if s.is_empty() {
+                                None
+                            } else {
+                                s.parse::<i32>().ok()
+                            }
+                        });
+                        let norm_idx = components.next().and_then(|s| {
+                            if s.is_empty() {
+                                None
+                            } else {
+                                s.parse::<i32>().ok()
+                            }
+                        });
 
                         let pos_idx = if pos_idx > 0 {
                             (pos_idx - 1) as usize
@@ -100,28 +112,36 @@ impl MeshLoader {
                         };
 
                         let position = positions.get(pos_idx)?;
-                        let normal = norm_idx.and_then(|i| {
-                            let idx = if i > 0 {
-                                (i - 1) as usize
-                            } else {
-                                (normals.len() as i32 + i) as usize
-                            };
-                            normals.get(idx).copied()
-                        }).unwrap_or([0.0, 0.0, 1.0]);
-                        let tex_coord = tex_idx.and_then(|i| {
-                            let idx = if i > 0 {
-                                (i - 1) as usize
-                            } else {
-                                (tex_coords.len() as i32 + i) as usize
-                            };
-                            tex_coords.get(idx).copied()
-                        }).unwrap_or([0.0, 0.0]);
+                        let normal = norm_idx
+                            .and_then(|i| {
+                                let idx = if i > 0 {
+                                    (i - 1) as usize
+                                } else {
+                                    (normals.len() as i32 + i) as usize
+                                };
+                                normals.get(idx).copied()
+                            })
+                            .unwrap_or([0.0, 0.0, 1.0]);
+                        let tex_coord = tex_idx
+                            .and_then(|i| {
+                                let idx = if i > 0 {
+                                    (i - 1) as usize
+                                } else {
+                                    (tex_coords.len() as i32 + i) as usize
+                                };
+                                tex_coords.get(idx).copied()
+                            })
+                            .unwrap_or([0.0, 0.0]);
 
-                        vertices.push(super::mesh::Vertex::new(
-                            glam::Vec3::new(position[0], position[1], position[2]),
-                        )
-                        .with_normal(glam::Vec3::new(normal[0], normal[1], normal[2]))
-                        .with_tex_coord(glam::Vec2::new(tex_coord[0], tex_coord[1])));
+                        vertices.push(
+                            super::mesh::Vertex::new(glam::Vec3::new(
+                                position[0],
+                                position[1],
+                                position[2],
+                            ))
+                            .with_normal(glam::Vec3::new(normal[0], normal[1], normal[2]))
+                            .with_tex_coord(glam::Vec2::new(tex_coord[0], tex_coord[1])),
+                        );
 
                         face_indices.push((vertices.len() - 1) as u32);
                     }

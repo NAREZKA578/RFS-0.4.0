@@ -43,9 +43,9 @@ use crate::rhi::{
     PipelineStage, TextureLayout,
 };
 
-use super::cluster::{ClusterConfig, ClusterPass};
 use super::cluster::SharedState as ClusterSharedState;
-use super::forward::{ForwardPass};
+use super::cluster::{ClusterConfig, ClusterPass};
+use super::forward::ForwardPass;
 use super::forward::SharedState as ForwardSharedState;
 use super::geometry::GeometryItem;
 
@@ -176,10 +176,8 @@ impl MirrorPass {
         color_format: crate::rhi::Format,
         cluster_spirv: &[u8],
         forward_spirv: &[u8],
-    ) -> crate::rhi::error::RhiResult<(
-        Self,
-        std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
-    )> {
+    ) -> crate::rhi::error::RhiResult<(Self, std::sync::Arc<std::sync::Mutex<MirrorPassState>>)>
+    {
         use crate::rhi::error::RhiError;
 
         let width = config.width.max(1);
@@ -354,6 +352,35 @@ impl MirrorPass {
         }
     }
 
+    /// Bug #854: clear consumer API - copy all cascade shadow views from a
+    /// producer ShadowPass. Mirrors ForwardPass::sync_shadow_maps_from so callers
+    /// do not need to reach into internal forward state; graph auto-wire remains
+    /// the production path when shadow resources are published.
+    pub fn sync_shadow_maps_from(
+        state: &std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
+        shadow: &crate::render::passes::shadow::SharedState,
+    ) {
+        if let Ok(state) = state.lock() {
+            ForwardPass::sync_shadow_maps_from(&state.forward, shadow);
+        }
+    }
+
+    /// Bug #854: clear consumer API - wire shadow cascade views from render-graph
+    /// resources. Returns the number of depth views applied. Useful for explicit
+    /// producer wiring/tests; execute() also auto-wires when shadow_views is empty.
+    pub fn sync_shadow_maps_from_resources(
+        state: &std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
+        resources: &std::collections::HashMap<
+            String,
+            crate::render::graph::resource::GraphResource,
+        >,
+    ) -> usize {
+        let Ok(state) = state.lock() else {
+            return 0;
+        };
+        ForwardPass::sync_shadow_maps_from_resources(&state.forward, resources)
+    }
+
     /// The camera's matrices, reflected about the water's surface.
     ///
     /// The view matrix the mirror camera draws with is the reflection of the
@@ -419,6 +446,21 @@ impl MirrorPass {
         state.lock().ok().map(|state| state.lights_buffer.clone())
     }
 
+    /// Upload packed light data into the mirror's cluster lights SSBO.
+    ///
+    /// Bug №802: `ClusterPass::update_lights` existed but had no production wiring.
+    /// MirrorPass owns an internal ClusterPass; this provides a safe call path.
+    pub fn update_lights(
+        state: &std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
+        device: &crate::rhi::Device,
+        lights: &[(glam::Vec3, glam::Vec3, f32, f32)],
+    ) -> bool {
+        let Ok(state) = state.lock() else {
+            return false;
+        };
+        ClusterPass::update_lights(&state.cluster, device, lights)
+    }
+
     /// The reflection: the scene as the mirror camera saw it.
     pub fn reflection_view(
         state: &std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
@@ -476,6 +518,37 @@ impl crate::render::graph::node::RenderPass for MirrorPass {
             return PassOutcome::skipped("the pass has no forward pass");
         };
 
+        // Bug #854: consume shadow resources from the render graph when the
+        // caller has not wired them explicitly. ForwardPass also auto-wires its own
+        // shadow maps, but doing it here makes MirrorPass a proper consumer of the
+        // declared dependency and keeps the internal forward state in sync even if
+        // the internal pass path changes. Uses the same canonical/per-cascade
+        // collector as ForwardPass so mirror rendering does not fall back to only
+        // the first canonical cascade when per-cascade resources are published.
+        // Mirrors ForwardPass behavior: only auto-wire when shadow views are empty,
+        // so explicit/test wiring is not overwritten by graph auto-wire.
+        if let Some(state_handle) = self.state.as_ref() {
+            let needs_wire = state_handle
+                .lock()
+                .ok()
+                .and_then(|s| s.forward.lock().ok().map(|f| f.shadow_views.is_empty()))
+                .unwrap_or(false);
+            if needs_wire {
+                let wired = ForwardPass::collect_shadow_views_from_resources(resources);
+                if !wired.is_empty() {
+                    crate::warn!(
+                        "mirror",
+                        "shadow maps auto-wired from graph resources ({} cascade view(s)); \
+                         explicit producer wiring/dependency is preferred for #851",
+                        wired.len()
+                    );
+                    if let Ok(state) = state_handle.lock() {
+                        ForwardPass::set_shadow_maps(&state.forward, wired);
+                    }
+                }
+            }
+        }
+
         // The lights are binned into the clusters.
         let cluster_outcome = cluster_pass.execute(encoder, context, scene, resources);
         if !cluster_outcome.recorded {
@@ -486,16 +559,18 @@ impl crate::render::graph::node::RenderPass for MirrorPass {
         // forward pass, and the order of the passes is not a memory
         // dependency: without this the forward pass would read the clusters
         // while the compute pass is still writing them.
-        if !encoder.record(Command::PipelineBarrier {
-            src_stage: PipelineStage::COMPUTE_SHADER,
-            dst_stage: PipelineStage::FRAGMENT_SHADER,
-            memory_barriers: vec![MemoryBarrier {
-                src_access: AccessFlags::SHADER_WRITE,
-                dst_access: AccessFlags::SHADER_READ,
-            }],
-            buffer_barriers: vec![],
-            texture_barriers: vec![],
-        }) {
+        if !encoder.record(Command::PipelineBarrier(
+            crate::rhi::sync::barrier::PipelineBarrier {
+                src_stage: PipelineStage::COMPUTE_SHADER,
+                dst_stage: PipelineStage::FRAGMENT_SHADER,
+                memory_barriers: vec![MemoryBarrier {
+                    src_access: AccessFlags::SHADER_WRITE,
+                    dst_access: AccessFlags::SHADER_READ,
+                }],
+                buffer_barriers: vec![],
+                texture_barriers: vec![],
+            },
+        )) {
             return PassOutcome::skipped("the encoder rejected a command");
         }
 
@@ -514,19 +589,22 @@ impl crate::render::graph::node::RenderPass for MirrorPass {
             if let Some(state) = self.state.as_ref() {
                 if let Ok(state) = state.lock() {
                     if let Some(texture) = state.reflection_texture.clone() {
-                        let recorded = encoder.record(Command::PipelineBarrier {
-                            src_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
-                            dst_stage: PipelineStage::FRAGMENT_SHADER,
-                            memory_barriers: vec![],
-                            buffer_barriers: vec![],
-                            texture_barriers: vec![crate::rhi::sync::barrier::TextureBarrier {
-                                texture,
-                                src_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
-                                dst_access: AccessFlags::SHADER_READ,
-                                old_layout: TextureLayout::ColorAttachmentOptimal,
-                                new_layout: TextureLayout::ShaderReadOnlyOptimal,
-                            }],
-                        });
+                        let recorded = encoder.record(Command::PipelineBarrier(
+                            crate::rhi::sync::barrier::PipelineBarrier {
+                                src_stage: PipelineStage::COLOR_ATTACHMENT_OUTPUT,
+                                dst_stage: PipelineStage::FRAGMENT_SHADER,
+                                memory_barriers: vec![],
+                                buffer_barriers: vec![],
+                                texture_barriers: vec![crate::rhi::sync::barrier::TextureBarrier {
+                                    texture,
+                                    src_access: AccessFlags::COLOR_ATTACHMENT_WRITE,
+                                    dst_access: AccessFlags::SHADER_READ,
+                                    old_layout: TextureLayout::ColorAttachmentOptimal,
+                                    new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                                    ..Default::default()
+                                }],
+                            },
+                        ));
                         if !recorded {
                             return PassOutcome::skipped(
                                 "the encoder rejected the reflection's barrier",

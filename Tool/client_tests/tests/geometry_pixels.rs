@@ -25,7 +25,7 @@ use rhi::{
 };
 
 const EXTENT: u32 = 256;
-const SHADER: &[u8] = include_bytes!("../assets/shaders/geometry.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/geometry.spv");
 
 /// The colour the pass clears to, in the same order `ClearValue::color` takes.
 /// Mirrors `CLEAR_COLOR` in `render/passes/geometry.rs` — the horizon haze the
@@ -49,7 +49,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -96,13 +99,8 @@ fn a_geometry_framebuffer_accepts_a_device_created_depth_view() {
 
     // And the render pass `create` builds must actually declare depth, since
     // the pipeline's depth state is derived from it.
-    let (_pass, state) = GeometryPass::create(
-        &device,
-        Vec::new(),
-        Format::RGBA8_UNORM,
-        SHADER,
-    )
-    .expect("geometry pass");
+    let (_pass, state) = GeometryPass::create(&device, Vec::new(), Format::RGBA8_UNORM, SHADER)
+        .expect("geometry pass");
     let render_pass = state.lock().expect("state lock").render_pass.clone();
     assert!(
         render_pass
@@ -160,7 +158,11 @@ fn the_geometry_pass_actually_lights_pixels() {
     let framebuffer = device
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
-            attachments: vec![FramebufferAttachment { texture_view: view, layer: 0, mip_level: 0 }],
+            attachments: vec![FramebufferAttachment {
+                texture_view: view,
+                layer: 0,
+                mip_level: 0,
+            }],
             width: EXTENT,
             height: EXTENT,
             layers: 1,
@@ -168,8 +170,7 @@ fn the_geometry_pass_actually_lights_pixels() {
         .expect("framebuffer");
 
     let mut mesh = Mesh::cube("cube", 1.0);
-    mesh
-        .create_buffers(&device)
+    mesh.create_buffers(&device)
         .expect("creating the cube's GPU buffers must succeed");
     let (pass, state) = GeometryPass::create_with_render_pass(
         &device,
@@ -228,17 +229,25 @@ fn the_geometry_pass_actually_lights_pixels() {
     //
     // Pixel assertions alone do not make the submission legal: a frame with the
     // right pixels is exactly what an invalid submission can still produce.
+    let validation_active = rhi::validation_layer_active();
     let validation_before = rhi::validation_error_count();
 
     graph.execute(&device, &mut context, &mut scene);
 
     let validation_after = rhi::validation_error_count();
-    assert_eq!(
-        validation_after, validation_before,
-        "the validator reported {} error(s) while producing a frame this test is \
-         willing to call correct — correct output does not mean correct API use",
-        validation_after - validation_before
-    );
+    if validation_active {
+        assert_eq!(
+            validation_after,
+            validation_before,
+            "the validator reported {} error(s) while producing a frame this test is \
+             willing to call correct — correct output does not mean correct API use",
+            validation_after - validation_before
+        );
+    } else {
+        eprintln!(
+            "skip validation assert: VK_LAYER_KHRONOS_validation not active (before={validation_before}, after={validation_after})"
+        );
+    }
 
     // Bug №282: the readback has to wait for the GPU, and used to get that wait
     // for free.
@@ -269,7 +278,11 @@ fn the_geometry_pass_actually_lights_pixels() {
     let mut black_pixels = 0u32;
     let mut lit_pixels = 0u32;
     for px in bytes.chunks_exact(4) {
-        let rgb = [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0];
+        let rgb = [
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+        ];
         if rgb.iter().all(|c| *c < 0.02) {
             black_pixels += 1;
         } else if rgb
@@ -283,14 +296,13 @@ fn the_geometry_pass_actually_lights_pixels() {
         }
     }
     let total = EXTENT * EXTENT;
-    println!(
-        "lit={lit_pixels} clear={clear_pixels} black={black_pixels} of {total}"
-    );
+    println!("lit={lit_pixels} clear={clear_pixels} black={black_pixels} of {total}");
 
     assert_ne!(
         black_pixels, total,
         "every pixel is black: the render pass never ran on the target"
-    );    assert!(
+    );
+    assert!(
         lit_pixels > 0,
         "no pixel is lit: {clear_pixels} are the clear colour and {black_pixels} are black, \
          so the pass recorded but rasterised nothing"
@@ -369,7 +381,11 @@ fn the_geometry_pass_honours_the_items_model_matrix() {
     let framebuffer = device
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
-            attachments: vec![FramebufferAttachment { texture_view: view, layer: 0, mip_level: 0 }],
+            attachments: vec![FramebufferAttachment {
+                texture_view: view,
+                layer: 0,
+                mip_level: 0,
+            }],
             width: EXTENT,
             height: EXTENT,
             layers: 1,
@@ -437,7 +453,11 @@ fn the_geometry_pass_honours_the_items_model_matrix() {
     let mut max_x = 0u32;
     let mut lit = 0u32;
     for (index, px) in bytes.chunks_exact(4).enumerate() {
-        let rgb = [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0];
+        let rgb = [
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+        ];
         let is_clear = rgb
             .iter()
             .zip(CLEAR)
@@ -450,7 +470,10 @@ fn the_geometry_pass_honours_the_items_model_matrix() {
         }
     }
 
-    assert!(lit > 0, "nothing was drawn, so the model cannot have moved it");
+    assert!(
+        lit > 0,
+        "nothing was drawn, so the model cannot have moved it"
+    );
     assert!(
         min_x > EXTENT / 2,
         "the cube was moved to the right, so every lit pixel must be right of \
@@ -487,9 +510,9 @@ fn the_scenes_entities_land_where_the_scene_says() {
     let mut scene = Scene::new("two ships");
     for (name, x) in [("port", -2.5f32), ("starboard", 2.5f32)] {
         let mut entity = rfs_client::render::scene::entity::Entity::new(name);
-        entity.add_component(
-            rfs_client::render::scene::Transform::with_position(glam::Vec3::new(x, 0.0, 0.0)),
-        );
+        entity.add_component(rfs_client::render::scene::Transform::with_position(
+            glam::Vec3::new(x, 0.0, 0.0),
+        ));
         entity.add_component(rfs_client::render::scene::components::MeshComponent::new(
             mesh.clone(),
         ));
@@ -547,20 +570,20 @@ fn the_scenes_entities_land_where_the_scene_says() {
     let framebuffer = device
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
-            attachments: vec![FramebufferAttachment { texture_view: view, layer: 0, mip_level: 0 }],
+            attachments: vec![FramebufferAttachment {
+                texture_view: view,
+                layer: 0,
+                mip_level: 0,
+            }],
             width: EXTENT,
             height: EXTENT,
             layers: 1,
         })
         .expect("framebuffer");
 
-    let (pass, state) = GeometryPass::create_with_render_pass(
-        &device,
-        built.items,
-        render_pass,
-        SHADER,
-    )
-    .expect("geometry pass");
+    let (pass, state) =
+        GeometryPass::create_with_render_pass(&device, built.items, render_pass, SHADER)
+            .expect("geometry pass");
     GeometryPass::set_framebuffer(&state, Some(framebuffer), EXTENT, EXTENT);
 
     assert!(
@@ -597,7 +620,11 @@ fn the_scenes_entities_land_where_the_scene_says() {
     let mut left = 0u32;
     let mut right = 0u32;
     for (index, px) in bytes.chunks_exact(4).enumerate() {
-        let rgb = [px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0];
+        let rgb = [
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+        ];
         let is_clear = rgb
             .iter()
             .zip(CLEAR)
@@ -621,7 +648,10 @@ fn the_scenes_entities_land_where_the_scene_says() {
         }
     }
 
-    assert!(left > 0, "the port ship was not drawn on the left of the frame");
+    assert!(
+        left > 0,
+        "the port ship was not drawn on the left of the frame"
+    );
     assert!(
         right > 0,
         "the starboard ship was not drawn on the right of the frame. The scene's \

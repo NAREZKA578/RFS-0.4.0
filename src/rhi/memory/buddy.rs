@@ -122,7 +122,8 @@ impl BuddyAllocator {
                         .position(|b| b.offset == buddy_offset && b.size == a.size && b.is_free)
                     {
                         let (small, large) = if pos < i { (pos, i) } else { (i, pos) };
-                        let merged_offset = self.blocks[small].offset.min(self.blocks[large].offset);
+                        let merged_offset =
+                            self.blocks[small].offset.min(self.blocks[large].offset);
                         self.blocks[small].offset = merged_offset;
                         self.blocks[small].size *= 2;
                         self.blocks.remove(large);
@@ -143,7 +144,11 @@ impl MemoryAllocator for BuddyAllocator {
     fn allocate(&mut self, desc: &AllocationDesc) -> RhiResult<Allocation> {
         // Honour the requested alignment: a descriptor bound to a sub-range of
         // this block needs its offset to satisfy `desc.alignment` (bug №224).
-        let alignment = if desc.alignment <= 1 { 1 } else { desc.alignment };
+        let alignment = if desc.alignment <= 1 {
+            1
+        } else {
+            desc.alignment
+        };
         let size = desc
             .size
             .max(self.min_allocation_size)
@@ -280,14 +285,16 @@ mod tests {
         let mut a = BuddyAllocator::new(0, 1024, 16);
         let mut allocs = Vec::new();
         for _ in 0..8 {
-            allocs.push(a.allocate(&desc(64, 16)).expect("64 bytes must fit 8 times in 1 KiB"));
+            allocs.push(
+                a.allocate(&desc(64, 16))
+                    .expect("64 bytes must fit 8 times in 1 KiB"),
+            );
         }
 
         // No two live allocations may overlap.
         for (i, x) in allocs.iter().enumerate() {
             for y in allocs.iter().skip(i + 1) {
-                let disjoint =
-                    x.offset + x.size <= y.offset || y.offset + y.size <= x.offset;
+                let disjoint = x.offset + x.size <= y.offset || y.offset + y.size <= x.offset;
                 assert!(disjoint, "allocations overlap: {x:?} and {y:?}");
             }
         }
@@ -340,7 +347,10 @@ mod tests {
 
         let x = a.allocate(&desc(64, 16)).unwrap();
         let after_alloc = a.get_memory_stats().free_block_count;
-        assert!(after_alloc > 1, "splitting must raise the free count, got {after_alloc}");
+        assert!(
+            after_alloc > 1,
+            "splitting must raise the free count, got {after_alloc}"
+        );
 
         a.free(x).unwrap();
         assert_eq!(a.get_memory_stats().free_block_count, 1);
@@ -357,7 +367,10 @@ mod tests {
 
         a.free(alloc).unwrap();
         let stats = a.get_memory_stats();
-        assert!(stats.current_usage < real_size, "usage should be back near zero");
+        assert!(
+            stats.current_usage < real_size,
+            "usage should be back near zero"
+        );
         assert_eq!(stats.current_usage, 0);
     }
 

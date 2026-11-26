@@ -12,18 +12,18 @@ use crate::core::{
     Device, DeviceDesc, MemoryHeap, MemoryProperties, MemoryType, PhysicalDevice,
     PhysicalDeviceType, Queue, QueueFamily,
 };
-use crate::{Extent3D, Features, Limits, MemoryHeapFlags, MemoryPropertyFlags, QueueFlags};
 use crate::error::{RhiError, RhiResult};
 use crate::types::GraphicsApi;
 use crate::types::SampleCount;
+use crate::{Extent3D, Features, Limits, MemoryHeapFlags, MemoryPropertyFlags, QueueFlags};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12CreateDevice, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12GetDebugInterface, D3D12_FENCE_FLAG_NONE,
-    ID3D12CommandQueue, ID3D12Debug, ID3D12Device, ID3D12Fence,
+    D3D12CreateDevice, D3D12GetDebugInterface, ID3D12CommandQueue, ID3D12Debug, ID3D12Device,
+    ID3D12Fence, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_FENCE_FLAG_NONE,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 
 use super::device::{D3D12Device, DxCom};
@@ -74,8 +74,11 @@ impl D3D12Backend {
                 }
             };
             let name = String::from_utf16_lossy(
-                &desc.Description
-                    [..desc.Description.iter().position(|c| *c == 0).unwrap_or(desc.Description.len())],
+                &desc.Description[..desc
+                    .Description
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(desc.Description.len())],
             );
             adapters.push(AdapterInfo {
                 adapter: DxCom(adapter),
@@ -204,7 +207,11 @@ impl D3D12Backend {
                 flags: queue_flags,
                 queue_count: 1,
                 timestamp_valid_bits: 64,
-                min_image_transfer_granularity: Extent3D { width: 1, height: 1, depth: 1 },
+                min_image_transfer_granularity: Extent3D {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
             }],
         })
     }
@@ -220,7 +227,11 @@ impl D3D12Backend {
     fn create_device_objects(
         adapter: &DxCom<IDXGIAdapter1>,
         validation: bool,
-    ) -> RhiResult<(DxCom<ID3D12Device>, DxCom<ID3D12CommandQueue>, DxCom<ID3D12Fence>)> {
+    ) -> RhiResult<(
+        DxCom<ID3D12Device>,
+        DxCom<ID3D12CommandQueue>,
+        DxCom<ID3D12Fence>,
+    )> {
         if validation {
             let mut debug: Option<ID3D12Debug> = None;
             match unsafe { D3D12GetDebugInterface::<ID3D12Debug>(&mut debug) } {
@@ -242,11 +253,7 @@ impl D3D12Backend {
 
         let mut device: Option<ID3D12Device> = None;
         unsafe {
-            D3D12CreateDevice::<_, ID3D12Device>(
-                &adapter.0,
-                D3D_FEATURE_LEVEL_12_0,
-                &mut device,
-            )
+            D3D12CreateDevice::<_, ID3D12Device>(&adapter.0, D3D_FEATURE_LEVEL_12_0, &mut device)
         }
         .map_err(|e| RhiError::DeviceCreationError(format!("D3D12CreateDevice failed: {e}")))?;
         let device = device.ok_or_else(|| {
@@ -261,7 +268,9 @@ impl D3D12Backend {
                 Priority: 0,
             })
         }
-        .map_err(|e| RhiError::DeviceCreationError(format!("command queue creation failed: {e}")))?;
+        .map_err(|e| {
+            RhiError::DeviceCreationError(format!("command queue creation failed: {e}"))
+        })?;
 
         let fence: ID3D12Fence =
             unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.map_err(
@@ -299,7 +308,9 @@ impl Backend for D3D12Backend {
         let queues = vec![Queue {
             family_index: 0,
             index: 0,
-            flags: QueueFlags::GRAPHICS | QueueFlags::COMPUTE | QueueFlags::TRANSFER
+            flags: QueueFlags::GRAPHICS
+                | QueueFlags::COMPUTE
+                | QueueFlags::TRANSFER
                 | QueueFlags::PRESENT,
         }];
         let resource = Box::new(D3D12Device::new(device, queue, fence, physical)?);

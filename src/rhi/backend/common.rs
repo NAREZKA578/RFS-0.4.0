@@ -2,12 +2,16 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use crate::descriptor::{DescriptorSet, DescriptorSetLayout, DescriptorSetLayoutDesc, DescriptorWrite};
-use crate::error::RhiResult;
 use crate::command::pass::render::{Framebuffer, FramebufferDesc, RenderPass, RenderPassDesc};
+use crate::descriptor::{
+    DescriptorSet, DescriptorSetLayout, DescriptorSetLayoutDesc, DescriptorWrite,
+};
+use crate::error::RhiResult;
 use crate::pipeline::compute::{ComputePipeline, ComputePipelineDesc};
 use crate::pipeline::graphics::{GraphicsPipeline, GraphicsPipelineDesc};
-use crate::resource::{Buffer, BufferDesc, Sampler, SamplerDesc, Texture, TextureDesc, TextureView, TextureViewDesc};
+use crate::resource::{
+    Buffer, BufferDesc, Sampler, SamplerDesc, Texture, TextureDesc, TextureView, TextureViewDesc,
+};
 use crate::shader::module::{ShaderModule, ShaderModuleDesc};
 use crate::types::{ClearValue, GraphicsApi, IndexType};
 
@@ -31,11 +35,16 @@ pub enum ReleaseKind {
     Sampler,
     ShaderModule,
     DescriptorSetLayout,
+    DescriptorSet,
     DescriptorPool,
     PipelineLayout,
     RenderPass,
     GraphicsPipeline,
     ComputePipeline,
+    CommandPool,
+    CommandBuffer,
+    Fence,
+    Semaphore,
 }
 
 /// Trait for backend resources
@@ -55,12 +64,18 @@ pub trait BackendResource: Send + Sync {
     /// Create a texture on the backend. The default implementation returns a
     /// CPU-side texture with no native handle.
     fn create_texture(&self, desc: &TextureDesc) -> RhiResult<Texture> {
+        desc.validate()?;
         Ok(Texture::from_desc(desc.clone()))
     }
 
     /// Create a texture view on the backend. The default implementation
     /// returns a CPU-side view with no native handle.
-    fn create_texture_view(&self, texture: &Texture, desc: &TextureViewDesc) -> RhiResult<TextureView> {
+    fn create_texture_view(
+        &self,
+        texture: &Texture,
+        desc: &TextureViewDesc,
+    ) -> RhiResult<TextureView> {
+        desc.validate(texture)?;
         Ok(TextureView::from_parts(texture.clone(), desc.clone()))
     }
 
@@ -108,7 +123,11 @@ pub trait BackendResource: Send + Sync {
     }
 
     /// Write descriptor bindings into a set.
-    fn write_descriptors(&self, _set: &DescriptorSet, _writes: &[DescriptorWrite]) -> RhiResult<()> {
+    fn write_descriptors(
+        &self,
+        _set: &DescriptorSet,
+        _writes: &[DescriptorWrite],
+    ) -> RhiResult<()> {
         Err(crate::error::RhiError::NotSupported(
             "descriptor writes require a hardware backend".into(),
         ))
@@ -168,6 +187,21 @@ pub trait BackendResource: Send + Sync {
     ) -> RhiResult<Vec<u8>> {
         Err(crate::error::RhiError::NotSupported(
             "texture downloads require a hardware backend".into(),
+        ))
+    }
+
+    /// Read a texture mip/array slice back to the host when the caller knows the
+    /// current image layout. Used for externally-owned/untracked images (e.g.
+    /// swapchain images) where the backend cannot infer layout safely.
+    fn download_texture_with_layout(
+        &self,
+        _texture: &Texture,
+        _mip_level: u32,
+        _array_layer: u32,
+        _layout: crate::resource::TextureLayout,
+    ) -> RhiResult<Vec<u8>> {
+        Err(crate::error::RhiError::NotSupported(
+            "texture downloads with explicit layout require a hardware backend".into(),
         ))
     }
 
@@ -281,9 +315,9 @@ pub trait BackendResource: Send + Sync {
     ///
     /// Bug №282. Null here means `present` must not wait, which is what a backend
     /// without presentation wants; a Vulkan backend returns a real semaphore.
-fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
-             crate::ash::vk::Semaphore::null()
-         }
+    fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
+        crate::ash::vk::Semaphore::null()
+    }
 
     /// The swapchain image the frame being recorded will be presented into.
     ///
@@ -300,28 +334,28 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
     /// than guessing.
     fn ensure_presentation_images(&self, _count: usize) {}
 
-         /// The semaphore `vkAcquireNextImageKHR` should signal for the next frame.
-         ///
-         /// Bug №282: `acquire` used to block the CPU on a fence instead, which is
-         /// precisely why the renderer could never have more than one frame in
-         /// flight. Handing the semaphore to the acquire lets the submit wait for
-         /// the handover on the GPU timeline rather than stalling the thread.
-         fn image_acquired_semaphore(&self) -> crate::ash::vk::Semaphore {
-             crate::ash::vk::Semaphore::null()
-         }
+    /// The semaphore `vkAcquireNextImageKHR` should signal for the next frame.
+    ///
+    /// Bug №282: `acquire` used to block the CPU on a fence instead, which is
+    /// precisely why the renderer could never have more than one frame in
+    /// flight. Handing the semaphore to the acquire lets the submit wait for
+    /// the handover on the GPU timeline rather than stalling the thread.
+    fn image_acquired_semaphore(&self) -> crate::ash::vk::Semaphore {
+        crate::ash::vk::Semaphore::null()
+    }
 
-          /// Give back a presentation frame that will not be submitted.
-          ///
-          /// Bug №282: `vkAcquireNextImageKHR` was given a semaphore to signal, and
-          /// if no submit follows, nothing ever waits on it. The semaphore stays
-          /// signalled forever, and the next `acquire` of that slot is then
-          /// VUID-vkAcquireNextImageKHR-semaphore-01779 — "must not have any pending
-          /// operations" — which is what happened on every frame that recorded no
-          /// commands.
-          ///
-          /// A backend with per-frame semaphores drains the signal here. One without
-          /// them has nothing pending and needs nothing.
-          fn cancel_presentation_frame(&self) {}
+    /// Give back a presentation frame that will not be submitted.
+    ///
+    /// Bug №282: `vkAcquireNextImageKHR` was given a semaphore to signal, and
+    /// if no submit follows, nothing ever waits on it. The semaphore stays
+    /// signalled forever, and the next `acquire` of that slot is then
+    /// VUID-vkAcquireNextImageKHR-semaphore-01779 — "must not have any pending
+    /// operations" — which is what happened on every frame that recorded no
+    /// commands.
+    ///
+    /// A backend with per-frame semaphores drains the signal here. One without
+    /// them has nothing pending and needs nothing.
+    fn cancel_presentation_frame(&self) {}
 
     /// The layout the backend believes the image behind `image` is in. Bug #644.
     ///
@@ -336,7 +370,6 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
     fn image_layout(&self, _image: u64) -> Option<crate::resource::TextureLayout> {
         None
     }
-
 
     /// Release a texture early instead of at device teardown. Bug №289.
     ///
@@ -354,6 +387,44 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
     /// image. Releasing the image underneath a live view leaves the view pointing at
     /// freed memory, which is the failure mode bug №289's first attempt produced.
     fn release_texture_view(&self, _view: &crate::resource::TextureView) {}
+
+    /// Release a buffer early instead of at device teardown.
+    ///
+    /// Same reasoning as [`release_texture`]: resize/rebuild paths replace
+    /// screen-sized or pass-internal buffers, and without an explicit release the
+    /// backend teardown list grows for the whole session.
+    fn release_buffer(&self, _buffer: &crate::resource::Buffer) {}
+
+    /// Release a sampler early instead of at device teardown.
+    fn release_sampler(&self, _sampler: &crate::resource::Sampler) {}
+
+    /// Release a shader module early instead of at device teardown.
+    fn release_shader_module(&self, _module: &crate::shader::module::ShaderModule) {}
+
+    /// Release a descriptor set layout early instead of at device teardown.
+    fn release_descriptor_set_layout(
+        &self,
+        _layout: &crate::descriptor::layout::DescriptorSetLayout,
+    ) {
+    }
+
+    /// Release a descriptor set's backing pool early instead of at device teardown.
+    ///
+    /// Vulkan allocates descriptor sets from pools; destroying the pool frees sets.
+    /// Implementations should release the pool handle backing the set.
+    fn release_descriptor_set(&self, _set: &crate::descriptor::set::DescriptorSet) {}
+
+    /// Release a render pass early instead of at device teardown.
+    fn release_render_pass(&self, _pass: &crate::command::pass::render::RenderPass) {}
+
+    /// Release a graphics pipeline early instead of at device teardown.
+    fn release_graphics_pipeline(&self, _pipeline: &crate::pipeline::GraphicsPipeline) {}
+
+    /// Release a compute pipeline early instead of at device teardown.
+    ///
+    /// Compute pipelines own a pipeline layout in Vulkan backends; implementations
+    /// must release both to avoid tracked-object growth.
+    fn release_compute_pipeline(&self, _pipeline: &crate::pipeline::compute::ComputePipeline) {}
 
     /// Destroy one tracked object now rather than at device teardown. Bug №289.
     ///
@@ -380,6 +451,21 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
     /// graph, which is exactly the knowledge it does not have.
     fn release_many(&self, _objects: &[(ReleaseKind, u64)]) {}
 
+    /// Generation-aware release. `generation` is 0 for legacy/raw handles.
+    /// Backends that support slot generation validation should override this.
+    fn release_many_checked(&self, objects: &[(ReleaseKind, u64, u32)]) {
+        let raw: Vec<(ReleaseKind, u64)> = objects.iter().map(|(k, h, _)| (*k, *h)).collect();
+        self.release_many(&raw);
+    }
+
+    /// Returns true when this backend+submission path can execute queue ownership
+    /// transfer barriers (release/acquire across queue families). Default false:
+    /// the RHI barrier types carry queue-family fields, but execution requires a
+    /// queue-aware submit protocol. Callers must not assume transfer execution.
+    fn supports_queue_ownership_transfer(&self) -> bool {
+        false
+    }
+
     /// How many backend objects are still waiting to be destroyed.
     ///
     /// Diagnostics, added with bug №289. Leaks used to be hunted for by reading the
@@ -399,8 +485,17 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
     ///
     /// Bug №289. A bare count localises nothing: "+2" is equally consistent with two
     /// images, two views, or a pair that grows every frame. See
-    /// [`tracked_object_count`] for the underlying reason this exists.
+    /// `tracked_object_count` for the underlying reason this exists.
     fn tracked_object_summary(&self) -> String {
+        String::new()
+    }
+
+    /// Backend-neutral staging pool diagnostics (#834/#805).
+    ///
+    /// Empty for backends without a staging pool. Vulkan reports reuse/eviction
+    /// counters and current pooled bytes so callers/tests can observe churn without
+    /// depending on backend-private types.
+    fn staging_pool_summary(&self) -> String {
         String::new()
     }
 
@@ -416,7 +511,9 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
         _index_buffer: Option<(&Buffer, u32)>,
         _index_type: IndexType,
         _vertex_count: u32,
+        _instance_count: u32,
         _first_vertex: u32,
+        _first_instance: u32,
         _index_count: u32,
         _first_index: u32,
         _vertex_offset: i32,
@@ -436,7 +533,9 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
         sets: &[&DescriptorSet],
         vertex_buffer: Option<(&Buffer, u32)>,
         vertex_count: u32,
+        instance_count: u32,
         first_vertex: u32,
+        first_instance: u32,
         clear_values: &[ClearValue],
     ) -> RhiResult<()> {
         self.draw_framebuffer_indexed(
@@ -447,7 +546,9 @@ fn render_finished_semaphore(&self) -> crate::ash::vk::Semaphore {
             None,
             IndexType::U32,
             vertex_count,
+            instance_count,
             first_vertex,
+            first_instance,
             0,
             0,
             0,

@@ -29,7 +29,7 @@ use rhi::types::{Extent2D, Features};
 use rhi::RhiConfig;
 
 const EXTENT: u32 = 128;
-const SHADER: &[u8] = include_bytes!("../assets/shaders/shadow.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/shadow.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -42,7 +42,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -165,11 +168,7 @@ fn the_pass_draws_the_scene_into_every_cascade() {
     device.wait_idle().expect("wait for the frame");
 
     let maps = ShadowPass::shadow_maps(&state);
-    assert_eq!(
-        maps.len(),
-        splits.len(),
-        "one shadow map per cascade"
-    );
+    assert_eq!(maps.len(), splits.len(), "one shadow map per cascade");
 
     // The first cascade holds the cube: it is the slice the cube falls into.
     let bytes = device

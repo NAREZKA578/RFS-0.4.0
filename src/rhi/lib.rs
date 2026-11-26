@@ -9,7 +9,6 @@
 //!   memory, present, command recording, pipeline cache.
 //! - **Direct3D 12 / Direct3D 11** — skeletons; creation returns
 //!   `NotSupported`.
-//! - **OpenGL** — stub, slated for removal by owner decision (bug №719).
 //!
 //! ## Features
 //! - Memory management (GPU allocators, mapped buffers)

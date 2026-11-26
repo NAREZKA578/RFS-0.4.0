@@ -136,9 +136,15 @@ fn format_conversion_vulkan_distinct() {
     assert_eq!(Format::R8_UNORM.to_vulkan(), 9);
     assert_eq!(Format::RGBA8_UNORM.to_vulkan(), 37);
     assert_eq!(Format::R32_SFLOAT.to_vulkan(), 100);
-    assert_ne!(Format::RGBA8_UNORM.to_vulkan(), Format::R8_UNORM.to_vulkan());
+    assert_ne!(
+        Format::RGBA8_UNORM.to_vulkan(),
+        Format::R8_UNORM.to_vulkan()
+    );
     // Consistency across calls.
-    assert_eq!(Format::D32_SFLOAT.to_vulkan(), Format::D32_SFLOAT.to_vulkan());
+    assert_eq!(
+        Format::D32_SFLOAT.to_vulkan(),
+        Format::D32_SFLOAT.to_vulkan()
+    );
 }
 
 #[test]
@@ -182,7 +188,7 @@ fn presentation_formats_map_to_the_spec_codes() {
     use rhi::utils::conversion::FormatConversion;
     use rhi::Format;
     assert_eq!(Format::B8G8R8A8_UNORM.to_vulkan(), 44); // VK_FORMAT_B8G8R8A8_UNORM
-    // 43 is R8G8B8A8_SRGB (RGBA layout); the BGR sRGB format is 50.
+                                                        // 43 is R8G8B8A8_SRGB (RGBA layout); the BGR sRGB format is 50.
     assert_eq!(Format::B8G8R8A8_SRGB.to_vulkan(), 50); // VK_FORMAT_B8G8R8A8_SRGB
     assert_eq!(Format::B8G8R8A8_UNORM.to_dxgi(), 87); // DXGI_FORMAT_B8G8R8A8_UNORM
     assert_eq!(Format::B8G8R8A8_SRGB.to_dxgi(), 91); // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
@@ -223,6 +229,10 @@ fn a_negotiated_surface_format_round_trips_back_to_an_rhi_format() {
     }
 
     // A code that is not an RHI format must be reported, not guessed at.
-    assert_eq!(<Format as FormatConversion>::from_vulkan(0), None, "VK_FORMAT_UNDEFINED");
+    assert_eq!(
+        <Format as FormatConversion>::from_vulkan(0),
+        None,
+        "VK_FORMAT_UNDEFINED"
+    );
     assert_eq!(<Format as FormatConversion>::from_vulkan(1_000_000), None);
 }

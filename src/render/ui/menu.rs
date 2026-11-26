@@ -2,8 +2,8 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use crate::rhi::ui::UiCommand;
 use crate::render::textures::Texture;
+use crate::rhi::ui::UiCommand;
 use glam::{Vec2, Vec4};
 use std::sync::Arc;
 
@@ -43,8 +43,7 @@ pub struct MenuScrim {
 }
 
 /// Menu type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MenuType {
     #[default]
     Main,
@@ -59,7 +58,6 @@ pub enum MenuType {
     /// floating panel).
     Loading,
 }
-
 
 /// Menu
 pub struct Menu {
@@ -329,12 +327,7 @@ impl Menu {
         if !self.visible {
             return;
         }
-        let (x, y, w, h) = (
-            self.position.x,
-            self.position.y,
-            self.size.x,
-            self.size.y,
-        );
+        let (x, y, w, h) = (self.position.x, self.position.y, self.size.x, self.size.y);
 
         // Behind everything, including the panel: a menu over a live scene is
         // unreadable without the dim, and the panel is what has to stay crisp.
@@ -385,10 +378,7 @@ impl Menu {
 
         for (index, item) in self.items.iter().enumerate() {
             let at = if item.position == Vec2::ZERO {
-                Vec2::new(
-                    x + MENU_PAD,
-                    y + HEADER_HEIGHT + index as f32 * ITEM_PITCH,
-                )
+                Vec2::new(x + MENU_PAD, y + HEADER_HEIGHT + index as f32 * ITEM_PITCH)
             } else {
                 item.position
             };
@@ -521,8 +511,7 @@ impl Default for Menu {
 }
 
 /// Menu item type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MenuItemType {
     #[default]
     Button,

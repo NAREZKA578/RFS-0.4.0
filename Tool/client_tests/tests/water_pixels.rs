@@ -24,7 +24,7 @@ use rhi::core::device::DeviceDesc;
 use rhi::types::{Extent2D, Features};
 use rhi::{Format, RhiConfig, TextureUsage};
 
-const SHADER: &[u8] = include_bytes!("../assets/shaders/water.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/water.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -37,7 +37,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -73,10 +76,8 @@ fn the_water_pass_draws_a_water_surface() {
     let mut mesh = Mesh::plane("water", 4.0, 4.0);
     mesh.create_buffers(&device).expect("plane buffers");
 
-    let config = WaterConfig {
-        reflection_quality: ReflectionQuality::Low,
-        ..Default::default()
-    };
+    let mut config = WaterConfig::default();
+    config.set_reflection_quality(ReflectionQuality::Low);
     let (pass, state) = WaterPass::create(
         &device,
         vec![GeometryItem {
@@ -128,7 +129,12 @@ fn the_water_pass_draws_a_water_surface() {
             },
         )
         .expect("refraction view");
-    WaterPass::set_textures(&state, &device, Some(reflection_view), Some(refraction_view));
+    WaterPass::set_textures(
+        &state,
+        &device,
+        Some(reflection_view),
+        Some(refraction_view),
+    );
 
     let mut graph = RenderGraph::new();
     graph.add_pass(RenderPassNode::new("water", Box::new(pass)));

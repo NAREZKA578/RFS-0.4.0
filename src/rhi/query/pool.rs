@@ -187,9 +187,7 @@ impl QueryResult {
             QueryType::PipelineStatistics => {
                 QueryResult::PipelineStatistics(PipelineStatistics::default())
             }
-            QueryType::AccelerationStructureCompactionSize => {
-                QueryResult::CompactionSize(0)
-            }
+            QueryType::AccelerationStructureCompactionSize => QueryResult::CompactionSize(0),
         }
     }
 }
@@ -271,7 +269,10 @@ mod tests {
         p.reset();
         assert!(!p.is_active(0));
         assert!(!p.is_available(0));
-        assert!(!p.write(0, QueryResult::Timestamp(2)), "a reset pool has no active query");
+        assert!(
+            !p.write(0, QueryResult::Timestamp(2)),
+            "a reset pool has no active query"
+        );
     }
 
     #[test]

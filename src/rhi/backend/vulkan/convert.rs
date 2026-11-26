@@ -9,8 +9,8 @@ use ash::vk;
 /// Convert an RHI format to a Vulkan format. Returns `None` when no Vulkan
 /// equivalent exists.
 pub(crate) fn format(fmt: Format) -> Option<vk::Format> {
-    use Format::*;
     use vk::Format as Vk;
+    use Format::*;
     Some(match fmt {
         R8_UNORM => Vk::R8_UNORM,
         R8_SNORM => Vk::R8_SNORM,
@@ -39,6 +39,7 @@ pub(crate) fn format(fmt: Format) -> Option<vk::Format> {
         RGBA8_SNORM => Vk::R8G8B8A8_SNORM,
         RGBA8_UINT => Vk::R8G8B8A8_UINT,
         RGBA8_SINT => Vk::R8G8B8A8_SINT,
+        RGBA8_SRGB => Vk::R8G8B8A8_SRGB,
         // Presentation formats. A swapchain surface picks the format, so these
         // have to exist on the RHI side or the pass cannot be described.
         B8G8R8A8_UNORM => Vk::B8G8R8A8_UNORM,
@@ -528,7 +529,9 @@ pub(crate) fn stencil_op(op: crate::pipeline::StencilOp) -> vk::StencilOp {
 }
 
 /// Convert RHI color component write flags to Vulkan flags.
-pub(crate) fn color_components(flags: crate::types::ColorComponentFlags) -> vk::ColorComponentFlags {
+pub(crate) fn color_components(
+    flags: crate::types::ColorComponentFlags,
+) -> vk::ColorComponentFlags {
     let mut out = vk::ColorComponentFlags::empty();
     if flags.contains(crate::types::ColorComponentFlags::R) {
         out |= vk::ColorComponentFlags::R;
@@ -710,9 +713,7 @@ pub(crate) fn dependency_flags(
 }
 
 /// Convert an RHI stencil op state to a Vulkan stencil op state.
-pub(crate) fn stencil_op_state(
-    state: &crate::pipeline::StencilOpState,
-) -> vk::StencilOpState {
+pub(crate) fn stencil_op_state(state: &crate::pipeline::StencilOpState) -> vk::StencilOpState {
     vk::StencilOpState {
         fail_op: stencil_op(state.fail_op),
         pass_op: stencil_op(state.pass_op),

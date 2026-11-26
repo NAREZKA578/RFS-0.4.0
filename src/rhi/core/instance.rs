@@ -100,7 +100,10 @@ impl Rhi {
     /// Waits for all devices to become idle
     pub fn wait_idle(&self) -> RhiResult<()> {
         for device in &self.devices {
-            device.read().unwrap().wait_idle()?;
+            let guard = device.read().map_err(|_| {
+                crate::error::RhiError::BackendError("device lock poisoned during wait_idle".into())
+            })?;
+            guard.wait_idle()?;
         }
         Ok(())
     }
@@ -108,7 +111,65 @@ impl Rhi {
 
 impl Drop for Rhi {
     fn drop(&mut self) {
-        let _ = self.wait_idle();
+        // Best-effort: never panic in Drop. If a lock is poisoned, skip that device.
+        for device in &self.devices {
+            if let Ok(guard) = device.read() {
+                let _ = guard.wait_idle();
+            }
+        }
         self.devices.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn wait_idle_returns_error_on_poisoned_device_lock() {
+        // Negative control for #859: poison the device RwLock, then verify
+        // wait_idle returns BackendError instead of panicking.
+        let mut rhi = match Rhi::new(RhiConfig::default()) {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("skip: no RHI backend available");
+                return;
+            }
+        };
+        let dev = if let Some(d) = rhi.default_device() {
+            d
+        } else {
+            match rhi.create_device(&DeviceDesc::default()) {
+                Ok(_) => {}
+                Err(_) => {
+                    eprintln!("skip: no RHI device available");
+                    return;
+                }
+            }
+            match rhi.default_device() {
+                Some(d) => d,
+                None => {
+                    eprintln!("skip: no RHI device available");
+                    return;
+                }
+            }
+        };
+
+        let poison_result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = dev.write().unwrap();
+            panic!("intentional poison for #859 test");
+        }));
+        assert!(poison_result.is_err(), "poison panic should have happened");
+        assert!(dev.read().is_err(), "lock should be poisoned");
+
+        let err = rhi.wait_idle().unwrap_err();
+        match err {
+            RhiError::BackendError(msg) => {
+                assert!(msg.contains("poisoned"), "unexpected message: {msg}");
+            }
+            other => panic!("expected BackendError, got {other:?}"),
+        }
+        // Drop must not panic on poisoned lock - Rhi::drop handles it.
     }
 }

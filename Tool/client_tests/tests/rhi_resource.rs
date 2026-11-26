@@ -1,12 +1,12 @@
-use rhi::resource::buffer::*;
-use rhi::resource::texture::*;
-use rhi::resource::sampler::*;
 use rhi::resource::acceleration::blas::*;
 use rhi::resource::acceleration::build::*;
 use rhi::resource::acceleration::query::*;
 use rhi::resource::acceleration::tlas::*;
-use rhi::types::primitives::*;
+use rhi::resource::buffer::*;
+use rhi::resource::sampler::*;
+use rhi::resource::texture::*;
 use rhi::types::flags::*;
+use rhi::types::primitives::*;
 
 #[test]
 fn buffer_desc_creation() {
@@ -31,7 +31,10 @@ fn buffer_desc_default() {
 
 #[test]
 fn buffer_new_and_desc() {
-    let desc = BufferDesc { size: 4096, ..Default::default() };
+    let desc = BufferDesc {
+        size: 4096,
+        ..Default::default()
+    };
     let buf = Buffer::new(desc);
     assert_eq!(buf.size(), 4096);
     assert_eq!(buf.desc().size, 4096);
@@ -39,7 +42,10 @@ fn buffer_new_and_desc() {
 
 #[test]
 fn buffer_clone() {
-    let desc = BufferDesc { size: 256, ..Default::default() };
+    let desc = BufferDesc {
+        size: 256,
+        ..Default::default()
+    };
     let buf = Buffer::new(desc);
     let buf2 = buf.clone();
     assert_eq!(buf2.size(), 256);
@@ -175,7 +181,10 @@ fn sampler_desc_default() {
 
 #[test]
 fn sampler_new_and_desc() {
-    let desc = SamplerDesc { max_anisotropy: 8.0, ..Default::default() };
+    let desc = SamplerDesc {
+        max_anisotropy: 8.0,
+        ..Default::default()
+    };
     let sampler = Sampler::new(desc);
     assert_eq!(sampler.desc().max_anisotropy, 8.0);
 }
@@ -195,7 +204,9 @@ fn blas_desc_creation() {
         flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
     };
     assert!(desc.geometries.is_empty());
-    assert!(desc.flags.contains(AccelerationStructureFlags::PREFER_FAST_TRACE));
+    assert!(desc
+        .flags
+        .contains(AccelerationStructureFlags::PREFER_FAST_TRACE));
 }
 
 #[test]
@@ -208,7 +219,10 @@ fn blas_desc_flags() {
 
 #[test]
 fn blas_new() {
-    let desc = BlasDesc { geometries: vec![], flags: AccelerationStructureFlags::empty() };
+    let desc = BlasDesc {
+        geometries: vec![],
+        flags: AccelerationStructureFlags::empty(),
+    };
     let blas = Blas::new(desc);
     let _ = blas;
 }
@@ -248,7 +262,11 @@ fn instance_flags_ops() {
 
 #[test]
 fn tlas_new() {
-    let desc = TlasDesc { instance_count: 0, flags: AccelerationStructureFlags::empty(), dynamic: false };
+    let desc = TlasDesc {
+        instance_count: 0,
+        flags: AccelerationStructureFlags::empty(),
+        dynamic: false,
+    };
     let tlas = Tlas::new(desc, vec![]);
     let _ = format!("{:?}", tlas);
 }
@@ -420,7 +438,8 @@ fn texture_mip_size_query() {
     });
     assert_eq!(tex.mip_size(0), (1024, 512, 8));
     assert_eq!(tex.mip_size(3), (128, 64, 1));
-    assert_eq!(tex.mip_size(99), (1, 1, 1));
+    // Bug №229: out-of-range mip must not silently clamp to the last level.
+    assert_eq!(tex.mip_size(99), (0, 0, 0));
     assert!(tex.is_sampled());
     assert!(tex.is_storage());
     assert!(!tex.is_multisampled());
@@ -481,7 +500,10 @@ fn texture_default_view_2d_and_cube() {
         sharing_mode: SharingMode::Exclusive,
         queue_family_indices: Vec::new(),
     });
-    assert_eq!(cube.create_default_view().view_type(), TextureViewType::Cube);
+    assert_eq!(
+        cube.create_default_view().view_type(),
+        TextureViewType::Cube
+    );
 
     let cube_array = Texture::new(TextureDesc {
         array_layers: 12,
@@ -499,7 +521,10 @@ fn texture_default_view_2d_and_cube() {
         ..tex.desc().clone()
     });
     let depth_view = depth.create_default_view();
-    assert!(depth_view.desc().aspects.contains(TextureAspectFlags::DEPTH));
+    assert!(depth_view
+        .desc()
+        .aspects
+        .contains(TextureAspectFlags::DEPTH));
 }
 
 #[test]
@@ -554,8 +579,18 @@ fn sampler_desc_validation_rules() {
     };
     assert!(!bad_unnorm.is_valid());
     let unnorm_edge = SamplerDesc {
+        mag_filter: FilterMode::Nearest,
+        min_filter: FilterMode::Nearest,
+        mipmap_mode: FilterMode::Nearest,
         address_mode_u: AddressMode::ClampToEdge,
-        ..bad_unnorm
+        address_mode_v: AddressMode::ClampToEdge,
+        address_mode_w: AddressMode::ClampToEdge,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        max_anisotropy: 0.0,
+        compare_enable: false,
+        unnormalized_coordinates: true,
+        ..SamplerDesc::default()
     };
     assert!(unnorm_edge.is_valid());
 }

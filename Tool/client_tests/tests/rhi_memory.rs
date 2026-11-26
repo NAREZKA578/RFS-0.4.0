@@ -8,6 +8,7 @@ use rhi::memory::buddy::{BuddyAllocator, BuddyBlock};
 use rhi::memory::budget::{MemoryBudget, MemoryBudgetManager};
 use rhi::memory::linear::LinearAllocator;
 use rhi::memory::pool::{FreeRun, PoolAllocator, PoolBlock};
+use std::collections::HashMap;
 
 #[test]
 fn allocation_desc_default() {
@@ -88,7 +89,11 @@ fn pool_block_struct() {
     let block = PoolBlock {
         offset: 0,
         size: 1024,
-        free_runs: vec![FreeRun { offset: 0, size: 1024 }],
+        free_runs: vec![FreeRun {
+            offset: 0,
+            size: 1024,
+        }],
+        live: HashMap::new(),
     };
     assert_eq!(block.size, 1024);
     assert_eq!(block.free_runs.len(), 1);
@@ -310,11 +315,18 @@ fn pool_allocator_grows_when_exhausted() {
 }
 
 #[test]
-fn pool_allocator_rejects_oversized_allocation() {
+fn pool_allocator_handles_oversized_allocation_with_dedicated_block() {
     let mut alloc = PoolAllocator::new(0, 256, 1);
-    let r = alloc.allocate(&AllocationDesc {
-        size: 1024,
-        ..Default::default()
-    });
-    assert!(r.is_err());
+    let a = alloc
+        .allocate(&AllocationDesc {
+            size: 1024,
+            alignment: 16,
+            ..Default::default()
+        })
+        .expect("oversized allocation should get a dedicated block");
+    assert_eq!(a.size, 1024);
+    assert!(alloc.total_bytes() >= 1024);
+    alloc.free(a).expect("oversized allocation frees");
+    let stats = alloc.get_memory_stats();
+    assert_eq!(stats.current_usage, 0);
 }

@@ -82,10 +82,18 @@ fn unknown_projectile_type_does_not_panic() {
         !traj.is_empty(),
         "GrapeShot now has a config and must produce a trajectory"
     );
-    assert!(traj.len() < 10_000, "the integration must terminate: {}", traj.len());
+    assert!(
+        traj.len() < 10_000,
+        "the integration must terminate: {}",
+        traj.len()
+    );
 
     // A solution for a 100 m shot should now exist.
-    let arc = calc.solve_ballistic_arc(Vec3f::ZERO, Vec3f::new(100.0, 0.0, 0.0), ProjectileType::GrapeShot);
+    let arc = calc.solve_ballistic_arc(
+        Vec3f::ZERO,
+        Vec3f::new(100.0, 0.0, 0.0),
+        ProjectileType::GrapeShot,
+    );
     assert!(arc.is_some(), "GrapeShot must have a launch solution");
 
     // Every configured projectile type must be present and usable.
@@ -133,7 +141,12 @@ fn negative_damage_does_not_heal() {
     station.repair(&mut s, -1000.0);
     assert!(s.health >= 0.0, "negative repair must not damage");
 
-    let cid = *ship.get_state().compartment_states.keys().next().expect("compartment");
+    let cid = *ship
+        .get_state()
+        .compartment_states
+        .keys()
+        .next()
+        .expect("compartment");
     let compartment = ship.get_compartment(cid).expect("holder");
     let mut c = ship.get_state().compartment_states[&cid].clone();
     let before: Vec<f32> = c.bulkhead_states.iter().map(|b| b.health).collect();

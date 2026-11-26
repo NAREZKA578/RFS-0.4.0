@@ -8,8 +8,8 @@ use rhi::{
     AttachmentDescription, AttachmentReference, Backend, ColorBlendAttachment, ColorBlendState,
     ColorComponentFlags, ColorTargetDesc, FramebufferAttachment, FramebufferDesc,
     GraphicsPipelineDesc, InputAssemblyState, LoadOp, MultisampleState, PipelineBindPoint,
-    PipelineShaderStage, RasterizerState, RenderPassDesc, SampleCount, StoreOp,
-    SubpassDescription, TextureLayout, TextureUsage,
+    PipelineShaderStage, RasterizerState, RenderPassDesc, SampleCount, StoreOp, SubpassDescription,
+    TextureLayout, TextureUsage,
 };
 
 const SHADER: &str = r#"
@@ -194,6 +194,8 @@ fn vulkan_offscreen_graphics_roundtrip() {
             &[],
             None,
             3,
+            1,
+            0,
             0,
             &[rhi::ClearValue::color(0.0, 0.0, 1.0, 1.0)],
         )
@@ -369,7 +371,7 @@ fn repeated_submits_do_not_reuse_a_previously_signalled_fence() {
         let clear = rhi::ClearValue::color(level, 0.0, 0.0, 1.0);
 
         device
-            .draw_framebuffer(&framebuffer, &pipeline, &[], None, 3, 0, &[clear])
+            .draw_framebuffer(&framebuffer, &pipeline, &[], None, 3, 1, 0, 0, &[clear])
             .unwrap_or_else(|e| panic!("submit for frame {frame} failed: {e}"));
 
         let bytes = device

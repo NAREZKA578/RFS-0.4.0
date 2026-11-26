@@ -34,7 +34,7 @@ use std::sync::Arc;
 /// that returned SUBOPTIMAL: the spec guarantees the signal is there, so the
 /// timeout should never expire, but a hang is worse than a semaphore left
 /// pending and the difference is not worth a frozen application.
-const DRAIN_TIMEOUT_NS: u64 = 1_000_000_000;
+// Binary semaphore drain uses a one-shot submission + fence; no timeline wait.
 
 /// A window surface, plus the loaders that can create and destroy it.
 pub struct WindowSurface {
@@ -222,9 +222,7 @@ impl Swapchain {
             composite_alpha: pick_composite_alpha(&caps),
             present_mode,
             clipped: vk::TRUE,
-            old_swapchain: old
-                .as_ref()
-                .map_or(vk::SwapchainKHR::null(), |c| c.handle),
+            old_swapchain: old.as_ref().map_or(vk::SwapchainKHR::null(), |c| c.handle),
             ..Default::default()
         };
 
@@ -254,7 +252,9 @@ impl Swapchain {
             Ok(_) => {
                 // SAFETY: handle valid, not yet handed out to caller.
                 unsafe { swapchain_loader.destroy_swapchain(handle, None) };
-                return Err(RhiError::BackendError("swapchain reported zero images".into()));
+                return Err(RhiError::BackendError(
+                    "swapchain reported zero images".into(),
+                ));
             }
             Err(e) => {
                 // SAFETY: handle valid, not yet handed out to caller.
@@ -314,7 +314,15 @@ impl Swapchain {
             Err(e) => {
                 // SAFETY: device, swapchain_loader, handle and image_views are all valid and owned
                 // by this construction path (not yet handed out to caller); fence is null (none created).
-                unsafe { Self::cleanup(&device, &swapchain_loader, handle, &image_views, vk::Fence::null()) };
+                unsafe {
+                    Self::cleanup(
+                        &device,
+                        &swapchain_loader,
+                        handle,
+                        &image_views,
+                        vk::Fence::null(),
+                    )
+                };
                 return Err(e);
             }
         };
@@ -436,7 +444,10 @@ impl Swapchain {
             // image is not usable until this fence is signalled, and writing into
             // it before then is what produced torn frames.
             // SAFETY: acquire_fence is a valid fence owned by this device; wait parameters valid.
-            match unsafe { self.device.wait_for_fences(&[self.acquire_fence], true, timeout) } {
+            match unsafe {
+                self.device
+                    .wait_for_fences(&[self.acquire_fence], true, timeout)
+            } {
                 Ok(()) => {}
                 Err(vk::Result::TIMEOUT) => {
                     return Err(RhiError::BackendError("swapchain acquire timed out".into()))
@@ -473,31 +484,36 @@ impl Swapchain {
     /// acquire, which is exactly the signal that was missing.
     /// Wait out a semaphore the acquire signalled, so it is not left pending.
     ///
-    /// Bug #648. A semaphore cannot be reset, only waited on, so consuming the
-    /// signal is the only way back to a state where the slot can be acquired
-    /// again.
-    ///
-    /// The wait is bounded rather than infinite. The spec guarantees the
-    /// semaphore is signalled when the acquire returned SUBOPTIMAL, so the
-    /// timeout should never expire — but a hang is a worse failure than a
-    /// semaphore left pending, and the difference between the two is not worth
-    /// a frozen application.
+    /// Bug #648. A binary semaphore cannot be reset and `vkWaitSemaphores` is
+    /// timeline-only (`VUID-VkSemaphoreWaitInfo-pSemaphores-03256`). Consume
+    /// the signal with a one-shot submission that waits on it, then wait for
+    /// that submission's fence. No command buffers are needed for this drain.
     fn drain_acquired_semaphore(&self, semaphore: vk::Semaphore) {
         if semaphore == vk::Semaphore::null() {
             return;
         }
-        let values: [u64; 1] = [1];
-        let semaphores = [semaphore];
-        let wait = vk::SemaphoreWaitInfo {
-            semaphore_count: 1,
-            p_semaphores: semaphores.as_ptr(),
-            p_values: values.as_ptr(),
-            ..Default::default()
+        // SAFETY: device/queue/semaphore are valid; temporary fence is created,
+        // used, and destroyed; no pointers escape; `stage_masks`/`semaphores`
+        // live across `queue_submit`.
+        let drain = || -> Result<(), vk::Result> {
+            let fence = unsafe {
+                self.device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+            }?;
+            let semaphores = [semaphore];
+            let stage_masks = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let submit = vk::SubmitInfo {
+                wait_semaphore_count: 1,
+                p_wait_semaphores: semaphores.as_ptr(),
+                p_wait_dst_stage_mask: stage_masks.as_ptr(),
+                ..Default::default()
+            };
+            let result = unsafe { self.device.queue_submit(self.queue, &[submit], fence) }
+                .and_then(|_| unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) });
+            unsafe { self.device.destroy_fence(fence, None) };
+            result
         };
-        // SAFETY: the semaphore belongs to this device and is not in use by a
-        // pending submit; the wait info points at arrays that live across the
-        // call.
-        if let Err(e) = unsafe { self.device.wait_semaphores(&wait, DRAIN_TIMEOUT_NS) } {
+        if let Err(e) = drain() {
             eprintln!(
                 "[vulkan] could not drain the image-acquired semaphore after a \
                  suboptimal acquire: {e}"
@@ -635,7 +651,9 @@ fn pick_surface_format(
     let formats = unsafe { surface.get_physical_device_surface_formats(physical_device, handle) }
         .map_err(|e| RhiError::BackendError(format!("surface formats: {e}")))?;
     if formats.is_empty() {
-        return Err(RhiError::BackendError("surface reports no supported formats".into()));
+        return Err(RhiError::BackendError(
+            "surface reports no supported formats".into(),
+        ));
     }
     // B8G8R8A8 sRGB is what the desktop compositor wants, so it needs no
     // conversion on the way out.
@@ -672,8 +690,16 @@ fn pick_extent(
         }
     };
     Ok(vk::Extent2D {
-        width: clamp(desired_width, caps.min_image_extent.width, caps.max_image_extent.width),
-        height: clamp(desired_height, caps.min_image_extent.height, caps.max_image_extent.height),
+        width: clamp(
+            desired_width,
+            caps.min_image_extent.width,
+            caps.max_image_extent.width,
+        ),
+        height: clamp(
+            desired_height,
+            caps.min_image_extent.height,
+            caps.max_image_extent.height,
+        ),
     })
 }
 
@@ -685,8 +711,9 @@ fn pick_present_mode(
 ) -> RhiResult<vk::PresentModeKHR> {
     // SAFETY: surface loader, handle and physical_device are valid; no pointers are returned
     // that outlive the call (result is an owned Vec).
-    let modes = unsafe { surface.get_physical_device_surface_present_modes(physical_device, handle) }
-        .map_err(|e| RhiError::BackendError(format!("present modes: {e}")))?;
+    let modes =
+        unsafe { surface.get_physical_device_surface_present_modes(physical_device, handle) }
+            .map_err(|e| RhiError::BackendError(format!("present modes: {e}")))?;
     if modes.contains(&preferred) {
         return Ok(preferred);
     }

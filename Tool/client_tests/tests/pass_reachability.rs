@@ -14,17 +14,18 @@
 //! So the criterion here is deliberately not "the test is green". It is "this line
 //! was called".
 
-use rfs_client::render::core::RenderContext;
 use rfs_client::render::core::resource_manager::{
-    pipeline_request_is_supported, Format, PipelineDesc, PipelineType, VertexAttribute, VertexLayout,
+    pipeline_request_is_supported, Format, PipelineDesc, PipelineType, VertexAttribute,
+    VertexLayout,
 };
+use rfs_client::render::core::RenderContext;
 use rfs_client::render::graph::resource::GraphResource;
 use rfs_client::render::graph::types::ResourceUsage;
 use rfs_client::render::graph::{PassDependency, RenderGraph, RenderPass, RenderPassNode};
 use rfs_client::render::scene::Scene;
-use rhi::CommandEncoder;
 use rhi::core::device::DeviceDesc;
 use rhi::types::Features;
+use rhi::CommandEncoder;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -60,7 +61,9 @@ struct CountingPass {
 
 impl CountingPass {
     fn new() -> Self {
-        Self { runs: std::cell::Cell::new(0) }
+        Self {
+            runs: std::cell::Cell::new(0),
+        }
     }
 }
 
@@ -147,8 +150,8 @@ fn graph_resize_reaches_every_pass() {
         on_resize: Some(sizes.clone()),
     });
 
-    graph.resize(800, 600);
-    graph.resize(1024, 768);
+    graph.resize(800, 600, None);
+    graph.resize(1024, 768, None);
 
     assert_eq!(
         *sizes.lock().expect("probe lock"),
@@ -358,10 +361,7 @@ fn a_disabled_pass_is_reported_as_never_executed() {
     );
     assert_eq!(
         graph.pass_execution_counts(),
-        vec![
-            ("off".to_string(), 0),
-            ("on".to_string(), 1),
-        ],
+        vec![("off".to_string(), 0), ("on".to_string(), 1),],
         "counts are in execution order so a wrong order is visible"
     );
 }

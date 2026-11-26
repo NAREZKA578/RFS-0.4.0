@@ -9,21 +9,12 @@
 
 use glam::{Vec2, Vec3, Vec4};
 use rfs_client::render::particles::emitter::ParticleEmitterBuilder;
-use rfs_client::render::particles::{EmitterShape, Particle, ParticleEmitter, ParticleEmitterConfig};
+use rfs_client::render::particles::{
+    EmitterShape, Particle, ParticleEmitter, ParticleEmitterConfig,
+};
 use std::time::Duration;
 
 const EPSILON: f32 = 1e-3;
-
-// ParticleEmitterConfig::default() has zero velocity/size/color/rotation
-// variations, and emit_particle samples `gen_range(-v..v)`, so rand panics
-// on the empty `0.0..0.0` range. Give spawn points a tiny non-zero spread.
-fn enable_non_empty_ranges(emitter: &mut ParticleEmitter) {
-    let c = emitter.config_mut();
-    c.particle_velocity_variation = Vec3::splat(1e-4);
-    c.particle_size_variation = Vec2::splat(1e-4);
-    c.particle_color_variation = Vec4::splat(1e-4);
-    c.rotation_speed_variation = 1e-4;
-}
 
 #[test]
 fn particle_lifecycle() {
@@ -102,8 +93,9 @@ fn emitter_initial_state() {
 
 #[test]
 fn emitter_burst_emits_exact_count() {
+    // Bug №189: default config has zero variations; emitting must not panic on
+    // gen_range(0..0)-style empty ranges and must still produce the requested count.
     let mut emitter = ParticleEmitter::default();
-    enable_non_empty_ranges(&mut emitter);
     emitter.burst(5);
     assert_eq!(emitter.particle_count(), 5);
     emitter.burst(2);
@@ -112,11 +104,9 @@ fn emitter_burst_emits_exact_count() {
 
 #[test]
 fn emitter_burst_never_exceeds_particle_pool() {
-    let emitter = ParticleEmitterBuilder::new("bounded")
+    let mut emitter = ParticleEmitterBuilder::new("bounded")
         .max_particles(16)
         .build();
-    let mut emitter = emitter;
-    enable_non_empty_ranges(&mut emitter);
     emitter.burst(u32::MAX);
     assert!(emitter.particle_count() <= 16);
 }
@@ -124,7 +114,6 @@ fn emitter_burst_never_exceeds_particle_pool() {
 #[test]
 fn emitter_update_emits_at_rate() {
     let mut emitter = ParticleEmitter::default();
-    enable_non_empty_ranges(&mut emitter);
     emitter.update(Duration::from_secs_f32(1.0));
     assert_eq!(emitter.particle_count(), 10);
 }
@@ -136,7 +125,6 @@ fn emitter_velocity_moves_particles() {
         .particle_velocity(Vec3::new(0.0, 10.0, 0.0))
         .particle_lifetime(10.0)
         .build();
-    enable_non_empty_ranges(&mut emitter);
     emitter.burst(1);
     emitter.update(Duration::from_secs_f32(0.5));
 
@@ -160,7 +148,6 @@ fn emitter_gravity_applies_to_particles() {
         .gravity(Vec3::new(0.0, -9.8, 0.0))
         .particle_lifetime(10.0)
         .build();
-    enable_non_empty_ranges(&mut emitter);
     emitter.burst(1);
     emitter.update(Duration::from_secs_f32(1.0));
 

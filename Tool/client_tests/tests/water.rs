@@ -6,7 +6,7 @@
 use glam::{Vec2, Vec3};
 use rfs_client::render::water::waves::Wave;
 use rfs_client::render::water::{
-    WaveConfig, WaveMethod, WaveSystem, WaterConfig, WaterInteraction, WaterSurface,
+    WaterConfig, WaterInteraction, WaterSurface, WaveConfig, WaveMethod, WaveSystem,
 };
 use std::time::Duration;
 

@@ -98,13 +98,19 @@ pub type SharedState = Arc<Mutex<ParticlePassState>>;
 pub struct ParticlePass {
     base: BaseRenderPass,
     state: Option<SharedState>,
+    /// Reused command buffer to avoid per-frame allocation in execute (#813).
+    command_scratch: Vec<Command>,
 }
 
 impl ParticlePass {
     /// Build a pass with no GPU objects yet.
     pub fn new() -> Self {
         let base = BaseRenderPass::new("particles");
-        Self { base, state: None }
+        Self {
+            base,
+            state: None,
+            command_scratch: Vec::new(),
+        }
     }
 
     /// Build a pass around a new shared state and return both.
@@ -115,15 +121,16 @@ impl ParticlePass {
         let pass = Self {
             base,
             state: Some(shared.clone()),
+            command_scratch: Vec::new(),
         };
         (pass, shared)
     }
 
     /// The configuration the pass was built with.
     pub fn config(&self) -> Option<ParticleConfig> {
-        self.state.as_ref().and_then(|state| {
-            state.lock().ok().map(|state| state.config)
-        })
+        self.state
+            .as_ref()
+            .and_then(|state| state.lock().ok().map(|state| state.config))
     }
 
     /// Build a particle pass with real GPU objects.
@@ -162,13 +169,11 @@ impl ParticlePass {
                     RhiError::BackendError(format!("the particle system's initialization: {e}"))
                 })?;
             }
-            system
-                .particle_buffer()
-                .cloned()
-                .expect("just initialized or already initialized")
+            system.particle_buffer().cloned().ok_or_else(|| {
+                RhiError::BackendError("particle system buffer missing after initialization".into())
+            })?
         };
-        let particle_buffer_size = std::mem::size_of::<crate::render::particles::Particle>()
-            as u64
+        let particle_buffer_size = std::mem::size_of::<crate::render::particles::Particle>() as u64
             * {
                 let system = system.lock().map_err(|_| {
                     RhiError::BackendError("the particle system's lock is poisoned".into())
@@ -254,29 +259,30 @@ impl ParticlePass {
         // system's buffer. The particles are read in the **vertex** stage —
         // the billboard's corners are walked out there — and not touched by
         // the fragment, so both bindings are vertex-stage only.
-        let descriptor_layout = device.create_descriptor_set_layout(
-            &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
-                bindings: vec![
-                    // 0: the camera's uniform.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 0,
-                        ty: crate::rhi::DescriptorType::UniformBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::VERTEX,
-                        immutable_samplers: None,
-                    },
-                    // 1: the particles, read-only.
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 1,
-                        ty: crate::rhi::DescriptorType::StorageBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::VERTEX,
-                        immutable_samplers: None,
-                    },
-                ],
-            },
-        )
-        .map_err(|e| RhiError::BackendError(format!("the particle descriptor layout: {e}")))?;
+        let descriptor_layout = device
+            .create_descriptor_set_layout(
+                &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
+                    bindings: vec![
+                        // 0: the camera's uniform.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 0,
+                            ty: crate::rhi::DescriptorType::UniformBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::VERTEX,
+                            immutable_samplers: None,
+                        },
+                        // 1: the particles, read-only.
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 1,
+                            ty: crate::rhi::DescriptorType::StorageBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::VERTEX,
+                            immutable_samplers: None,
+                        },
+                    ],
+                },
+            )
+            .map_err(|e| RhiError::BackendError(format!("the particle descriptor layout: {e}")))?;
 
         let camera_uniform = device
             .create_buffer(CAMERA_UNIFORM_SIZE, crate::rhi::BufferUsage::UNIFORM, true)
@@ -538,7 +544,9 @@ impl RenderPass for ParticlePass {
             IndexType::U8 => return PassOutcome::skipped("8-bit indices are not supported"),
         };
 
-        let mut commands: Vec<Command> = Vec::with_capacity(9);
+        let mut commands = std::mem::take(&mut self.command_scratch);
+        commands.clear();
+        commands.reserve(9);
         // The pass's own image is cleared: the particles are blended over
         // nothing, and what the last frame left there would show through.
         commands.push(Command::BeginRenderPass(
@@ -591,12 +599,23 @@ impl RenderPass for ParticlePass {
         });
         commands.push(Command::EndRenderPass);
 
-        for command in commands {
+        let mut record_failed = false;
+        for command in commands.drain(..) {
             if !encoder.record(command) {
-                crate::error!("particles", "a command was rejected: the encoder is not recording");
-                return PassOutcome::skipped("the encoder rejected a command");
+                crate::error!(
+                    "particles",
+                    "a command was rejected: the encoder is not recording"
+                );
+                record_failed = true;
+                break;
             }
         }
+        if record_failed {
+            commands.clear();
+            self.command_scratch = commands;
+            return PassOutcome::skipped("the encoder rejected a command");
+        }
+        self.command_scratch = commands;
         PassOutcome::recorded()
     }
 

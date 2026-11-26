@@ -16,8 +16,8 @@ use rhi::command::pass::render::{
 use rhi::command::pool::{CommandPool, CommandPoolDesc, CommandPoolFlags};
 use rhi::resource::texture::{Texture, TextureDesc, TextureView, TextureViewDesc, TextureViewType};
 use rhi::{
-    AccessFlags, ClearValue, Format, PipelineStage, Rect2D, RhiError, SampleCount, ShaderStage,
-    TextureAspectFlags, TextureLayout, TextureUsage,
+    AccessFlags, ClearValue, Extent2D, Format, Offset2D, PipelineStage, Rect2D, RhiError,
+    SampleCount, ShaderStage, TextureAspectFlags, TextureLayout, TextureUsage,
 };
 
 fn view_of(texture: &Texture) -> TextureView {
@@ -108,7 +108,10 @@ fn command_buffer_desc_and_pool_accessors() {
     let buf = make_buffer(pool);
     assert_eq!(buf.desc().level, CommandBufferLevel::Primary);
     assert_eq!(buf.desc().queue_family_index, Some(0));
-    assert!(buf.desc().flags.contains(CommandBufferFlags::ONE_TIME_SUBMIT));
+    assert!(buf
+        .desc()
+        .flags
+        .contains(CommandBufferFlags::ONE_TIME_SUBMIT));
     assert_eq!(buf.pool().queue_family_index(), 1);
 }
 
@@ -240,10 +243,19 @@ fn render_pass_begin_info_defaults() {
     let info = RenderPassBeginInfo {
         render_pass: RenderPass::new(RenderPassDesc::default()),
         framebuffer: Framebuffer::new(FramebufferDesc::default()),
-        render_area: Rect2D::default(),
+        render_area: Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 640,
+                height: 480,
+            },
+        },
         clear_values: vec![
             ClearValue::color(0.0, 0.0, 0.0, 1.0),
-            ClearValue::DepthStencil { depth: 1.0, stencil: 0 },
+            ClearValue::DepthStencil {
+                depth: 1.0,
+                stencil: 0,
+            },
         ],
     };
     assert_eq!(info.clear_values.len(), 2);
@@ -281,6 +293,39 @@ fn command_buffer_reset_returns_to_initial() {
     assert_eq!(buf.state(), CommandBufferState::Initial);
     assert!(!buf.is_recording());
     assert!(!buf.is_executable());
+}
+
+/// BUG #248: RESET_COMMAND_BUFFER is a logical pool flag today (no native Vulkan
+/// pool mapping), but the RHI should still enforce it for individual buffer reset
+/// so logical pool/buffer semantics do not silently contradict the flag.
+#[test]
+fn command_buffer_reset_requires_pool_reset_flag() {
+    let pool = CommandPool::new(CommandPoolDesc {
+        queue_family_index: 0,
+        flags: CommandPoolFlags::TRANSIENT,
+    });
+    let mut buf = CommandBuffer::new(
+        pool,
+        CommandBufferDesc {
+            level: CommandBufferLevel::Primary,
+            queue_family_index: Some(0),
+            flags: CommandBufferFlags::ONE_TIME_SUBMIT,
+        },
+    );
+    buf.begin().expect("begin");
+    buf.end().expect("end");
+    let err = buf
+        .reset()
+        .expect_err("pool without RESET_COMMAND_BUFFER must refuse individual reset");
+    assert!(
+        matches!(err, RhiError::CommandBufferError(_)),
+        "expected CommandBufferError, got {err:?}"
+    );
+    assert_eq!(
+        buf.state(),
+        CommandBufferState::Executable,
+        "refused reset must not mutate buffer state"
+    );
 }
 
 #[test]
@@ -322,7 +367,10 @@ fn command_buffer_submit_and_complete() {
     assert!(!buf.is_executable());
 
     // Re-recording while the GPU reads it is now refused.
-    assert!(buf.begin().is_err(), "a pending buffer must not be re-recorded");
+    assert!(
+        buf.begin().is_err(),
+        "a pending buffer must not be re-recorded"
+    );
     // And so is resetting it out from under the queue.
     assert!(buf.reset().is_err(), "a pending buffer must not be reset");
 
@@ -369,7 +417,20 @@ fn command_encoder_full_render_flow() {
     enc.begin().expect("begin");
     assert!(enc.is_recording());
 
-    enc.begin_render_pass(&rp, &fb, Rect2D::default(), &[ClearValue::color(0.1, 0.2, 0.3, 1.0)], 1.0, 0);
+    enc.begin_render_pass(
+        &rp,
+        &fb,
+        Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 640,
+                height: 480,
+            },
+        },
+        &[ClearValue::color(0.1, 0.2, 0.3, 1.0)],
+        1.0,
+        0,
+    );
     enc.set_viewport(0.0, 0.0, 640.0, 480.0, 0.0, 1.0);
     enc.set_scissor(0, 0, 640, 480);
     enc.end_render_pass();
@@ -405,9 +466,7 @@ fn command_encoder_records_viewport_bindings_and_draw() {
     }
     let draw = &enc.commands()[1];
     match draw {
-        Command::DrawIndexed {
-            index_count, ..
-        } => assert_eq!(*index_count, 36),
+        Command::DrawIndexed { index_count, .. } => assert_eq!(*index_count, 36),
         other => panic!("expected DrawIndexed, got {:?}", other),
     }
 }
@@ -441,10 +500,7 @@ fn finishing_an_encoder_moves_the_commands_into_the_buffer() {
         3,
         "bug №203: finish() discarded the recorded commands"
     );
-    assert!(matches!(
-        finished.commands()[0],
-        Command::SetViewport(_)
-    ));
+    assert!(matches!(finished.commands()[0], Command::SetViewport(_)));
     assert!(matches!(finished.commands()[2], Command::EndRenderPass));
 }
 
@@ -664,7 +720,13 @@ fn the_depth_clear_is_placed_at_the_depth_attachments_index() {
     enc.begin_render_pass(
         &rp,
         &framebuffer_640_480(),
-        Rect2D::default(),
+        Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 640,
+                height: 480,
+            },
+        },
         &[ClearValue::color(0.1, 0.2, 0.3, 1.0)],
         0.42,
         7,
@@ -690,8 +752,7 @@ fn the_depth_clear_is_placed_at_the_depth_attachments_index() {
         "the depth/stencil entry must describe the depth attachment"
     );
     assert_eq!(
-        info
-            .clear_values
+        info.clear_values
             .iter()
             .filter(|v| matches!(v, ClearValue::DepthStencil { .. }))
             .count(),
@@ -715,7 +776,13 @@ fn the_gap_up_to_a_late_depth_index_is_filled_with_zero_colors() {
     enc.begin_render_pass(
         &rp,
         &framebuffer_640_480(),
-        Rect2D::default(),
+        Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 640,
+                height: 480,
+            },
+        },
         &[ClearValue::color(0.1, 0.2, 0.3, 1.0)],
         0.42,
         7,
@@ -755,7 +822,13 @@ fn an_explicit_depth_stencil_entry_is_honoured_without_duplicates() {
     enc.begin_render_pass(
         &rp,
         &framebuffer_640_480(),
-        Rect2D::default(),
+        Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 640,
+                height: 480,
+            },
+        },
         &[
             ClearValue::color(0.1, 0.2, 0.3, 1.0),
             ClearValue::DepthStencil {
@@ -792,7 +865,13 @@ fn a_color_in_the_depth_slot_is_replaced_in_place() {
     enc.begin_render_pass(
         &rp,
         &framebuffer_640_480(),
-        Rect2D::default(),
+        Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 640,
+                height: 480,
+            },
+        },
         &[
             ClearValue::color(0.1, 0.2, 0.3, 1.0),
             ClearValue::color(1.0, 0.0, 0.0, 1.0),
@@ -849,7 +928,13 @@ fn a_pass_without_a_depth_attachment_ignores_the_depth_parameters() {
     enc.begin_render_pass(
         &rp,
         &framebuffer_640_480(),
-        Rect2D::default(),
+        Rect2D {
+            offset: Offset2D { x: 0, y: 0 },
+            extent: Extent2D {
+                width: 640,
+                height: 480,
+            },
+        },
         &[ClearValue::color(0.1, 0.2, 0.3, 1.0)],
         0.42,
         7,

@@ -58,7 +58,17 @@ struct Item {
 }
 
 /// Roots scanned. Chosen to cover both engines: the client and the server.
-const DEFAULT_ROOTS: &[&str] = &["../src", "../server_src/crates", "."];
+/// Candidates include paths that work from the repo root, from `Tool/`, and from
+/// `Tool/wireaudit/`; nonexistent directories are ignored.
+const DEFAULT_ROOTS: &[&str] = &[
+    "src",
+    "server_src/crates",
+    "../src",
+    "../server_src/crates",
+    "../../src",
+    "../../server_src/crates",
+    ".",
+];
 
 fn main() {
     let mut roots: Vec<String> = std::env::args().skip(1).collect();
@@ -82,7 +92,13 @@ fn main() {
     // Every file's text, read once.
     let mut texts: Vec<String> = Vec::with_capacity(files.len());
     for file in &files {
-        texts.push(std::fs::read_to_string(file).unwrap_or_default());
+        match std::fs::read_to_string(file) {
+            Ok(text) => texts.push(text),
+            Err(err) => {
+                eprintln!("wireaudit: failed to read {}: {err}", file.display());
+                texts.push(String::new());
+            }
+        }
     }
 
     let items = collect_items(&files, &texts);
@@ -111,7 +127,10 @@ fn main() {
 
     for (kind, list) in &results {
         let shown: Vec<&Item> = match &filter {
-            Some(needle) => list.iter().filter(|i| i.file.to_string_lossy().contains(needle)).collect(),
+            Some(needle) => list
+                .iter()
+                .filter(|i| i.file.to_string_lossy().contains(needle))
+                .collect(),
             None => list.iter().collect(),
         };
         if shown.is_empty() {
@@ -134,7 +153,17 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!(
+                    "wireaudit: failed to read directory entry in {}: {err}",
+                    dir.display()
+                );
+                continue;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -162,30 +191,62 @@ fn collect_items(files: &[PathBuf], texts: &[String]) -> Vec<Item> {
     for (file, text) in files.iter().zip(texts) {
         for (index, line) in text.lines().enumerate() {
             let trimmed = line.trim_start();
+            let Some(after_pub) = trimmed.strip_prefix("pub") else {
+                continue;
+            };
 
-            let kind = if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+            let (vis_rest, visibility) = if let Some(rest) = after_pub.strip_prefix(' ') {
+                (rest, "pub")
+            } else if let Some(rest) = after_pub.strip_prefix("(crate) ") {
+                (rest, "pub(crate)")
+            } else if let Some(rest) = after_pub.strip_prefix("(super) ") {
+                (rest, "pub(super)")
+            } else if let Some(rest) = after_pub.strip_prefix("(self) ") {
+                (rest, "pub(self)")
+            } else if after_pub.starts_with("(in ") {
+                let Some(close) = after_pub.find(") ") else {
+                    continue;
+                };
+                (&after_pub[close + 2..], "pub(in)")
+            } else {
+                continue;
+            };
+
+            let kind = if let Some(rest) = vis_rest.strip_prefix("fn ") {
                 Some(("fn", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub unsafe fn ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("unsafe fn ") {
                 Some(("fn", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub async fn ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("async fn ") {
                 Some(("fn", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub struct ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("const fn ") {
+                Some(("fn", rest))
+            } else if let Some(rest) = vis_rest.strip_prefix("async unsafe fn ") {
+                Some(("fn", rest))
+            } else if let Some(rest) = vis_rest.strip_prefix("unsafe async fn ") {
+                Some(("fn", rest))
+            } else if let Some(rest) = vis_rest.strip_prefix("struct ") {
                 Some(("struct", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub enum ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("enum ") {
                 Some(("enum", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub trait ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("trait ") {
                 Some(("trait", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub const ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("const ") {
                 Some(("const", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub static ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("static ") {
                 Some(("static", rest))
-            } else if let Some(rest) = trimmed.strip_prefix("pub mod ") {
+            } else if let Some(rest) = vis_rest.strip_prefix("mod ") {
                 Some(("mod", rest))
+            } else if let Some(rest) = vis_rest.strip_prefix("type ") {
+                Some(("type", rest))
+            } else if let Some(rest) = vis_rest.strip_prefix("use ") {
+                // `pub use` re-exports: report the path head token best-effort.
+                Some(("use", rest))
             } else {
                 None
             };
 
             let Some((kind, rest)) = kind else { continue };
+            let _ = visibility;
             // `<` for generics, `(` for a call signature, whitespace for a name.
             let name: String = rest
                 .chars()

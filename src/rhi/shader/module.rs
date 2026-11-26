@@ -2,6 +2,8 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
+use std::hash::{Hash, Hasher};
+
 use serde::{Deserialize, Serialize};
 
 use crate::resource::GpuResource;
@@ -19,7 +21,7 @@ pub enum ShaderFormat {
 }
 
 /// Shader module description
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ShaderModuleDesc {
     pub code: Vec<u8>,
     pub format: ShaderFormat,
@@ -32,6 +34,20 @@ pub struct ShaderModuleDesc {
 pub struct ShaderModule {
     desc: ShaderModuleDesc,
     pub(crate) backend: Option<GpuResource>,
+}
+
+impl PartialEq for ShaderModule {
+    fn eq(&self, other: &Self) -> bool {
+        self.desc == other.desc
+    }
+}
+
+impl Eq for ShaderModule {}
+
+impl Hash for ShaderModule {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.desc.hash(state);
+    }
 }
 
 impl ShaderModule {
@@ -54,6 +70,10 @@ impl ShaderModule {
 
     pub(crate) fn backend(&self) -> Option<GpuResource> {
         self.backend
+    }
+
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
     }
 
     pub fn desc(&self) -> &ShaderModuleDesc {

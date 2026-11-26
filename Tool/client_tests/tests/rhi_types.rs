@@ -1,8 +1,8 @@
-use rhi::types::primitives::*;
-use rhi::types::flags::*;
+use rhi::pipeline::graphics::{BlendFactor, BlendOp, ColorBlendState};
 use rhi::types::features::Features;
+use rhi::types::flags::*;
 use rhi::types::limits::Limits;
-use rhi::pipeline::graphics::{ColorBlendState, BlendFactor, BlendOp};
+use rhi::types::primitives::*;
 
 #[test]
 fn format_is_depth() {
@@ -75,7 +75,10 @@ fn clear_value_color() {
 
 #[test]
 fn clear_value_depth_stencil() {
-    let cv = ClearValue::DepthStencil { depth: 1.0, stencil: 0 };
+    let cv = ClearValue::DepthStencil {
+        depth: 1.0,
+        stencil: 0,
+    };
     match cv {
         ClearValue::DepthStencil { depth, stencil } => {
             assert!((depth - 1.0).abs() < f32::EPSILON);
@@ -94,7 +97,11 @@ fn extent2d_new() {
 
 #[test]
 fn extent3d_fields() {
-    let e = Extent3D { width: 256, height: 256, depth: 64 };
+    let e = Extent3D {
+        width: 256,
+        height: 256,
+        depth: 64,
+    };
     assert_eq!(e.width, 256);
     assert_eq!(e.height, 256);
     assert_eq!(e.depth, 64);
@@ -109,7 +116,14 @@ fn offset2d_fields() {
 
 #[test]
 fn viewport_fields() {
-    let v = Viewport { x: 0.0, y: 0.0, width: 800.0, height: 600.0, min_depth: 0.0, max_depth: 1.0 };
+    let v = Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 600.0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
     assert!((v.width - 800.0).abs() < f32::EPSILON);
     assert!((v.height - 600.0).abs() < f32::EPSILON);
     assert!((v.min_depth).abs() < f32::EPSILON);
@@ -257,7 +271,6 @@ fn graphics_api_variants() {
     let _ = GraphicsApi::Vulkan;
     let _ = GraphicsApi::Direct3D12;
     let _ = GraphicsApi::Direct3D11;
-    let _ = GraphicsApi::OpenGL;
 }
 
 #[test]
@@ -313,7 +326,10 @@ fn color_blend_state_screen() {
 
 #[test]
 fn color_component_flags_ops() {
-    let all = ColorComponentFlags::R | ColorComponentFlags::G | ColorComponentFlags::B | ColorComponentFlags::A;
+    let all = ColorComponentFlags::R
+        | ColorComponentFlags::G
+        | ColorComponentFlags::B
+        | ColorComponentFlags::A;
     assert!(all.contains(ColorComponentFlags::R));
     assert!(all.contains(ColorComponentFlags::G));
     assert!(all.contains(ColorComponentFlags::B));

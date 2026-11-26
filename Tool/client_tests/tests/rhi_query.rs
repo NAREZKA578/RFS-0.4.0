@@ -130,7 +130,10 @@ fn query_pool_write_out_of_bounds_is_refused() {
     assert_eq!(pool.get(99), None);
     assert_eq!(pool.rejected_writes(), 1);
 
-    assert!(!pool.write(0, QueryResult::Timestamp(1)), "no query is active");
+    assert!(
+        !pool.write(0, QueryResult::Timestamp(1)),
+        "no query is active"
+    );
     assert_eq!(pool.rejected_writes(), 2);
     assert_eq!(pool.get(0), None);
 }

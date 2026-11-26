@@ -39,21 +39,21 @@ use crate::command::commands::Command;
 use crate::command::pass::render::LoadOp;
 use crate::error::{RhiError, RhiResult};
 use crate::resource::TextureDesc;
-use crate::types::{AccessFlags, ClearValue, IndexType, Rect2D, TextureDimensions};
+use crate::types::{
+    AccessFlags, ClearValue, IndexType, Rect2D, TextureAspectFlags, TextureDimensions,
+};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_CLEAR_FLAGS, D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_RESOURCE_UAV_BARRIER,
-    D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    ID3D12GraphicsCommandList, ID3D12Resource, D3D12_BOX, D3D12_CLEAR_FLAGS,
+    D3D12_CLEAR_FLAG_DEPTH, D3D12_CLEAR_FLAG_STENCIL, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
 
@@ -64,14 +64,27 @@ struct ActivePass {
     targets: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>,
 }
 
+/// Per-resource subresource transition tracking.
+///
+/// Most resources stay `Uniform`. A partial-subresource texture barrier
+/// promotes the resource to `Mixed`, which tracks per-subresource states so
+/// subsequent barriers can emit correct D3D12 `StateBefore` values.
+#[derive(Clone, Debug)]
+enum ResourceState {
+    Uniform(D3D12_RESOURCE_STATES),
+    /// Per-subresource states. When created by this recorder, the map contains
+    /// all known subresources for the resource.
+    Mixed(HashMap<u32, D3D12_RESOURCE_STATES>),
+}
+
 /// The recorder for one submitted list.
 struct Recorder<'a> {
     list: &'a ID3D12GraphicsCommandList,
     device: &'a D3D12Device,
     /// The state the list believes each touched resource to be in. Seeded
-    /// with the home `COMMON` (see the module comment); every recorded
+    /// with the home state (see the module comment); every recorded
     /// transition updates it.
-    states: HashMap<u64, D3D12_RESOURCE_STATES>,
+    states: HashMap<u64, ResourceState>,
     /// The pass whose targets sit in the render states, for EndRenderPass.
     active_pass: Option<ActivePass>,
     /// The graphics pipeline the draw state carries: its input-layout
@@ -85,26 +98,22 @@ struct Recorder<'a> {
 }
 
 impl Recorder<'_> {
-    /// The believed state of a tracked resource: seeded from the resource's
-    /// home state on first use, then exactly what this list recorded.
-    fn state(&mut self, handle: u64, home: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_STATES {
-        *self.states.entry(handle).or_insert(home)
+    fn resource_state(&mut self, handle: u64, home: D3D12_RESOURCE_STATES) -> &mut ResourceState {
+        self.states
+            .entry(handle)
+            .or_insert(ResourceState::Uniform(home))
     }
 
-    /// Record a transition to `after` and update the tracker.
+    /// Record a whole-resource transition to `after` and update the tracker.
     ///
     /// Heap-bound resources are skipped entirely: an UPLOAD-heap resource
     /// lives and dies in GENERIC_READ (which already contains COPY_SOURCE),
     /// a READBACK-heap one in COPY_DEST (which is the copy destination) —
     /// the D3D12 heap contract refuses any transition out of those states,
     /// and every copy use these commands make is already covered by them.
-    /// For the movable kind the tracker is the only before-state this list
-    /// can stand behind: a transition whose resource was never moved by
-    /// this list would name a `StateBefore` the GPU never entered *inside
-    /// this submission*. Redundant barriers (already believed to be
-    /// `after`) are dropped here: `StateBefore == StateAfter` is rejected
-    /// as an error, and the skipped one is exactly what "already there"
-    /// means.
+    /// For movable resources the tracker is the only before-state this list
+    /// can stand behind. Redundant barriers (already believed to be `after`)
+    /// are dropped: `StateBefore == StateAfter` is rejected by D3D12.
     fn go(
         &mut self,
         resource: &ID3D12Resource,
@@ -115,13 +124,100 @@ impl Recorder<'_> {
         if heap_stuck(home) {
             return;
         }
-        let before = self.state(handle, home);
-        if before == after {
+        let state = self.resource_state(handle, home).clone();
+        match state {
+            ResourceState::Uniform(before) => {
+                if before == after {
+                    return;
+                }
+                self.device.transition(self.list, resource, before, after);
+                self.states.insert(handle, ResourceState::Uniform(after));
+            }
+            ResourceState::Mixed(subs) => {
+                let mut any = false;
+                for (subresource, before) in subs.iter() {
+                    if *before != after {
+                        self.device.transition_subresource(
+                            self.list,
+                            resource,
+                            *subresource,
+                            *before,
+                            after,
+                        );
+                        any = true;
+                    }
+                }
+                if any || !subs.is_empty() {
+                    self.states.insert(handle, ResourceState::Uniform(after));
+                }
+            }
+        }
+    }
+
+    /// Transition specific subresources. If the range covers all subresources,
+    /// this collapses to a whole-resource transition and keeps tracker uniform.
+    fn go_subresources(
+        &mut self,
+        resource: &ID3D12Resource,
+        handle: u64,
+        home: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+        subresources: &[u32],
+        total_subresources: u32,
+    ) {
+        if heap_stuck(home) || subresources.is_empty() {
             return;
         }
-        self.device
-            .transition(self.list, resource, before, after);
-        self.states.insert(handle, after);
+        // Full coverage: keep the efficient whole-resource path and uniform
+        // tracker representation.
+        let full_coverage =
+            total_subresources > 0 && subresources.len() as u32 == total_subresources && {
+                // Defend against duplicate/out-of-range lists: only treat as
+                // full coverage when every expected subresource is present.
+                let mut seen = vec![false; total_subresources as usize];
+                let mut ok = true;
+                for &s in subresources {
+                    if s >= total_subresources {
+                        ok = false;
+                        break;
+                    }
+                    seen[s as usize] = true;
+                }
+                ok && seen.into_iter().all(|v| v)
+            };
+        if full_coverage {
+            self.go(resource, handle, home, after);
+            return;
+        }
+
+        let current = self.resource_state(handle, home).clone();
+        let mut subs = match current {
+            ResourceState::Uniform(before) => {
+                let mut map = HashMap::with_capacity(total_subresources.max(1) as usize);
+                for s in 0..total_subresources {
+                    map.insert(s, before);
+                }
+                map
+            }
+            ResourceState::Mixed(map) => map,
+        };
+
+        for &subresource in subresources {
+            let before = subs.get(&subresource).copied().unwrap_or(home);
+            if before == after {
+                continue;
+            }
+            self.device
+                .transition_subresource(self.list, resource, subresource, before, after);
+            subs.insert(subresource, after);
+        }
+
+        // Collapse to uniform if every tracked subresource ended up in the same state.
+        if !subs.is_empty() && subs.values().all(|s| *s == after) {
+            self.states.insert(handle, ResourceState::Uniform(after));
+        } else {
+            self.states.insert(handle, ResourceState::Mixed(subs));
+        }
     }
 
     /// One global UAV barrier — the D3D12 answer to memory barriers that
@@ -175,6 +271,8 @@ pub(crate) fn record(
 }
 
 fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
+    // Bug №229: cheap bounds/parameter validation before D3D12 recording.
+    command.validate()?;
     match command {
         // ---------- the M3 graphics path (Баг№707) ----------
         Command::BeginRenderPass(info) => {
@@ -257,8 +355,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                     if attachment.load_op != LoadOp::Clear {
                         continue;
                     }
-                    let Some(ClearValue::Color { r, g, b, a }) =
-                        info.clear_values.get(index)
+                    let Some(ClearValue::Color { r, g, b, a }) = info.clear_values.get(index)
                     else {
                         return Err(RhiError::BackendError(format!(
                             "the pass loads colour attachment {} Clear, but the \
@@ -338,7 +435,8 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                             D3D12_CLEAR_FLAG_DEPTH
                         };
                         unsafe {
-                            rec.list.ClearDepthStencilView(cpu, flags, *depth, *stencil as u8, None)
+                            rec.list
+                                .ClearDepthStencilView(cpu, flags, *depth, *stencil as u8, None)
                         };
                     }
                 }
@@ -368,7 +466,8 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             })?;
             let entry = rec.device.pipeline_entry(gpu.handle)?;
             unsafe {
-                rec.list.SetGraphicsRootSignature(Some(entry.root_signature()));
+                rec.list
+                    .SetGraphicsRootSignature(Some(entry.root_signature()));
                 rec.list.SetPipelineState(Some(entry.pso()));
                 rec.list.IASetPrimitiveTopology(entry.topology());
             }
@@ -447,10 +546,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                 // heap (the layout classification refused the mixed ones),
                 // and an empty set binds nothing.
                 if let Some(base) = set_entry.block_base() {
-                    let gpu_handle = rec
-                        .device
-                        .heaps()
-                        .gpu(DescriptorKind::CbvSrvUav, base)?;
+                    let gpu_handle = rec.device.heaps().gpu(DescriptorKind::CbvSrvUav, base)?;
                     unsafe {
                         rec.list
                             .SetGraphicsRootDescriptorTable(parameter, gpu_handle)
@@ -466,7 +562,10 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             Ok(())
         }
 
-        Command::BindVertexBuffers { first_binding, buffers } => {
+        Command::BindVertexBuffers {
+            first_binding,
+            buffers,
+        } => {
             let Some(entry) = rec.pipeline.clone() else {
                 return Err(RhiError::BackendError(
                     "BindVertexBuffers records with no graphics pipeline \
@@ -505,8 +604,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                          {offset} exceeds the u32 bound D3D12's view carries"
                     )));
                 }
-                let location =
-                    unsafe { buffer_entry.resource().GetGPUVirtualAddress() } + *offset;
+                let location = unsafe { buffer_entry.resource().GetGPUVirtualAddress() } + *offset;
                 views.push(D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: location,
                     SizeInBytes: space as u32,
@@ -535,8 +633,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                 )));
             }
             let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: unsafe { entry.resource().GetGPUVirtualAddress() }
-                    + *offset,
+                BufferLocation: unsafe { entry.resource().GetGPUVirtualAddress() } + *offset,
                 SizeInBytes: space as u32,
                 Format: match index_type {
                     IndexType::U16 => DXGI_FORMAT_R16_UINT,
@@ -588,8 +685,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             }
             if rec.index_view.is_none() {
                 return Err(RhiError::BackendError(
-                    "DrawIndexed records with no index buffer bound"
-                        .into(),
+                    "DrawIndexed records with no index buffer bound".into(),
                 ));
             }
             unsafe {
@@ -646,7 +742,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                 );
             }
             rec.go(&resource, handle, home, D3D12_RESOURCE_STATE_COMMON);
-            rec.device.heaps().rewind(DescriptorKind::Rtv, 1);
+            rec.device.heaps().rewind(DescriptorKind::Rtv, slot, 1);
             Ok(())
         }
 
@@ -693,7 +789,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                 );
             }
             rec.go(&resource, handle, home, D3D12_RESOURCE_STATE_COMMON);
-            rec.device.heaps().rewind(DescriptorKind::Dsv, 1);
+            rec.device.heaps().rewind(DescriptorKind::Dsv, slot, 1);
             Ok(())
         }
 
@@ -715,18 +811,28 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
 
         // ---------- the M2 surface ----------
         Command::CopyBuffer { src, dst, regions } => {
-            let src_gpu = src
-                .backend()
-                .ok_or_else(|| RhiError::BackendError("copy source buffer has no GPU backing".into()))?;
-            let dst_gpu = dst
-                .backend()
-                .ok_or_else(|| RhiError::BackendError("copy destination buffer has no GPU backing".into()))?;
+            let src_gpu = src.backend().ok_or_else(|| {
+                RhiError::BackendError("copy source buffer has no GPU backing".into())
+            })?;
+            let dst_gpu = dst.backend().ok_or_else(|| {
+                RhiError::BackendError("copy destination buffer has no GPU backing".into())
+            })?;
             let device = rec.device;
             let src_entry = device.buffer_entry(src_gpu.handle)?;
             let dst_entry = device.buffer_entry(dst_gpu.handle)?;
             for region in regions {
-                check_range(region.src_offset, region.size, src_entry.size(), "copy source")?;
-                check_range(region.dst_offset, region.size, dst_entry.size(), "copy destination")?;
+                check_range(
+                    region.src_offset,
+                    region.size,
+                    src_entry.size(),
+                    "copy source",
+                )?;
+                check_range(
+                    region.dst_offset,
+                    region.size,
+                    dst_entry.size(),
+                    "copy destination",
+                )?;
             }
             let src_res = src_entry.resource().clone();
             let dst_res = dst_entry.resource().clone();
@@ -735,8 +841,18 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             let src_home = src_entry.home_state();
             let dst_home = dst_entry.home_state();
 
-            rec.go(&src_res, src_handle, src_home, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            rec.go(&dst_res, dst_handle, dst_home, D3D12_RESOURCE_STATE_COPY_DEST);
+            rec.go(
+                &src_res,
+                src_handle,
+                src_home,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            rec.go(
+                &dst_res,
+                dst_handle,
+                dst_home,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
             for region in regions {
                 if region.size == 0 {
                     continue;
@@ -761,17 +877,20 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
         }
 
         Command::CopyBufferToTexture { src, dst, regions } => {
-            let src_gpu = src
-                .backend()
-                .ok_or_else(|| RhiError::BackendError("upload source buffer has no GPU backing".into()))?;
-            let dst_gpu = dst
-                .backend()
-                .ok_or_else(|| RhiError::BackendError("upload destination texture has no GPU backing".into()))?;
+            let src_gpu = src.backend().ok_or_else(|| {
+                RhiError::BackendError("upload source buffer has no GPU backing".into())
+            })?;
+            let dst_gpu = dst.backend().ok_or_else(|| {
+                RhiError::BackendError("upload destination texture has no GPU backing".into())
+            })?;
             let device = rec.device;
             let src_entry = device.buffer_entry(src_gpu.handle)?;
             let dst_entry = device.texture_entry(dst_gpu.handle)?;
             let desc: TextureDesc = dst_entry.desc().clone();
-            if !matches!(desc.dimensions, TextureDimensions::D1 | TextureDimensions::D2) {
+            if !matches!(
+                desc.dimensions,
+                TextureDimensions::D1 | TextureDimensions::D2
+            ) {
                 return Err(RhiError::NotSupported(
                     "a recorded CopyBufferToTexture covers 1D and 2D textures; \
                      3D and cube uploads need subresource handling the RHI copy \
@@ -791,41 +910,8 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                 TextureDimensions::D1 => 1,
                 _ => desc.height.max(1),
             };
-            let active: Vec<_> = regions.iter().filter(|region| region.size != 0).collect();
-            if active.is_empty() {
+            if regions.is_empty() {
                 return Ok(());
-            }
-            // The D3D12 copy contract demands every staging row at a multiple
-            // of 256 and every region offset too. A tightly packed row only
-            // satisfies that when its width is already a multiple of 256 —
-            // the managed `upload_texture` builds its own staging and covers
-            // the general case, the recorded path can only speak for the
-            // aligned one and refuses the rest loudly instead of choosing
-            // between an error later and silently corrupt rows.
-            let tight = convert::row_pitch(desc.format, width);
-            if !tight.is_multiple_of(256) {
-                return Err(RhiError::NotSupported(format!(
-                    "a recorded CopyBufferToTexture demands 256-byte row pitch, \
-                     the tight row of {:?} at width {} is {} bytes; use \
-                     upload_texture, which stages the rows itself",
-                    desc.format, width, tight
-                )));
-            }
-            for region in regions {
-                check_range(
-                    region.buffer_offset,
-                    (height as u64).saturating_mul(tight as u64),
-                    src_entry.size(),
-                    "upload source buffer",
-                )?;
-                if !region.buffer_offset.is_multiple_of(256) {
-                    return Err(RhiError::NotSupported(format!(
-                        "a recorded CopyBufferToTexture demands a 256-aligned \
-                         buffer offset, saw {} (the managed upload_texture takes \
-                         the misaligned case by building its own staging)",
-                        region.buffer_offset
-                    )));
-                }
             }
 
             let dxgi = convert::dxgi_format(desc.format).ok_or_else(|| {
@@ -835,21 +921,114 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             let src_res = src_entry.resource().clone();
             let dst_handle = dst_gpu.handle;
             let dst_home = dst_entry.home_state();
-            rec.go(&dst_res, dst_handle, dst_home, D3D12_RESOURCE_STATE_COPY_DEST);
-            for region in &active {
-                // The recorded copy fills subresource 0 (mip 0, layer 0) —
-                // the one a `BufferTextureCopy` (`buffer_offset`, `size`)
-                // effectively names; deeper use goes through the managed
-                // upload path that owns the per-mip footprints.
+            rec.go(
+                &dst_res,
+                dst_handle,
+                dst_home,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+
+            for region in regions {
+                let layer_count = if region.image_subresource.layer_count == 0 {
+                    1
+                } else {
+                    region.image_subresource.layer_count
+                };
+                if layer_count != 1 {
+                    return Err(RhiError::NotSupported(
+                        "recorded CopyBufferToTexture currently supports layer_count==1; \
+                         use upload_texture or split into per-layer regions"
+                            .into(),
+                    ));
+                }
+
+                let extent = if region.image_extent.width == 0
+                    && region.image_extent.height == 0
+                    && region.image_extent.depth == 0
+                {
+                    crate::types::Extent3D {
+                        width,
+                        height,
+                        depth: desc.depth.max(1),
+                    }
+                } else {
+                    region.image_extent
+                };
+                let copy_w = extent.width.max(1);
+                let copy_h = match desc.dimensions {
+                    TextureDimensions::D1 => 1,
+                    _ => extent.height.max(1),
+                };
+                let copy_d = extent.depth.max(1);
+
+                let tight = convert::row_pitch(desc.format, copy_w);
+                let row_pitch = if region.buffer_row_length == 0 {
+                    tight
+                } else {
+                    if crate::pipeline::is_compressed_format(desc.format) {
+                        return Err(RhiError::NotSupported(
+                            "recorded CopyBufferToTexture with buffer_row_length is not supported for compressed formats"
+                                .into(),
+                        ));
+                    }
+                    (region.buffer_row_length as u64)
+                        .saturating_mul(crate::pipeline::format_size(desc.format) as u64)
+                        .min(u32::MAX as u64) as u32
+                };
+                if !row_pitch.is_multiple_of(256) {
+                    return Err(RhiError::NotSupported(format!(
+                        "a recorded CopyBufferToTexture demands 256-byte row pitch, \
+                         got {} bytes for {:?} (buffer_row_length={}, width={}); use \
+                         upload_texture, which stages rows itself",
+                        row_pitch, desc.format, region.buffer_row_length, copy_w
+                    )));
+                }
+                if !region.buffer_offset.is_multiple_of(256) {
+                    return Err(RhiError::NotSupported(format!(
+                        "a recorded CopyBufferToTexture demands a 256-aligned buffer offset, \
+                         saw {} (use upload_texture for misaligned staging)",
+                        region.buffer_offset
+                    )));
+                }
+
+                let rows = if region.buffer_image_height == 0 {
+                    copy_h
+                } else {
+                    region.buffer_image_height.max(copy_h)
+                };
+                let required = (rows as u64)
+                    .saturating_mul(row_pitch as u64)
+                    .saturating_mul(copy_d as u64);
+                if region.size != 0 && region.size < required {
+                    return Err(RhiError::BackendError(format!(
+                        "CopyBufferToTexture region size {} is smaller than required {} bytes",
+                        region.size, required
+                    )));
+                }
+                check_range(
+                    region.buffer_offset,
+                    required,
+                    src_entry.size(),
+                    "upload source buffer",
+                )?;
+
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: region.buffer_offset,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                         Format: dxgi,
-                        Width: width,
-                        Height: height,
-                        Depth: 1,
-                        RowPitch: tight,
+                        Width: copy_w,
+                        Height: copy_h,
+                        Depth: copy_d,
+                        RowPitch: row_pitch,
                     },
+                };
+                let src_box = D3D12_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: copy_w,
+                    bottom: copy_h,
+                    back: copy_d,
                 };
                 let src_view = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::ManuallyDrop::new(Some(src_res.clone())),
@@ -862,31 +1041,47 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                     pResource: std::mem::ManuallyDrop::new(Some(dst_res.clone())),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: D3D12Device::subresource_index(&desc, 0, 0),
+                        SubresourceIndex: D3D12Device::subresource_index(
+                            &desc,
+                            region.image_subresource.mip_level,
+                            region.image_subresource.base_array_layer,
+                        ),
                     },
                 };
-                unsafe { rec.list.CopyTextureRegion(&dst_view, 0, 0, 0, &src_view, None) };
+                unsafe {
+                    rec.list.CopyTextureRegion(
+                        &dst_view,
+                        region.image_offset.x.max(0) as u32,
+                        region.image_offset.y.max(0) as u32,
+                        region.image_offset.z.max(0) as u32,
+                        &src_view,
+                        Some(&src_box),
+                    )
+                };
             }
             rec.go(&dst_res, dst_handle, dst_home, D3D12_RESOURCE_STATE_COMMON);
             Ok(())
         }
 
-        Command::PipelineBarrier {
-            memory_barriers,
-            buffer_barriers,
-            texture_barriers,
-            ..
-        } => {
+        Command::PipelineBarrier(barrier) => {
+            let memory_barriers = &barrier.memory_barriers;
+            let buffer_barriers = &barrier.buffer_barriers;
+            let texture_barriers = &barrier.texture_barriers;
             // Buffer and texture barriers map to per-resource transition
             // barriers. The command-level stage pair stays in the RHI's own
             // voids: a D3D12 transition barrier is scoped to the resource,
             // and the barriers' access pairs already name the uses the
             // stages would describe.
             for barrier in buffer_barriers {
-                let gpu = barrier
-                    .buffer
-                    .backend()
-                    .ok_or_else(|| RhiError::BackendError("barrier buffer has no GPU backing".into()))?;
+                if barrier.is_ownership_transfer() {
+                    return Err(RhiError::NotSupported(format!(
+                        "buffer barrier ownership transfer (src_queue_family_index={}, dst_queue_family_index={}) is not supported by D3D12 recorder; use queue-agnostic barriers or a Vulkan multi-queue path",
+                        barrier.src_queue_family_index, barrier.dst_queue_family_index
+                    )));
+                }
+                let gpu = barrier.buffer.backend().ok_or_else(|| {
+                    RhiError::BackendError("barrier buffer has no GPU backing".into())
+                })?;
                 let entry = rec.device.buffer_entry(gpu.handle)?;
                 let res = entry.resource().clone();
                 let home = entry.home_state();
@@ -894,15 +1089,32 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                 rec.go(&res, gpu.handle, home, after);
             }
             for barrier in texture_barriers {
-                let gpu = barrier
-                    .texture
-                    .backend()
-                    .ok_or_else(|| RhiError::BackendError("barrier texture has no GPU backing".into()))?;
+                // Bug №229: cheap layout/usage validation before emitting barrier.
+                barrier.validate()?;
+                if barrier.is_ownership_transfer() {
+                    return Err(RhiError::NotSupported(format!(
+                        "texture barrier ownership transfer (src_queue_family_index={}, dst_queue_family_index={}) is not supported by D3D12 recorder; use queue-agnostic barriers or a Vulkan multi-queue path",
+                        barrier.src_queue_family_index, barrier.dst_queue_family_index
+                    )));
+                }
+                let gpu = barrier.texture.backend().ok_or_else(|| {
+                    RhiError::BackendError("barrier texture has no GPU backing".into())
+                })?;
                 let entry = rec.device.texture_entry(gpu.handle)?;
+                let desc = entry.desc().clone();
+                let (subresources, total_subresources) =
+                    texture_barrier_subresources(&desc, &barrier.subresource_range);
                 let res = entry.resource().clone();
                 let home = entry.home_state();
                 let after = convert::texture_state(barrier.new_layout);
-                rec.go(&res, gpu.handle, home, after);
+                rec.go_subresources(
+                    &res,
+                    gpu.handle,
+                    home,
+                    after,
+                    &subresources,
+                    total_subresources,
+                );
             }
             // Memory barriers have no per-resource D3D12 twin. When the
             // barrier names unordered access — a UAV write to make visible,
@@ -911,7 +1123,8 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             // Barriers without UAV traffic ride the list's program order and
             // the transitions recorded above.
             if memory_barriers.iter().any(|b| {
-                (b.src_access | b.dst_access).intersects(AccessFlags::SHADER_WRITE | AccessFlags::SHADER_READ)
+                (b.src_access | b.dst_access)
+                    .intersects(AccessFlags::SHADER_WRITE | AccessFlags::SHADER_READ)
             }) {
                 rec.uav_barrier();
             }
@@ -935,10 +1148,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             let rect = RECT {
                 left: scissor.offset.x,
                 top: scissor.offset.y,
-                right: scissor
-                    .offset
-                    .x
-                    .saturating_add(scissor.extent.width as i32),
+                right: scissor.offset.x.saturating_add(scissor.extent.width as i32),
                 bottom: scissor
                     .offset
                     .y
@@ -954,7 +1164,7 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
              a ray tracing pipeline state or shader table"
                 .into(),
         )),
-        Command::BuildAccelerationStructure => Err(RhiError::NotSupported(
+        Command::BuildAccelerationStructure(_info) => Err(RhiError::NotSupported(
             "BuildAccelerationStructure has no D3D12 path: BLAS/TLAS construction \
              is not implemented in the backend"
                 .into(),
@@ -988,6 +1198,68 @@ enum PassClear {
         stencil: u32,
         stencil_plane: bool,
     },
+}
+
+/// Map a texture barrier subresource range to D3D12 subresource indices.
+///
+/// Returns `(subresources, total_subresources_for_resource)` so the recorder can
+/// use `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` semantics when coverage is full.
+/// Queue family indices are Vulkan-only ownership-transfer metadata and are
+/// ignored by D3D12; callers should still validate barriers before recording.
+fn texture_barrier_subresources(
+    desc: &TextureDesc,
+    range: &crate::sync::barrier::TextureSubresourceRange,
+) -> (Vec<u32>, u32) {
+    let mip_levels = desc.mip_levels.max(1);
+    let array_layers = desc.array_layers.max(1);
+    let resolved = range.resolved(mip_levels, array_layers);
+
+    // D3D12 depth-stencil formats have plane 0 (depth) and plane 1 (stencil).
+    let two_plane = matches!(
+        desc.format,
+        crate::types::Format::D24_UNORM_S8_UINT | crate::types::Format::D32_SFLOAT_S8_UINT
+    );
+    let plane_count: u32 = if two_plane { 2 } else { 1 };
+    let total_subresources = mip_levels
+        .saturating_mul(array_layers)
+        .saturating_mul(plane_count);
+
+    let mut planes: Vec<u32> = Vec::new();
+    if two_plane {
+        if range.aspects.contains(TextureAspectFlags::DEPTH) {
+            planes.push(0);
+        }
+        if range.aspects.contains(TextureAspectFlags::STENCIL) {
+            planes.push(1);
+        }
+        // Defensive: if caller selected an aspect set that maps to no planes
+        // for this format, fall back to all format planes rather than emitting
+        // no barrier.
+        if planes.is_empty() {
+            planes.push(0);
+            planes.push(1);
+        }
+    } else {
+        // Color, depth-only, or other single-plane formats.
+        planes.push(0);
+    }
+
+    let mut subresources = Vec::with_capacity(
+        (resolved.mip_level_count as usize)
+            .saturating_mul(resolved.layer_count as usize)
+            .saturating_mul(planes.len()),
+    );
+    for layer in resolved.base_array_layer..resolved.base_array_layer + resolved.layer_count {
+        for mip in resolved.base_mip_level..resolved.base_mip_level + resolved.mip_level_count {
+            for &plane in &planes {
+                subresources.push(D3D12Device::subresource_index_with_plane(
+                    desc, mip, layer, plane,
+                ));
+            }
+        }
+    }
+
+    (subresources, total_subresources)
 }
 
 /// A range is refused before any part of it is recorded: offset shall lie at
@@ -1037,9 +1309,9 @@ fn standalone_target(
     D3D12_RESOURCE_STATES,
     super::device::ViewEntry,
 )> {
-    let gpu = texture.backend().ok_or_else(|| {
-        RhiError::BackendError("the clear target view has no GPU backing".into())
-    })?;
+    let gpu = texture
+        .backend()
+        .ok_or_else(|| RhiError::BackendError("the clear target view has no GPU backing".into()))?;
     let view = device.view_entry(gpu.handle)?;
     let (resource, handle, home) = target_of(device, view.texture_handle())?;
     Ok((resource, handle, home, view))

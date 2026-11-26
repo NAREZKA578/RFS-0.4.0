@@ -16,9 +16,9 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
-use std::hash::Hasher;
 use std::fs;
 use std::hash::BuildHasher;
+use std::hash::Hasher;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -72,18 +72,23 @@ pub fn ensure_token_file(path: &Path) -> Result<String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let file = TokenFile { token: token.clone(), created_unix_s: created };
+    let file = TokenFile {
+        token: token.clone(),
+        created_unix_s: created,
+    };
     let text = serde_json::to_string_pretty(&file).context("serializing the token file")?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
     }
     fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     // The one log line the door emits about the token: where the file lives,
     // never what it holds.
-    tracing::info!("control: token file ready at {} (first start; give it to ctl only)", path.display());
+    tracing::info!(
+        "control: token file ready at {} (first start; give it to ctl only)",
+        path.display()
+    );
     Ok(token)
 }
 
@@ -175,7 +180,10 @@ mod token_tests {
     fn a_first_start_writes_the_file_and_the_second_reads_it_back() {
         let path = temp_file("first");
         let token = ensure_token_file(&path).expect("first start creates the file");
-        assert!(path.exists(), "the first start must leave a file to give to ctl");
+        assert!(
+            path.exists(),
+            "the first start must leave a file to give to ctl"
+        );
         let again = ensure_token_file(&path).expect("an existing file is honoured");
         assert_eq!(
             token, again,

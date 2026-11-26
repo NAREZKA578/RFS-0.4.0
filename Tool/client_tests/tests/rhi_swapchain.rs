@@ -3,12 +3,12 @@
 // Covers: Surface, SurfaceCapabilities, SwapChainDesc/SwapChain construction,
 // and present-mode/color-space enum variants.
 
+use rhi::resource::texture::TextureView;
 use rhi::swapchain::surface::{Surface, SurfaceCapabilities, SurfaceDesc};
 use rhi::swapchain::swapchain::{
-    ColorSpace, CompositeAlpha, FullscreenExclusive, PresentMode, SwapChain, SwapChainDesc,
-    SurfaceTransform, SwapChainImage,
+    ColorSpace, CompositeAlpha, FullscreenExclusive, PresentMode, SurfaceTransform, SwapChain,
+    SwapChainDesc, SwapChainImage,
 };
-use rhi::resource::texture::TextureView;
 use rhi::{Format, SharingMode, TextureUsage};
 
 #[test]
@@ -49,7 +49,9 @@ fn surface_capabilities_creation() {
     };
     assert_eq!(caps.min_image_count, 2);
     assert_eq!(caps.supported_formats.len(), 2);
-    assert!(caps.supported_usage_flags.contains(TextureUsage::COLOR_ATTACHMENT));
+    assert!(caps
+        .supported_usage_flags
+        .contains(TextureUsage::COLOR_ATTACHMENT));
 }
 
 #[test]

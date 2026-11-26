@@ -4,6 +4,7 @@
 
 use super::allocator::{Allocation, AllocationDesc, MemoryAllocator, MemoryStats};
 use crate::error::{RhiError, RhiResult};
+use std::collections::HashMap;
 
 /// A free run inside a pool block: `size` bytes available at `offset`.
 ///
@@ -22,6 +23,8 @@ pub struct PoolBlock {
     pub offset: u64,
     pub size: u64,
     pub free_runs: Vec<FreeRun>,
+    /// Live allocations keyed by offset -> size, used to reject stale/double frees.
+    pub live: HashMap<u64, u64>,
 }
 
 impl PoolBlock {
@@ -62,6 +65,7 @@ impl PoolAllocator {
                     offset,
                     size: block_size,
                 }],
+                live: HashMap::new(),
             });
         }
         Self {
@@ -95,9 +99,14 @@ impl PoolAllocator {
         self.blocks.iter().map(|b| b.free_runs.len() as u64).sum()
     }
 
-    fn add_block(&mut self) {
-        let next_offset = self.blocks.iter().map(|b| b.offset + b.size).max().unwrap_or(0);
-        let block_size = self.block_size;
+    fn add_block_with_size(&mut self, block_size: u64) {
+        let next_offset = self
+            .blocks
+            .iter()
+            .map(|b| b.offset + b.size)
+            .max()
+            .unwrap_or(0);
+        let block_size = block_size.max(1);
         self.blocks.push(PoolBlock {
             offset: next_offset,
             size: block_size,
@@ -105,6 +114,7 @@ impl PoolAllocator {
                 offset: next_offset,
                 size: block_size,
             }],
+            live: HashMap::new(),
         });
     }
 
@@ -154,27 +164,41 @@ impl PoolAllocator {
 
     /// Return a run to the list and coalesce with its neighbours.
     ///
-    /// Bug №226 (found by `freeing_coalesces_runs_back_to_one`): the first
-    /// version of this walked neighbours with an index that skipped entries,
-    /// so adjacent freed runs were never merged and the block fragmented into
-    /// one run per freed allocation. Sorting and merging in one pass is both
-    /// simpler and obviously correct.
+    /// Bug №226: keeps free runs sorted and coalesced. Bug #804 perf: insert
+    /// the freed run in sorted position and merge locally (O(r) worst case,
+    /// no full sort per free).
     fn release(block: &mut PoolBlock, offset: u64, size: u64) {
-        let mut runs = std::mem::take(&mut block.free_runs);
-        runs.push(FreeRun { offset, size });
-        runs.sort_by_key(|r| r.offset);
+        let runs = &mut block.free_runs;
+        let new_run = FreeRun { offset, size };
+        let pos = runs.partition_point(|r| r.offset < offset);
+        runs.insert(pos, new_run);
 
-        let mut merged: Vec<FreeRun> = Vec::with_capacity(runs.len());
-        for run in runs {
-            if let Some(last) = merged.last_mut() {
-                if last.offset + last.size == run.offset {
-                    last.size += run.size;
-                    continue;
+        // Merge with previous
+        if pos > 0 {
+            let prev_end = runs[pos - 1].offset + runs[pos - 1].size;
+            if prev_end == runs[pos].offset {
+                runs[pos - 1].size += runs[pos].size;
+                runs.remove(pos);
+                // merged into pos-1; now try merge pos-1 with current pos (same index after removal)
+                let i = pos - 1;
+                if i + 1 < runs.len() {
+                    let end = runs[i].offset + runs[i].size;
+                    if end == runs[i + 1].offset {
+                        runs[i].size += runs[i + 1].size;
+                        runs.remove(i + 1);
+                    }
                 }
+                return;
             }
-            merged.push(run);
         }
-        block.free_runs = merged;
+        // Merge with next
+        if pos + 1 < runs.len() {
+            let end = runs[pos].offset + runs[pos].size;
+            if end == runs[pos + 1].offset {
+                runs[pos].size += runs[pos + 1].size;
+                runs.remove(pos + 1);
+            }
+        }
     }
 }
 
@@ -185,18 +209,16 @@ impl MemoryAllocator for PoolAllocator {
                 "pool allocation of zero bytes".into(),
             ));
         }
-        // Bug №226: there is no fallback allocator behind this one, so a
-        // request larger than a block is a genuine, permanent failure. It is
-        // reported as such (OutOfMemory, with the numbers) rather than as a
-        // generic validation error that reads like a caller mistake.
-        if desc.size > self.block_size {
-            return Err(RhiError::OutOfMemory);
-        }
-        let alignment = if desc.alignment <= 1 { 1 } else { desc.alignment };
+        let alignment = if desc.alignment <= 1 {
+            1
+        } else {
+            desc.alignment
+        };
 
         // Try every existing block before growing the pool.
         for i in 0..self.blocks.len() {
             if let Some(offset) = Self::carve(&mut self.blocks[i], desc.size, alignment) {
+                self.blocks[i].live.insert(offset, desc.size);
                 self.record_alloc(desc.size);
                 return Ok(Allocation {
                     offset,
@@ -206,16 +228,26 @@ impl MemoryAllocator for PoolAllocator {
             }
         }
 
+        // Bug №226 residual: requests larger than default block_size get a
+        // dedicated oversized block instead of hard OutOfMemory. This fits the
+        // existing block/run allocator without a separate fallback allocator.
+        let block_size = if desc.size > self.block_size {
+            desc.size.saturating_add(alignment.saturating_sub(1))
+        } else {
+            self.block_size
+        };
+
         // No existing block can satisfy it — grow, if the cap allows.
         if let Some(max) = self.max_bytes {
-            if self.total_bytes().saturating_add(self.block_size) > max {
+            if self.total_bytes().saturating_add(block_size) > max {
                 return Err(RhiError::OutOfMemory);
             }
         }
-        self.add_block();
+        self.add_block_with_size(block_size);
         let index = self.blocks.len() - 1;
         let offset = Self::carve(&mut self.blocks[index], desc.size, alignment)
             .ok_or(RhiError::OutOfMemory)?;
+        self.blocks[index].live.insert(offset, desc.size);
         self.record_alloc(desc.size);
         Ok(Allocation {
             offset,
@@ -228,24 +260,29 @@ impl MemoryAllocator for PoolAllocator {
         let index = self
             .blocks
             .iter()
-            .position(|b| {
-                allocation.offset >= b.offset && allocation.offset < b.offset + b.size
-            })
+            .position(|b| allocation.offset >= b.offset && allocation.offset < b.offset + b.size)
             .ok_or_else(|| RhiError::InternalError("unknown allocation".into()))?;
 
-        // Reject a double free: the run must not already be covered by a free
-        // run, otherwise the block would hand the same bytes out twice.
-        let already_free = self.blocks[index].free_runs.iter().any(|r| {
-            allocation.offset >= r.offset && allocation.offset < r.offset + r.size
-        });
-        if already_free {
-            return Err(RhiError::InternalError("allocation already freed".into()));
+        // Reject double/stale frees: only an exact live allocation (same offset+size)
+        // may be freed. A stale Allocation after realloc at the same offset must not
+        // release bytes belonging to a live allocation (bug #804).
+        match self.blocks[index].live.get(&allocation.offset).copied() {
+            Some(size) if size == allocation.size => {
+                self.blocks[index].live.remove(&allocation.offset);
+            }
+            Some(_) => {
+                return Err(RhiError::InternalError(
+                    "stale allocation (size mismatch)".into(),
+                ));
+            }
+            None => {
+                return Err(RhiError::InternalError(
+                    "allocation already freed or unknown".into(),
+                ));
+            }
         }
 
-        self.stats.current_usage = self
-            .stats
-            .current_usage
-            .saturating_sub(allocation.size);
+        self.stats.current_usage = self.stats.current_usage.saturating_sub(allocation.size);
         self.stats.total_freed += allocation.size;
         self.stats.allocation_count = self.stats.allocation_count.saturating_sub(1);
 
@@ -282,7 +319,10 @@ impl PoolAllocator {
 
     /// Bytes still available across the whole pool.
     pub fn free_bytes(&self) -> u64 {
-        self.blocks.iter().map(|b| b.occupied().saturating_sub(b.occupied()) + b.free_runs.iter().map(|r| r.size).sum::<u64>()).sum()
+        self.blocks
+            .iter()
+            .map(|b| b.size.saturating_sub(b.occupied()))
+            .sum()
     }
 }
 
@@ -305,15 +345,19 @@ mod tests {
 
     /// Bug №226: `block_size == 0` used to put every block at offset 0, so all
     /// allocations aliased one another while reporting distinct offsets.
-    /// Either the request is refused, or the offsets must be distinct.
+    /// The allocator must either refuse or give distinct, non-overlapping offsets.
     #[test]
     fn a_zero_block_size_cannot_alias_allocations() {
         let mut a = PoolAllocator::new(0, 0, 3);
-        // A 1-byte block cannot hold 16 bytes, so this is refused outright.
-        assert!(a.allocate(&desc(16, 1)).is_err());
+        // With block_size clamped to 1, a 16-byte request cannot fit in a default
+        // block but may be served by a dedicated oversized block; it must not alias.
+        let oversized = a
+            .allocate(&desc(16, 1))
+            .expect("oversized request should get a dedicated block when uncapped");
+        assert_eq!(oversized.size, 16);
 
         // At a size the (1-byte) blocks *can* hold, offsets must differ.
-        let mut offsets = Vec::new();
+        let mut offsets = vec![oversized.offset];
         for _ in 0..3 {
             match a.allocate(&desc(1, 1)) {
                 Ok(alloc) => offsets.push(alloc.offset),
@@ -407,13 +451,41 @@ mod tests {
         assert!(a.free(alloc).is_err(), "double free must be refused");
     }
 
-    /// Bug №226: a request bigger than a block has no fallback behind it, so it
-    /// must fail explicitly rather than silently truncating or aliasing.
+    /// Bug №811: `free_bytes` must report actual free space, not a malformed
+    /// expression.
+    #[test]
+    fn free_bytes_reports_available_space() {
+        let mut a = PoolAllocator::new(0, 256, 2);
+        let total = a.free_bytes();
+        assert_eq!(total, 512);
+        let first = a.allocate(&desc(64, 1)).unwrap();
+        let after = a.free_bytes();
+        assert!(after < total, "free bytes must decrease after allocation");
+        assert_eq!(
+            after,
+            total - 64,
+            "exact free space should reflect the allocation"
+        );
+        a.free(first).unwrap();
+        assert_eq!(a.free_bytes(), total, "freeing should restore free space");
+    }
+
+    /// Bug №226 residual: requests larger than the default block size get a
+    /// dedicated oversized block when uncapped, but must fail explicitly when a
+    /// byte cap would be exceeded.
     #[test]
     fn an_oversized_request_fails_explicitly() {
-        let mut a = PoolAllocator::new(0, 256, 2);
+        let mut uncapped = PoolAllocator::new(0, 256, 2);
+        let alloc = uncapped
+            .allocate(&desc(4096, 16))
+            .expect("uncapped pool should create a dedicated oversized block");
+        assert_eq!(alloc.size, 4096);
+        assert_eq!(alloc.offset % 16, 0);
+
+        let mut capped = PoolAllocator::new(0, 256, 2);
+        capped.limit_bytes(512);
         assert!(matches!(
-            a.allocate(&desc(4096, 16)),
+            capped.allocate(&desc(4096, 16)),
             Err(RhiError::OutOfMemory)
         ));
     }
@@ -451,5 +523,36 @@ mod tests {
             "the cap was exceeded: {}",
             a.total_bytes()
         );
+    }
+
+    /// Bug #804: a stale free (old Allocation after same offset was reallocated)
+    /// must be rejected and must not corrupt the live allocation.
+    #[test]
+    fn stale_free_does_not_corrupt_live_allocation() {
+        let mut a = PoolAllocator::new(0, 1024, 1);
+        let old = a.allocate(&desc(64, 16)).unwrap();
+        let old_offset = old.offset;
+        a.free(old.clone()).unwrap();
+        let new_alloc = a.allocate(&desc(32, 16)).unwrap();
+        assert_eq!(
+            new_alloc.offset, old_offset,
+            "test assumes reuse of same offset"
+        );
+
+        let err = a.free(old).unwrap_err();
+        match err {
+            RhiError::InternalError(msg) => {
+                assert!(
+                    msg.contains("stale")
+                        || msg.contains("already freed")
+                        || msg.contains("unknown")
+                );
+            }
+            other => panic!("expected InternalError, got {other:?}"),
+        }
+
+        // Live allocation must still be freeable exactly once.
+        a.free(new_alloc.clone()).unwrap();
+        assert!(a.free(new_alloc).is_err());
     }
 }

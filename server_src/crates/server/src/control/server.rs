@@ -15,8 +15,8 @@ use super::journal::ActionJournal;
 use super::proto::{self, ParseError};
 use super::ring::LogRing;
 use super::status::StatusHandle;
-use anyhow::{bail, Context, Result};
 use crate::config::{MatchConfig, VoteKickConfig};
+use anyhow::{bail, Context, Result};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -318,22 +318,33 @@ pub async fn spawn(
     let listener = TcpListener::bind((LISTEN_ADDR, settings.port))
         .await
         .with_context(|| {
-            format!("binding the control listener on {LISTEN_ADDR}:{}", settings.port)
+            format!(
+                "binding the control listener on {LISTEN_ADDR}:{}",
+                settings.port
+            )
         })?;
-    let local_addr = listener.local_addr().context("reading the control listener's address")?;
+    let local_addr = listener
+        .local_addr()
+        .context("reading the control listener's address")?;
     if !local_addr.ip().is_loopback() {
         bail!(
             "the control listener bound {local_addr}, which is not the loopback — \
              the plan's first wall is the bind address and this run would be breaking it"
         );
     }
-    info!("control: listening on {local_addr} ({} connection(s) cap)", settings.max_connections);
+    info!(
+        "control: listening on {local_addr} ({} connection(s) cap)",
+        settings.max_connections
+    );
 
     let door = ControlDoor {
         events: hub.clone(),
         local_addr,
     };
-    let gate = Arc::new(AuthGate::new(settings.max_bad_tokens, settings.bad_token_cooldown_s));
+    let gate = Arc::new(AuthGate::new(
+        settings.max_bad_tokens,
+        settings.bad_token_cooldown_s,
+    ));
     let permits = Arc::new(Semaphore::new(settings.max_connections));
 
     tokio::spawn(async move {
@@ -406,10 +417,7 @@ async fn read_line_capped(
     let mut buffer: Vec<u8> = Vec::with_capacity(128);
     let mut chunk = [0u8; 4096];
     loop {
-        let read = reader
-            .read(&mut chunk)
-            .await
-            .map_err(|_| LineError::Io)?;
+        let read = reader.read(&mut chunk).await.map_err(|_| LineError::Io)?;
         if read == 0 {
             // EOF: a clean close is None; anything accumulated arrives as an
             // unterminated line and is parsed downstream (a malformed remnant
@@ -647,9 +655,7 @@ async fn answer_command(
         | Request::Unban { .. }
         | Request::EndMatch
         | Request::StartMatch
-        | Request::RestartMatch => {
-            mutating_answer(command.id, request, env).await
-        }
+        | Request::RestartMatch => mutating_answer(command.id, request, env).await,
         _ => match commands::dispatch(
             &request,
             &env.status.snapshot(),
@@ -698,55 +704,82 @@ async fn mutating_answer(id: u64, request: Request, env: &ControlEnv) -> Value {
         Request::Say { text } => {
             // The queue is bounded; a send waits, so a wedged loop surfaces
             // as a slow door, not as a lie about what got queued.
-            match env.queue.send(ControlOrder::Say { text: text.clone() }).await {
+            match env
+                .queue
+                .send(ControlOrder::Say { text: text.clone() })
+                .await
+            {
                 Ok(()) => {
                     journal(&format!("say {}", quote_text(&text)), "queued");
                     json!({ "id": id, "ok": true, "data": { "queued": true, "bytes": text.len() } })
                 }
                 Err(_) => {
-                    journal(&describe(&Request::Say { text }), "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
+                    journal(
+                        &describe(&Request::Say { text }),
+                        "refused: the queue is not served",
+                    );
+                    refusal_body(
+                        id,
+                        "internal",
+                        "the command queue is not being served; the match is not ticking",
+                    )
                 }
             }
         }
         Request::Kick { player, reason } => {
             if let Err((code, text)) = commands::gate_kick_target(player, &snapshot.player_list) {
-                journal(&describe(&Request::Kick { player, reason }), &format!("refused: {code}"));
+                journal(
+                    &describe(&Request::Kick { player, reason }),
+                    &format!("refused: {code}"),
+                );
                 return refusal_body(id, code, &text);
             }
             match env
                 .queue
-                .send(ControlOrder::Kick { connection_id: player, reason: reason.clone() })
+                .send(ControlOrder::Kick {
+                    connection_id: player,
+                    reason: reason.clone(),
+                })
                 .await
             {
                 Ok(()) => {
-                    journal(
-                        &format!("kick {player} {}", quote_text(&reason)),
-                        "queued",
-                    );
+                    journal(&format!("kick {player} {}", quote_text(&reason)), "queued");
                     json!({ "id": id, "ok": true, "data": { "queued": true } })
                 }
                 Err(_) => {
-                    journal(&format!("kick {player}"), "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
-                }
-            }
-        }
-        Request::Stop { delay_s } => {
-            match env.queue.send(ControlOrder::Stop { delay_s }).await {
-                Ok(()) => {
                     journal(
-                        &format!("stop {delay_s}"),
-                        if delay_s == 0 { "queued; the loop stops immediately" } else { "queued; the loop announces 60/30/10 s" },
+                        &format!("kick {player}"),
+                        "refused: the queue is not served",
                     );
-                    json!({ "id": id, "ok": true, "data": { "queued": true, "delay_s": delay_s } })
-                }
-                Err(_) => {
-                    journal("stop", "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
+                    refusal_body(
+                        id,
+                        "internal",
+                        "the command queue is not being served; the match is not ticking",
+                    )
                 }
             }
         }
+        Request::Stop { delay_s } => match env.queue.send(ControlOrder::Stop { delay_s }).await {
+            Ok(()) => {
+                journal(
+                    &format!("stop {delay_s}"),
+                    if delay_s == 0 {
+                        "queued; the loop stops immediately"
+                    } else {
+                        "queued; the loop announces 60/30/10 s"
+                    },
+                );
+                json!({ "id": id, "ok": true, "data": { "queued": true, "delay_s": delay_s } })
+            }
+            Err(_) => {
+                journal("stop", "refused: the queue is not served");
+                refusal_body(
+                    id,
+                    "internal",
+                    "the command queue is not being served; the match is not ticking",
+                )
+            }
+        },
         Request::Reload => {
             // The whole-file decision (А.2 item 5): missing file — refuse
             // (reload never creates one; `MatchConfig::load` would), broken
@@ -779,9 +812,22 @@ async fn mutating_answer(id: u64, request: Request, env: &ControlEnv) -> Value {
             let running = env.config.read().clone();
             let decision = commands::reload_decide(&running, &env.auth_token, &file);
             if let Some(vote_kick) = &decision.vote_kick {
-                if let Err(error) = env.queue.send(ControlOrder::ReloadVoteKick { vote_kick: vote_kick.clone() }).await {
-                    journal("reload", &format!("refused: the queue is not served: {error}"));
-                    return refusal_body(id, "internal", "the command queue is not being served; the match is not ticking");
+                if let Err(error) = env
+                    .queue
+                    .send(ControlOrder::ReloadVoteKick {
+                        vote_kick: vote_kick.clone(),
+                    })
+                    .await
+                {
+                    journal(
+                        "reload",
+                        &format!("refused: the queue is not served: {error}"),
+                    );
+                    return refusal_body(
+                        id,
+                        "internal",
+                        "the command queue is not being served; the match is not ticking",
+                    );
                 }
             }
             let summary = format!(
@@ -818,20 +864,32 @@ async fn mutating_answer(id: u64, request: Request, env: &ControlEnv) -> Value {
                     &format!("ban list file could not be written: {error}"),
                 );
             }
-            match env.queue.send(ControlOrder::Ban {
-                target: target.clone(),
-                reason: reason.clone(),
-            }).await {
+            match env
+                .queue
+                .send(ControlOrder::Ban {
+                    target: target.clone(),
+                    reason: reason.clone(),
+                })
+                .await
+            {
                 Ok(()) => {
                     journal(
                         &format!("ban {target} {}", quote_text(&reason)),
-                        if is_new { "queued; new ban written to the list file" } else { "queued; existing ban updated" },
+                        if is_new {
+                            "queued; new ban written to the list file"
+                        } else {
+                            "queued; existing ban updated"
+                        },
                     );
                     json!({ "id": id, "ok": true, "data": { "queued": true, "target": target } })
                 }
                 Err(_) => {
                     journal(&format!("ban {target}"), "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
+                    refusal_body(
+                        id,
+                        "internal",
+                        "the command queue is not being served; the match is not ticking",
+                    )
                 }
             }
         }
@@ -856,7 +914,13 @@ async fn mutating_answer(id: u64, request: Request, env: &ControlEnv) -> Value {
                     &format!("ban list file could not be written: {error}"),
                 );
             }
-            match env.queue.send(ControlOrder::Unban { target: target.clone() }).await {
+            match env
+                .queue
+                .send(ControlOrder::Unban {
+                    target: target.clone(),
+                })
+                .await
+            {
                 Ok(()) => {
                     journal(
                         &format!("unban {target}"),
@@ -865,47 +929,66 @@ async fn mutating_answer(id: u64, request: Request, env: &ControlEnv) -> Value {
                     json!({ "id": id, "ok": true, "data": { "queued": true, "target": target } })
                 }
                 Err(_) => {
-                    journal(&format!("unban {target}"), "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
+                    journal(
+                        &format!("unban {target}"),
+                        "refused: the queue is not served",
+                    );
+                    refusal_body(
+                        id,
+                        "internal",
+                        "the command queue is not being served; the match is not ticking",
+                    )
                 }
             }
         }
-        Request::EndMatch => {
-            match env.queue.send(ControlOrder::EndMatch).await {
-                Ok(()) => {
-                    journal("end_match", "queued; the loop moves the match to ending");
-                    json!({ "id": id, "ok": true, "data": { "queued": true } })
-                }
-                Err(_) => {
-                    journal("end_match", "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
-                }
+        Request::EndMatch => match env.queue.send(ControlOrder::EndMatch).await {
+            Ok(()) => {
+                journal("end_match", "queued; the loop moves the match to ending");
+                json!({ "id": id, "ok": true, "data": { "queued": true } })
             }
-        }
-        Request::StartMatch => {
-            match env.queue.send(ControlOrder::StartMatch).await {
-                Ok(()) => {
-                    journal("start_match", "queued; the loop moves the match to in_progress");
-                    json!({ "id": id, "ok": true, "data": { "queued": true } })
-                }
-                Err(_) => {
-                    journal("start_match", "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
-                }
+            Err(_) => {
+                journal("end_match", "refused: the queue is not served");
+                refusal_body(
+                    id,
+                    "internal",
+                    "the command queue is not being served; the match is not ticking",
+                )
             }
-        }
-        Request::RestartMatch => {
-            match env.queue.send(ControlOrder::RestartMatch).await {
-                Ok(()) => {
-                    journal("restart_match", "queued; the loop resets the match to waiting");
-                    json!({ "id": id, "ok": true, "data": { "queued": true } })
-                }
-                Err(_) => {
-                    journal("restart_match", "refused: the queue is not served");
-                    refusal_body(id, "internal", "the command queue is not being served; the match is not ticking")
-                }
+        },
+        Request::StartMatch => match env.queue.send(ControlOrder::StartMatch).await {
+            Ok(()) => {
+                journal(
+                    "start_match",
+                    "queued; the loop moves the match to in_progress",
+                );
+                json!({ "id": id, "ok": true, "data": { "queued": true } })
             }
-        }
+            Err(_) => {
+                journal("start_match", "refused: the queue is not served");
+                refusal_body(
+                    id,
+                    "internal",
+                    "the command queue is not being served; the match is not ticking",
+                )
+            }
+        },
+        Request::RestartMatch => match env.queue.send(ControlOrder::RestartMatch).await {
+            Ok(()) => {
+                journal(
+                    "restart_match",
+                    "queued; the loop resets the match to waiting",
+                );
+                json!({ "id": id, "ok": true, "data": { "queued": true } })
+            }
+            Err(_) => {
+                journal("restart_match", "refused: the queue is not served");
+                refusal_body(
+                    id,
+                    "internal",
+                    "the command queue is not being served; the match is not ticking",
+                )
+            }
+        },
         // The read commands cannot arrive here — the mutating variants were
         // all destructured above, so `_` here serves exactly the reads.
         _ => refusal_body(id, "internal", "a read command reached the mutating path"),
@@ -1125,18 +1208,11 @@ mod door_tests {
         status
     }
 
-    async fn spawn_door(
-        settings: ControlSettings,
-    ) -> (ControlDoor, LogRing, StatusHandle) {
+    async fn spawn_door(settings: ControlSettings) -> (ControlDoor, LogRing, StatusHandle) {
         let (status, ring, env, _control_rx) = env();
-        let door = spawn(
-            TEST_TOKEN.to_string(),
-            settings,
-            env,
-            EventHub::new(),
-        )
-        .await
-        .expect("the door binds");
+        let door = spawn(TEST_TOKEN.to_string(), settings, env, EventHub::new())
+            .await
+            .expect("the door binds");
         (door, ring, status)
     }
 
@@ -1217,15 +1293,14 @@ mod door_tests {
     #[tokio::test]
     async fn a_hello_a_command_an_answer_and_a_close() {
         let (door, _ring, status) = spawn_door(default_test_settings(free_port())).await;
-        assert!(door.local_addr.ip().is_loopback(), "the bind is the loopback's");
+        assert!(
+            door.local_addr.ip().is_loopback(),
+            "the bind is the loopback's"
+        );
         let port = door.local_addr.port();
 
         let mut stream = auth(port).await;
-        send_command(
-            &mut stream,
-            json!({"id":1,"cmd":"status"}),
-        )
-        .await;
+        send_command(&mut stream, json!({"id":1,"cmd":"status"})).await;
         let answer = read_line(&mut stream).await.expect("the status answers");
         let answer: Value = serde_json::from_str(&answer).expect("the answer is JSON");
         assert_eq!(answer["id"], 1);
@@ -1317,7 +1392,9 @@ mod door_tests {
         // turned away, and the text says why.
         let mut stream = connect(port).await;
         send_line(&mut stream, &hello_line()).await;
-        let refusal = read_line(&mut stream).await.expect("the paused door answers");
+        let refusal = read_line(&mut stream)
+            .await
+            .expect("the paused door answers");
         let refusal: Value = serde_json::from_str(&refusal).expect("the refusal is JSON");
         assert_eq!(refusal["error"]["code"], "unauthorized", "{refusal}");
         assert!(
@@ -1355,7 +1432,10 @@ mod door_tests {
         send_line(&mut stream, &long).await;
         let refusal = read_line(&mut stream).await.expect("the cap answers");
         assert!(refusal.contains("bad_arguments"), "{refusal}");
-        assert!(refusal.contains("256"), "the refusal names the cap: {refusal}");
+        assert!(
+            refusal.contains("256"),
+            "the refusal names the cap: {refusal}"
+        );
         assert_eq!(
             read_line(&mut stream).await,
             None,
@@ -1380,7 +1460,10 @@ mod door_tests {
         let port = door.local_addr.port();
 
         let mut stream = auth(port).await;
-        let long = format!(r#"{{"id":9,"cmd":"log","args":{{"tail":{} }}}}"#, "9".repeat(200));
+        let long = format!(
+            r#"{{"id":9,"cmd":"log","args":{{"tail":{} }}}}"#,
+            "9".repeat(200)
+        );
         send_line(&mut stream, &long).await;
         let refusal = read_line(&mut stream).await.expect("the cap answers");
         assert!(refusal.contains("bad_arguments"), "{refusal}");
@@ -1481,7 +1564,10 @@ mod door_tests {
         let refusal = read_line(&mut stream).await.expect("the unknown answers");
         let refusal: Value = serde_json::from_str(&refusal).expect("the refusal is JSON");
         assert_eq!(refusal["error"]["code"], "unknown_command", "{refusal}");
-        assert!(refusal["error"]["text"].as_str().unwrap_or("").contains("status"));
+        assert!(refusal["error"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("status"));
         assert_eq!(refusal["id"], 9, "the id rides refusals too: {refusal}");
 
         // Malformed JSON: bad_arguments, and the loop keeps reading.
@@ -1645,7 +1731,10 @@ mod door_tests {
         gate.admitted(false);
         gate.admitted(true);
         gate.admitted(false);
-        assert!(!gate.is_locked(), "one failure after a success is a fresh streak");
+        assert!(
+            !gate.is_locked(),
+            "one failure after a success is a fresh streak"
+        );
     }
 
     #[test]
@@ -1653,7 +1742,10 @@ mod door_tests {
         let mut bucket = TokenBucket::new(2);
         assert!(bucket.try_take(), "a full bucket spends the first");
         assert!(bucket.try_take(), "and the second");
-        assert!(!bucket.try_take(), "a third immediate command is past the rate");
+        assert!(
+            !bucket.try_take(),
+            "a third immediate command is past the rate"
+        );
         std::thread::sleep(Duration::from_millis(700));
         assert!(bucket.try_take(), "700 ms at 2/s refills the fourth");
         assert!(!bucket.try_take(), "and the fifth hits the same wall");

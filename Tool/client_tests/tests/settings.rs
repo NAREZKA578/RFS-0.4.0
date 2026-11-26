@@ -9,10 +9,10 @@ use glam::Vec2;
 use rfs_client::render::core::settings::{
     AdvancedSettings, BloomSettings, DepthOfFieldSettings, DisplayMode, EffectSettings,
     FxaaQuality, FxaaSettings, GraphicsSettings, GraphicsSettingsManager, HdrSettings,
-    MotionBlurSettings, MsaaSamples, ParticleQuality, ParticleSortMode,
-    PerformanceSettings, PostProcessSettings, QualityPreset, RayTracingQuality,
-    RayTracingSettings, RenderApi, RendererConfig, RendererSettings, ShadowQuality,
-    TextureQuality, ToneMappingMode, WaterQuality, WaterSettings, WaveMethod,
+    MotionBlurSettings, MsaaSamples, ParticleQuality, ParticleSortMode, PerformanceSettings,
+    PostProcessSettings, QualityPreset, RayTracingQuality, RayTracingSettings, RenderApi,
+    RendererConfig, RendererSettings, ShadowQuality, TextureQuality, ToneMappingMode, WaterQuality,
+    WaterSettings, WaveMethod,
 };
 
 #[test]
@@ -25,7 +25,6 @@ fn display_mode_and_render_api_variants() {
     assert!(matches!(RenderApi::Vulkan, RenderApi::Vulkan));
     assert!(matches!(RenderApi::Direct3D12, RenderApi::Direct3D12));
     assert!(matches!(RenderApi::Direct3D11, RenderApi::Direct3D11));
-    assert!(matches!(RenderApi::OpenGL, RenderApi::OpenGL));
 }
 
 #[test]
@@ -124,7 +123,10 @@ fn particle_performance_advanced_settings_defaults() {
     assert!(settings.performance.async_compute);
 
     assert!(settings.advanced.ray_tracing);
-    assert_eq!(settings.advanced.ray_tracing_quality, RayTracingQuality::Medium);
+    assert_eq!(
+        settings.advanced.ray_tracing_quality,
+        RayTracingQuality::Medium
+    );
     assert!(!settings.advanced.mesh_shading);
     assert!(!settings.advanced.variable_rate_shading);
     assert!(!settings.advanced.bindless_resources);
@@ -201,9 +203,11 @@ fn manager_save_load_roundtrip() {
     assert_eq!(current.msaa_samples, MsaaSamples::X8);
     assert_eq!(current.max_lights, 128);
     assert_eq!(current.post_process.bloom.iterations, 6);
-    // resolution and shadow_resolution are #[serde(skip)] so they come back default (zero)
+    // resolution and shadow_resolution are #[serde(skip)].
+    // resolution stays zero after deserialization; shadow_resolution is restored
+    // by load() to a value consistent with shadow_quality.
     assert_eq!(current.resolution, Vec2::ZERO);
-    assert_eq!(current.shadow_resolution, Vec2::ZERO);
+    assert_eq!(current.shadow_resolution, Vec2::new(2048.0, 2048.0));
     assert!(restored.has_changes());
 }
 

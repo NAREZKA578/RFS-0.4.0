@@ -19,7 +19,10 @@ use rhi::resource::sampler::SamplerDesc;
 use rhi::resource::texture::TextureViewDesc;
 use rhi::resource::{Sampler, TextureViewType};
 use rhi::types::{Features, Format, TextureAspectFlags, TextureUsage};
-use rhi::{AddressMode, Backend, CompareOp, DescriptorInfo, DescriptorType, DescriptorWrite, FilterMode, ShaderStage};
+use rhi::{
+    AddressMode, Backend, CompareOp, DescriptorInfo, DescriptorType, DescriptorWrite, FilterMode,
+    ShaderStage,
+};
 
 fn open_vulkan_device() -> Option<Device> {
     let backend = VulkanBackend::new(&RhiConfig {
@@ -207,7 +210,7 @@ fn a_comparison_sampler_over_a_depth_texture_is_accepted() {
                 dst_set: set.clone(),
                 dst_binding: 0,
                 dst_array_element: 0,
-            descriptors: vec![DescriptorInfo::Texture(view, Some(sampler.clone()))],
+                descriptors: vec![DescriptorInfo::Texture(view, Some(sampler.clone()))],
             }],
         )
         .expect("a comparison sampler over a depth texture is legal");

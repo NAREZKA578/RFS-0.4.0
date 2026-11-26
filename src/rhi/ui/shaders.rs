@@ -11,7 +11,7 @@
 //! reverse.
 //!
 //! Both entry points are named `vs_main` / `fs_main`, matching the shaders
-//! already committed under `Tool/client_tests/assets/shaders`.
+//! already committed under `assets/shaders`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ impl UiShaderType {
     pub fn source_filename(&self) -> &'static str {
         match self {
             UiShaderType::Geometry => "ui_geom.wgsl",
-            UiShaderType::Text => "ui_text.wgsl",
+            UiShaderType::Text => "ui_tex.wgsl",
             UiShaderType::Image => "ui.wgsl",
         }
     }
@@ -92,9 +92,9 @@ impl UiShaderManager {
                 shader_type.source_filename()
             )));
         }
-// SPIR-V is five 32-bit words: magic, version, generator, bound, schema.
-//        // A blob shorter than that cannot be a module, and handing it to the
-// driver produces an error that does not name the real problem.
+        // SPIR-V is five 32-bit words: magic, version, generator, bound, schema.
+        // A blob shorter than that cannot be a module, and handing it to the
+        // driver produces an error that does not name the real problem.
         let word_aligned = spirv.len().is_multiple_of(4);
         if !word_aligned || spirv.len() < 20 {
             return Err(UiError::ShaderCompilationFailed(format!(
@@ -126,7 +126,9 @@ impl UiShaderManager {
                 spirv_len: spirv.len(),
             },
         );
-        self.modules.insert(shader_type, module);
+        if let Some(old) = self.modules.insert(shader_type, module) {
+            self.device.release_shader_module(&old);
+        }
         Ok(())
     }
 
@@ -173,6 +175,23 @@ impl UiShaderManager {
 
     pub fn loaded_count(&self) -> usize {
         self.modules.len()
+    }
+
+    /// Release all loaded shader modules back to the backend.
+    ///
+    /// Shader modules are tracked GPU objects; dropping the Rust handle without
+    /// releasing keeps them in the backend teardown list until device destruction.
+    pub fn release_all(&mut self) {
+        for (_, module) in self.modules.drain() {
+            self.device.release_shader_module(&module);
+        }
+        self.sources.clear();
+    }
+}
+
+impl Drop for UiShaderManager {
+    fn drop(&mut self) {
+        self.release_all();
     }
 }
 
@@ -225,7 +244,7 @@ mod tests {
         sources.insert(UiShaderType::Text, sourced(UiShaderType::Text, 512));
         assert_eq!(
             describe_loaded(&sources),
-            "ui_geom.wgsl (2048 bytes), ui_text.wgsl (512 bytes)"
+            "ui_geom.wgsl (2048 bytes), ui_tex.wgsl (512 bytes)"
         );
     }
 }

@@ -39,7 +39,6 @@ pub enum ShaderTargetEnv {
     #[default]
     Vulkan,
     DirectX,
-    OpenGL,
 }
 
 /// Shader format (re-export)

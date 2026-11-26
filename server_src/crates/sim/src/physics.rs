@@ -483,18 +483,6 @@ impl WaveSystem {
         }
     }
 
-    pub fn add_wave(&mut self, wave: Wave) {
-        // Bug №161: wavelength=0 made k = inf and poisoned every height with
-        // NaN. Reject degenerate waves at the door.
-        if wave.wavelength.is_finite()
-            && wave.wavelength > 0.0
-            && wave.amplitude.is_finite()
-            && wave.direction.is_finite()
-        {
-            self.waves.push(wave);
-        }
-    }
-
     pub fn update(&mut self, dt: f32) {
         self.time += dt;
     }
@@ -732,7 +720,9 @@ mod tests {
     fn a_class_file_without_hull_area_loads_the_hardcoded_default() {
         let mut value = serde_json::to_value(ShipPhysicsConfig::default())
             .expect("the default config serializes");
-        let obj = value.as_object_mut().expect("the config serializes as an object");
+        let obj = value
+            .as_object_mut()
+            .expect("the config serializes as an object");
         let removed = obj.remove("hull_area");
         assert_eq!(
             removed,
@@ -756,8 +746,7 @@ mod tests {
             .as_object_mut()
             .expect("an object")
             .insert("hull_area".to_string(), serde_json::json!(2300.0));
-        let config: ShipPhysicsConfig =
-            serde_json::from_value(value).expect("the override loads");
+        let config: ShipPhysicsConfig = serde_json::from_value(value).expect("the override loads");
         assert_eq!(config.hull_area, 2300.0);
     }
 
@@ -766,8 +755,10 @@ mod tests {
     /// go red if the literal moved back into `calculate_hydrostatics`.
     #[test]
     fn hydrostatics_uses_the_declared_hull_area() {
-        let config =
-            ShipPhysicsConfig { hull_area: 2000.0, ..ShipPhysicsConfig::default() };
+        let config = ShipPhysicsConfig {
+            hull_area: 2000.0,
+            ..ShipPhysicsConfig::default()
+        };
         let mut physics = ShipPhysics::new(config);
         // The default state floats at y=0, the default waterline is 5 m:
         // 5 m of draft over a 2000 m² waterline area.
@@ -779,8 +770,10 @@ mod tests {
         );
 
         for broken in [0.0, -300.0, f32::NAN] {
-            let config =
-                ShipPhysicsConfig { hull_area: broken, ..ShipPhysicsConfig::default() };
+            let config = ShipPhysicsConfig {
+                hull_area: broken,
+                ..ShipPhysicsConfig::default()
+            };
             let mut physics = ShipPhysics::new(config);
             physics.update(1.0 / 30.0, 0.0, 0.0);
             assert_eq!(
@@ -867,7 +860,13 @@ mod tests {
         let wrap = |angle: f32| {
             angle - 2.0 * core::f32::consts::PI * (angle / (2.0 * core::f32::consts::PI)).round()
         };
-        for heading in [0.0, 0.25, -0.25, core::f32::consts::FRAC_PI_2, core::f32::consts::PI] {
+        for heading in [
+            0.0,
+            0.25,
+            -0.25,
+            core::f32::consts::FRAC_PI_2,
+            core::f32::consts::PI,
+        ] {
             let rotation = Quatf::from_euler(heading, 0.0, 0.0);
             let back = yaw_heading(rotation);
             assert!(

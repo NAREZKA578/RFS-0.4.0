@@ -114,7 +114,10 @@ fn entity_transform_component() {
         .transform_mut()
         .expect("mutable transform")
         .set_position(Vec3::new(4.0, 5.0, 6.0));
-    assert_eq!(entity.transform().unwrap().position(), Vec3::new(4.0, 5.0, 6.0));
+    assert_eq!(
+        entity.transform().unwrap().position(),
+        Vec3::new(4.0, 5.0, 6.0)
+    );
 }
 
 #[test]
@@ -199,7 +202,10 @@ fn frustum_culler_visible_and_culled() {
     culler.update(cam.view_projection_matrix());
 
     let inside = Aabb::new(Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
-    let outside = Aabb::new(cam.position() - cam.forward() * 10.0, cam.position() - cam.forward() * 10.0);
+    let outside = Aabb::new(
+        cam.position() - cam.forward() * 10.0,
+        cam.position() - cam.forward() * 10.0,
+    );
     assert!(culler.is_visible(&inside));
     assert!(!culler.is_visible(&outside));
 
@@ -215,7 +221,9 @@ fn scene_builder_with_camera_sets_active_camera() {
 
     let mut camera_entity = Entity::new("camera");
     camera_entity.add_component(CameraComponent::new(Arc::new(PerspectiveCamera::default())));
-    let scene = SceneBuilder::new("cam_scene").with_camera(camera_entity).build();
+    let scene = SceneBuilder::new("cam_scene")
+        .with_camera(camera_entity)
+        .build();
     assert!(scene.active_camera().is_some());
     assert!(scene.camera_view_projection_matrix().is_finite());
 }
@@ -231,7 +239,10 @@ fn entity_builder_transform_and_renderable() {
         .with_renderable(Renderable::new().casts_shadows(true).lod_level(2))
         .build();
 
-    assert_eq!(entity.transform().unwrap().position(), Vec3::new(5.0, 0.0, 5.0));
+    assert_eq!(
+        entity.transform().unwrap().position(),
+        Vec3::new(5.0, 0.0, 5.0)
+    );
     assert!(entity.casts_shadows());
     assert!(entity.is_opaque());
     let renderable = entity.renderable().unwrap();
@@ -268,17 +279,15 @@ fn cull_scene(camera: bool) -> Scene {
         use rfs_client::render::scene::components::CameraComponent;
 
         let mut camera_entity = Entity::new("camera");
-        camera_entity.add_component(CameraComponent::new(Arc::new(
-            PerspectiveCamera::look_at(
-                Vec3::ZERO,
-                Vec3::new(0.0, 0.0, 10.0),
-                Vec3::Y,
-                90.0_f32.to_radians(),
-                1.0,
-                0.1,
-                100.0,
-            ),
-        )));
+        camera_entity.add_component(CameraComponent::new(Arc::new(PerspectiveCamera::look_at(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::Y,
+            90.0_f32.to_radians(),
+            1.0,
+            0.1,
+            100.0,
+        ))));
         scene.add_entity(camera_entity);
         scene.set_active_camera(3);
     }
@@ -306,7 +315,10 @@ fn cull_with_a_camera_drops_what_is_outside_the_frustum() {
     // drawable either way, and items_for_scene filters it out.
     let scene = cull_scene(true);
     let culled = scene.cull();
-    assert!(culled.contains(&1), "the entity in front of the camera survives");
+    assert!(
+        culled.contains(&1),
+        "the entity in front of the camera survives"
+    );
     assert!(
         !culled.contains(&2),
         "the entity behind the camera is culled"
@@ -332,6 +344,10 @@ fn items_for_scene_only_sees_what_the_cull_kept() {
     let scene = cull_scene(false);
     let built = GeometryPass::items_for_scene(&scene);
     assert_eq!(built.skipped.len(), 2, "no camera, no culling");
-    let names: Vec<&str> = built.skipped.iter().map(|(name, _)| name.as_str()).collect();
+    let names: Vec<&str> = built
+        .skipped
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
     assert!(names.contains(&"near") && names.contains(&"far"));
 }

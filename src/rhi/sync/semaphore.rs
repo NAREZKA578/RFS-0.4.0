@@ -39,6 +39,8 @@ impl Semaphore {
     }
 
     /// Returns `true` if the semaphore is currently signaled.
+    // Bug №865: no RHI caller today; kept per the dead-is-not-removed policy.
+    #[allow(dead_code)]
     pub fn signaled(&self) -> bool {
         self.signaled.load(Ordering::Acquire)
     }
@@ -143,6 +145,8 @@ impl TimelineSemaphore {
     }
 
     /// Returns the value the semaphore was created with.
+    // Bug №865: no RHI caller today; kept per the dead-is-not-removed policy.
+    #[allow(dead_code)]
     pub fn initial_value(&self) -> u64 {
         self.initial_value
     }
@@ -206,7 +210,10 @@ mod tests {
         // Bug №182: the old implementation returned true immediately here
         // without ever waiting.
         let start = std::time::Instant::now();
-        assert!(s.wait(1, Some(5_000)).unwrap(), "the signal must be observed");
+        assert!(
+            s.wait(1, Some(5_000)).unwrap(),
+            "the signal must be observed"
+        );
         assert!(
             start.elapsed() >= std::time::Duration::from_millis(25),
             "wait returned before the signal arrived: {:?}",

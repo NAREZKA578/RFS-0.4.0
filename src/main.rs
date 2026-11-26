@@ -47,7 +47,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use glam::{Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use rfs_client::net::{
     input_packet, resolve_server_addr, NetBridge, NetBridgeConfig, NetUpdate, DEFAULT_SERVER_ADDR,
 };
@@ -59,6 +59,10 @@ use rfs_client::render::game_loop::{
 use rfs_client::render::graph::node::RenderPassNode;
 use rfs_client::render::passes::geometry::GeometryPass;
 use rfs_client::render::passes::ui::{UIConfig, UIPass};
+use rfs_client::render::passes::{
+    ClusterPass, ForwardPass, MirrorPass, ParticleCompositePass, ParticlePass,
+    PostProcessBloomPass, PresentSceneColorPass, ShadowPass, TransparentPass, WaterPass,
+};
 use rfs_client::render::scene::components::MaterialComponent;
 use rfs_client::render::ui::{MenuCommand, MenuInput, MenuScreen, Screen, UiModel};
 use rfs_client::render::{CameraController, Renderer};
@@ -66,10 +70,13 @@ use rhi::{RhiConfig, RhiError, RhiResult};
 use winit::keyboard::{Key, NamedKey};
 use winit::raw_window_handle::HasWindowHandle;
 
-const SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/geometry.spv");
-const WATER_SHADER: &[u8] =
-    include_bytes!("../Tool/client_tests/assets/shaders/water_surface.spv");
-const SKY_SHADER: &[u8] = include_bytes!("../Tool/client_tests/assets/shaders/sky.spv");
+const SHADER: &[u8] = include_bytes!("../assets/shaders/geometry.spv");
+const WATER_SHADER: &[u8] = include_bytes!("../assets/shaders/water_surface.spv");
+const SKY_SHADER: &[u8] = include_bytes!("../assets/shaders/sky.spv");
+const SHADOW_SHADER: &[u8] = include_bytes!("../assets/shaders/shadow.spv");
+const CLUSTER_SHADER: &[u8] = include_bytes!("../assets/shaders/cluster.spv");
+const COMPOSITE_SHADER: &[u8] = include_bytes!("../assets/shaders/composite.spv");
+const BLOOM_SHADER: &[u8] = include_bytes!("../assets/shaders/bloom.spv");
 const TITLE: &str = "RFS - menu: arrows/Enter, play: mouse looks + WASD/QE + arrows, Esc pauses";
 
 /// How often the loop prints a one-line status (frames).
@@ -179,8 +186,8 @@ fn apply_menu_command(
             // machine moved before returning the command). The bridge owns
             // its net thread; the frame loop polls its events. The big
             // line names the target before the first frame of the attempt.
-            let address = std::env::var("RFS_SERVER")
-                .unwrap_or_else(|_| DEFAULT_SERVER_ADDR.to_string());
+            let address =
+                std::env::var("RFS_SERVER").unwrap_or_else(|_| DEFAULT_SERVER_ADDR.to_string());
             menu_screen.set_loading_name(&address);
             match start_net_bridge(&address) {
                 Ok(bridge) => {
@@ -211,6 +218,258 @@ fn apply_menu_command(
     }
 }
 
+fn set_water_wake_radius(rig: &mut SceneRig, radius: f32) {
+    let Some(water_id) = rig.water_id else {
+        return;
+    };
+    let Some(entity) = rig.scene.get_entity_mut(water_id) else {
+        return;
+    };
+    let Some(component) = entity.get_component_mut::<MaterialComponent>() else {
+        return;
+    };
+    let Some(water) = component.water_material.as_mut() else {
+        return;
+    };
+    water.set_wake_radius(radius);
+}
+
+fn set_showcase_ship_scale(rig: &mut SceneRig, scale: Vec3) {
+    let Some(id) = rig.ship_id else {
+        return;
+    };
+    let Some(entity) = rig.scene.get_entity_mut(id) else {
+        return;
+    };
+    let Some(transform) = entity.transform_mut() else {
+        return;
+    };
+    transform.set_scale(scale);
+}
+
+fn stand_down_server_world(world_view: &mut Option<ServerWorldView>, rig: &mut SceneRig) {
+    if let Some(view) = world_view.as_mut() {
+        view.reset();
+        view.sync(&mut rig.scene);
+    }
+    set_showcase_ship_scale(rig, Vec3::splat(rig.ship_base_scale));
+    set_water_wake_radius(rig, 0.0);
+}
+
+fn place_camera_at_anchor(
+    controller: &mut CameraController,
+    anchor: Vec3,
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Vec3 {
+    let position = anchor + ANCHOR_CAMERA_OFFSET;
+    *controller.camera_mut() = Box::new(mirror_camera(position, yaw, pitch, aspect));
+    position
+}
+
+/// Register production render passes and explicit graph dependency edges.
+///
+/// Bug #103/#255/#851/#852/#854/#799: main owns pass registration; this helper keeps
+/// the wiring explicit and centralized. Real GPU-backed shadow/cluster passes are
+/// used when creation succeeds; other passes are registered as explicit defaults/stubs
+/// so graph ordering/resource contracts are visible without faking rendering.
+fn register_render_passes(
+    renderer: &mut Renderer,
+    rig: &SceneRig,
+    format: rhi::Format,
+    ui_model: &Arc<Mutex<UiModel>>,
+) -> (
+    Option<rfs_client::render::passes::shadow::SharedState>,
+    Option<rfs_client::render::passes::cluster::SharedState>,
+    bool,
+) {
+    let mut shadow_state_handle = None;
+    let mut cluster_state_handle = None;
+    let mut bloom_gpu_active = false;
+
+    let shadow_items = GeometryPass::items_for_scene(&rig.scene).items;
+    match ShadowPass::create(
+        renderer.device(),
+        shadow_items,
+        rfs_client::render::passes::shadow::ShadowConfig::default(),
+        SHADOW_SHADER,
+    ) {
+        Ok((shadow_pass, shadow_state)) => {
+            shadow_state_handle = Some(shadow_state);
+            renderer
+                .render_graph_mut()
+                .add_pass(RenderPassNode::new("shadow", Box::new(shadow_pass)));
+        }
+        Err(e) => {
+            eprintln!("[main] shadow pass unavailable, using default stub: {e}");
+            renderer
+                .render_graph_mut()
+                .add_pass(RenderPassNode::new("shadow", Box::new(ShadowPass::new())));
+        }
+    }
+
+    match ClusterPass::create(
+        renderer.device(),
+        rfs_client::render::passes::cluster::ClusterConfig::default(),
+        CLUSTER_SHADER,
+    ) {
+        Ok((cluster_pass, cluster_state)) => {
+            cluster_state_handle = Some(cluster_state);
+            renderer
+                .render_graph_mut()
+                .add_pass(RenderPassNode::new("cluster", Box::new(cluster_pass)));
+        }
+        Err(e) => {
+            eprintln!("[main] cluster pass unavailable, using default stub: {e}");
+            renderer
+                .render_graph_mut()
+                .add_pass(RenderPassNode::new("cluster", Box::new(ClusterPass::new())));
+        }
+    }
+
+    // Forward/water/transparent render to swapchain targets and would conflict with the
+    // active geometry presentation path until that path is migrated. Registered as
+    // explicit defaults for graph visibility and dependency wiring; see residuals.
+    renderer
+        .render_graph_mut()
+        .add_pass(RenderPassNode::new("forward", Box::new(ForwardPass::new())));
+    renderer
+        .render_graph_mut()
+        .add_pass(RenderPassNode::new("water", Box::new(WaterPass::default())));
+    renderer.render_graph_mut().add_pass(RenderPassNode::new(
+        "transparent",
+        Box::new(TransparentPass::new(Default::default())),
+    ));
+    // Mirror renders to its own offscreen target but requires reflection/refraction
+    // and internal pass state wiring; default keeps dependency/order visible.
+    renderer
+        .render_graph_mut()
+        .add_pass(RenderPassNode::new("mirror", Box::new(MirrorPass::new())));
+    // Particles/particle_composite need a particle system and composition wiring.
+    renderer.render_graph_mut().add_pass(RenderPassNode::new(
+        "particles",
+        Box::new(ParticlePass::new()),
+    ));
+    renderer.render_graph_mut().add_pass(RenderPassNode::new(
+        "particles_composite",
+        Box::new(ParticleCompositePass::new()),
+    ));
+    // Bug #852: minimal real bloom slice wired into graph. Single-pass
+    // threshold + small kernel blur + additive composite (bloom.spv). Not a
+    // full bloom chain: no separable/mip blur, no HDR tuning/validation.
+    let bloom_pass: Box<dyn rfs_client::render::graph::node::RenderPass> =
+        match PostProcessBloomPass::create(
+            renderer.device(),
+            rfs_client::rhi::Format::RGBA8_UNORM,
+            BLOOM_SHADER,
+        ) {
+            Ok((pass, _state)) => {
+                bloom_gpu_active = true;
+                Box::new(pass)
+            }
+            Err(e) => {
+                eprintln!("[main] postprocess_bloom GPU bloom unavailable, using stub: {e}");
+                Box::new(PostProcessBloomPass::new())
+            }
+        };
+    renderer
+        .render_graph_mut()
+        .add_pass(RenderPassNode::new("postprocess_bloom", bloom_pass));
+
+    // Explicit dependency edges (#851/#854). Passes may already declare some; add_dependency
+    // deduplicates. Unknown passes/resources are ignored safely by the graph.
+    let graph = renderer.render_graph_mut();
+    graph.add_dependency(
+        "geometry",
+        "cluster",
+        "clusters",
+        rfs_client::render::graph::ResourceUsage::Storage,
+    );
+    graph.add_dependency(
+        "forward",
+        "shadow",
+        "shadow_map",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+    graph.add_dependency(
+        "mirror",
+        "shadow",
+        "shadow_map",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+    graph.add_dependency(
+        "forward",
+        "cluster",
+        "clusters",
+        rfs_client::render::graph::ResourceUsage::Storage,
+    );
+    graph.add_dependency(
+        "water",
+        "forward",
+        "shared_depth",
+        rfs_client::render::graph::ResourceUsage::DepthStencil,
+    );
+    graph.add_dependency(
+        "transparent",
+        "forward",
+        "shared_depth",
+        rfs_client::render::graph::ResourceUsage::DepthStencil,
+    );
+    graph.add_dependency(
+        "transparent",
+        "water",
+        "water",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+    graph.add_dependency(
+        "particles_composite",
+        "particles",
+        "particles",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+    graph.add_dependency(
+        "postprocess_bloom",
+        "geometry",
+        "swapchain",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+
+    // UI pass: preserve pass-declared deps/outputs through RenderPassNode::new.
+    let ui_pass = UIPass::new(UIConfig {
+        debug_marker: false,
+        ..Default::default()
+    })
+    .with_model(ui_model.clone());
+    renderer
+        .render_graph_mut()
+        .add_pass(RenderPassNode::new("ui", Box::new(ui_pass)));
+
+    // UI should run after scene/postprocess producers when present.
+    let graph = renderer.render_graph_mut();
+    graph.add_dependency(
+        "ui",
+        "postprocess_bloom",
+        "postprocess_bloom",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+    graph.add_dependency(
+        "ui",
+        "transparent",
+        "final",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+    graph.add_dependency(
+        "ui",
+        "water",
+        "water",
+        rfs_client::render::graph::ResourceUsage::Sampled,
+    );
+
+    let _ = format; // format used by geometry pass creation in caller
+    (shadow_state_handle, cluster_state_handle, bloom_gpu_active)
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("main loop failed: {e}");
@@ -236,11 +495,9 @@ fn run() -> RhiResult<()> {
     let (hwnd, hinstance) = match window_handle.as_raw() {
         winit::raw_window_handle::RawWindowHandle::Win32(win32) => (
             win32.hwnd.get() as u64,
-            win32.hinstance
-                .map(|h| h.get() as u64)
-                .ok_or_else(|| {
-                    RhiError::BackendError("Win32 window handle carries no HINSTANCE".into())
-                })?,
+            win32.hinstance.map(|h| h.get() as u64).ok_or_else(|| {
+                RhiError::BackendError("Win32 window handle carries no HINSTANCE".into())
+            })?,
         ),
         other => {
             return Err(RhiError::BackendError(format!(
@@ -359,41 +616,185 @@ fn run() -> RhiResult<()> {
         built.skipped.len()
     );
 
-    let (pass, state) = GeometryPass::create_with_water_pipeline(
+    // Production default: compose scene_color offscreen and blit to swapchain via
+    // PresentSceneColorPass. This makes the graph's scene_color/scene_depth contract
+    // real in the default path. Set RFS_LEGACY_GEOMETRY_PRESENT=1 (or
+    // RFS_COMPOSE_SCENE_COLOR=0) to force the legacy geometry->swapchain path for
+    // debugging/regression isolation.
+    let legacy_geometry_present = std::env::var_os("RFS_LEGACY_GEOMETRY_PRESENT").is_some()
+        || matches!(
+            std::env::var("RFS_COMPOSE_SCENE_COLOR").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        );
+    let compose_scene_color_requested = !legacy_geometry_present;
+    let present_scene_color = if compose_scene_color_requested {
+        match PresentSceneColorPass::create(renderer.device(), format, COMPOSITE_SHADER) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                eprintln!(
+                    "[main] present_scene_color failed, falling back to legacy geometry->swapchain: {e}"
+                );
+                None
+            }
+        }
+    } else {
+        println!("[main] RFS_LEGACY_GEOMETRY_PRESENT: using legacy geometry->swapchain path");
+        None
+    };
+    let compose_scene_color_active = present_scene_color.is_some();
+
+    let geometry_render_pass = if compose_scene_color_active {
+        // Composed mode: geometry renders into scene_color (offscreen graph resource).
+        // Final layout must be ShaderReadOnlyOptimal so present_scene_color can sample it.
+        renderer
+            .device()
+            .create_gpu_render_pass(&rhi::RenderPassDesc {
+                attachments: vec![
+                    rhi::AttachmentDescription {
+                        format,
+                        samples: rhi::SampleCount::X1,
+                        load_op: rhi::LoadOp::Clear,
+                        store_op: rhi::StoreOp::Store,
+                        stencil_load_op: rhi::LoadOp::DontCare,
+                        stencil_store_op: rhi::StoreOp::DontCare,
+                        initial_layout: rhi::TextureLayout::Undefined,
+                        final_layout: rhi::TextureLayout::ShaderReadOnlyOptimal,
+                    },
+                    rhi::AttachmentDescription {
+                        format: GeometryPass::DEPTH_FORMAT,
+                        samples: rhi::SampleCount::X1,
+                        load_op: rhi::LoadOp::Clear,
+                        store_op: rhi::StoreOp::DontCare,
+                        stencil_load_op: rhi::LoadOp::DontCare,
+                        stencil_store_op: rhi::StoreOp::DontCare,
+                        initial_layout: rhi::TextureLayout::Undefined,
+                        final_layout: rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                    },
+                ],
+                subpasses: vec![rhi::SubpassDescription {
+                    pipeline_bind_point: rhi::PipelineBindPoint::Graphics,
+                    color_attachments: vec![rhi::AttachmentReference {
+                        attachment: 0,
+                        layout: rhi::TextureLayout::ColorAttachmentOptimal,
+                    }],
+                    depth_stencil_attachment: Some(rhi::AttachmentReference {
+                        attachment: 1,
+                        layout: rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                    }),
+                    ..Default::default()
+                }],
+                dependencies: vec![rhi::SubpassDependency {
+                    src_subpass: 0,
+                    dst_subpass: rhi::SubpassDependency::EXTERNAL,
+                    src_stage_mask: rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT,
+                    dst_stage_mask: rhi::PipelineStage::FRAGMENT_SHADER,
+                    src_access_mask: rhi::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    dst_access_mask: rhi::AccessFlags::SHADER_READ,
+                    dependency_flags: rhi::DependencyFlags::empty(),
+                }],
+            })?
+    } else {
+        renderer
+            .device()
+            .presentation_render_pass_with_depth(format, GeometryPass::DEPTH_FORMAT)?
+    };
+
+    let (pass, geometry_state) = GeometryPass::create_with_render_pass_water_and_sky(
         renderer.device(),
         built.items,
-        format,
+        geometry_render_pass,
         SHADER,
         WATER_SHADER,
         SKY_SHADER,
     )?;
-    renderer.render_graph_mut().add_pass(RenderPassNode {
-        name: "geometry".into(),
-        pass: Box::new(pass),
-        dependencies: Vec::new(),
-        outputs: vec!["swapchain".into()],
-        enabled: true,
-        execution_order: 0,
-    });
 
-    // The UI is an overlay on the image the geometry pass produced. Its own
-    // dependencies name passes this slice does not have; the graph ignores
-    // unknown names, and node order keeps the overlay after the scene.
-    let ui_pass = UIPass::new(UIConfig {
-        // The green corner marker is a diagnostic for "does any pixel reach
-        // the screen"; the menu itself answers that now.
-        debug_marker: false,
-        ..Default::default()
-    })
-    .with_model(ui_model.clone());
-    renderer.render_graph_mut().add_pass(RenderPassNode {
-        name: "ui".into(),
-        pass: Box::new(ui_pass),
-        dependencies: Vec::new(),
-        outputs: vec!["swapchain".into()],
-        enabled: true,
-        execution_order: 0,
-    });
+    let mut geometry_node = RenderPassNode::new("geometry", Box::new(pass));
+    geometry_node.outputs = vec![if compose_scene_color_active {
+        "scene_color".into()
+    } else {
+        "swapchain".into()
+    }];
+    renderer.render_graph_mut().add_pass(geometry_node);
+
+    // Bug #103/#255/#682/#799/#851/#852/#854: register production graph passes with
+    // explicit dependency edges and real GPU-backed shadow/cluster where possible.
+    let (shadow_state_handle, cluster_state_handle, bloom_gpu_active) =
+        register_render_passes(&mut renderer, &rig, format, &ui_model);
+
+    if let Some((present_pass, present_state)) = present_scene_color {
+        GeometryPass::set_offscreen_targets(
+            &geometry_state,
+            Some("scene_color".to_string()),
+            Some("scene_depth".to_string()),
+        );
+        if let Some(geometry_node) = renderer.render_graph_mut().get_pass_mut("geometry") {
+            geometry_node.outputs = vec!["scene_color".into(), "scene_depth".into()];
+        }
+        // Bug #852: when bloom GPU pass is active in composed mode, present should
+        // sample bloom output so the minimal bloom slice is visible. Fallback to
+        // scene_color remains in PresentSceneColorPass for robustness.
+        if bloom_gpu_active {
+            if let Ok(mut st) = present_state.lock() {
+                st.source_resource = "postprocess_bloom".to_string();
+            }
+        }
+        renderer.render_graph_mut().add_pass(RenderPassNode::new(
+            "present_scene_color",
+            Box::new(present_pass),
+        ));
+        let graph = renderer.render_graph_mut();
+        // Remove stale geometry->swapchain dependency from scaffold bloom pass;
+        // in composed mode bloom should follow scene_color.
+        if let Some(bloom_node) = graph.get_pass_mut("postprocess_bloom") {
+            bloom_node.dependencies.retain(|d| {
+                !(d.pass_name == "geometry"
+                    && d.resource_name == "swapchain"
+                    && d.usage == rfs_client::render::graph::ResourceUsage::Sampled)
+            });
+        }
+        graph.add_dependency(
+            "postprocess_bloom",
+            "geometry",
+            "scene_color",
+            rfs_client::render::graph::ResourceUsage::Sampled,
+        );
+        if bloom_gpu_active {
+            graph.add_dependency(
+                "present_scene_color",
+                "postprocess_bloom",
+                "postprocess_bloom",
+                rfs_client::render::graph::ResourceUsage::Sampled,
+            );
+        } else {
+            graph.add_dependency(
+                "present_scene_color",
+                "geometry",
+                "scene_color",
+                rfs_client::render::graph::ResourceUsage::Sampled,
+            );
+        }
+        // UI overlays after present_scene_color has written the swapchain.
+        // Remove stale UI dependency on postprocess_bloom/sampled swapchain-producer
+        // ordering that assumes geometry wrote swapchain directly; keep UI after
+        // present_scene_color for the actual swapchain color attachment.
+        if let Some(ui_node) = graph.get_pass_mut("ui") {
+            ui_node.dependencies.retain(|d| {
+                !(d.pass_name == "postprocess_bloom"
+                    && d.resource_name == "postprocess_bloom"
+                    && d.usage == rfs_client::render::graph::ResourceUsage::Sampled)
+            });
+        }
+        graph.add_dependency(
+            "ui",
+            "present_scene_color",
+            "swapchain",
+            rfs_client::render::graph::ResourceUsage::ColorAttachment,
+        );
+        println!(
+            "[main] composed production path: geometry->scene_color/scene_depth, present_scene_color->swapchain, ui overlay (set RFS_LEGACY_GEOMETRY_PRESENT=1 for legacy)"
+        );
+    }
+
     // A graph that was never initialized records nothing and submits empty
     // frames; initialize makes that failure impossible, as the examples do.
     renderer.initialize(&mut rig.scene);
@@ -412,9 +813,24 @@ fn run() -> RhiResult<()> {
 
     // ------------------------------------------------------ the diagnostics
     let frame_limit = env_u32("RFS_FRAME_LIMIT");
+    let dump_scene_color_path = std::env::var("RFS_DUMP_SCENE_COLOR").ok();
+    let dump_presented_path = std::env::var("RFS_DUMP_PRESENTED").ok();
+    let dump_frame = env_u32("RFS_DUMP_FRAME").unwrap_or_else(|| frame_limit.unwrap_or(1));
+    if let Some(path) = &dump_scene_color_path {
+        println!("[main] dump scene_color to {path} at frame {dump_frame}");
+    }
+    if let Some(path) = &dump_presented_path {
+        println!("[main] dump presented to {path} at frame {dump_frame}");
+    }
     // Diagnostics hook for scripted captures: ignore camera input so a
     // screenshot always shows the start pose, whatever keys the desktop is
     // sending. Menu navigation still works; only the in-game camera is pinned.
+    //
+    // Invariant (BUG #799 / net_world pool): parked server-world pool slots sit at
+    // origin with zero scale and must survive the build-time frustum cull in
+    // `items_for_scene`. The deterministic start pose (`camera_start`, looking at
+    // origin) keeps that pool inside the first item build; changing it without
+    // preserving this contract can silently drop all server-world rendering.
     let camera_lock = std::env::var_os("RFS_CAMERA_LOCK").is_some();
     if camera_lock {
         println!("[main] camera locked to the start pose");
@@ -461,8 +877,8 @@ fn run() -> RhiResult<()> {
     let mut net_bridge: Option<NetBridge> = None;
     let mut last_input_tick: u32 = 0;
     // Bug №783: the forward value last put on the wire, so a change is visible
-    // where the packet is built. NaN until the first packet.
-    let mut last_sent_forward = f32::NAN;
+    // where the packet is built. Sentinel until the first packet.
+    let mut last_sent_forward: f32 = -999.0;
     // The shader clock. It advances with the same clamped `dt` as the waves,
     // so the ripple pattern and the mesh never disagree about how much time
     // has passed.
@@ -479,17 +895,16 @@ fn run() -> RhiResult<()> {
     // keeping the state the player has moved to. The controller has no
     // aspect setter: the camera is boxed and `PerspectiveCamera` carries the
     // aspect only at construction.
-    let rebuild_controller_camera =
-        |controller: &mut CameraController, width: u32, height: u32| {
-            let aspect = width as f32 / height.max(1) as f32;
-            let camera = controller.camera().position();
-            *controller.camera_mut() = Box::new(mirror_camera(
-                camera,
-                controller.yaw,
-                controller.pitch,
-                aspect,
-            ));
-        };
+    let rebuild_controller_camera = |controller: &mut CameraController, width: u32, height: u32| {
+        let aspect = width as f32 / height.max(1) as f32;
+        let camera = controller.camera().position();
+        *controller.camera_mut() = Box::new(mirror_camera(
+            camera,
+            controller.yaw,
+            controller.pitch,
+            aspect,
+        ));
+    };
 
     // ---------------------------------------------------------- the loop
     event_loop
@@ -629,6 +1044,15 @@ fn run() -> RhiResult<()> {
                     // Rebuilt lazily on the next frame: the swapchain cannot
                     // be recreated from inside the resize event reliably.
                     winit::event::WindowEvent::Resized(size) => {
+                        if std::env::var_os("RFS_SWAPCHAIN_DEBUG").is_some() {
+                            eprintln!(
+                                "[main] window resized event: raw={}x{} clamped={}x{}",
+                                size.width,
+                                size.height,
+                                size.width.max(1),
+                                size.height.max(1)
+                            );
+                        }
                         rebuild_controller_camera(&mut controller, size.width, size.height);
                         menu_screen.set_screen_size(size.width as f32, size.height as f32);
                         renderer.resize(size.width.max(1), size.height.max(1));
@@ -637,6 +1061,15 @@ fn run() -> RhiResult<()> {
                     // winit delivers that separately from `Resized`.
                     winit::event::WindowEvent::ScaleFactorChanged { .. } => {
                         let size = window.inner_size();
+                        if std::env::var_os("RFS_SWAPCHAIN_DEBUG").is_some() {
+                            eprintln!(
+                                "[main] scale-factor-changed resize: raw={}x{} clamped={}x{}",
+                                size.width,
+                                size.height,
+                                size.width.max(1),
+                                size.height.max(1)
+                            );
+                        }
                         rebuild_controller_camera(&mut controller, size.width, size.height);
                         menu_screen.set_screen_size(size.width as f32, size.height as f32);
                         renderer.resize(size.width.max(1), size.height.max(1));
@@ -694,7 +1127,7 @@ fn run() -> RhiResult<()> {
                         // a server-scale wake collar, and the camera moves
                         // to our hull. (`connect_succeeded` only acts from
                         // Connecting.)
-                        if bridge.is_connected() {
+                        if !retire_bridge && bridge.is_connected() {
                             if let Some(state) = bridge.take_latest_state() {
                                 // Our identity on the wire: the server
                                 // echoes the ConnectAccept id in every
@@ -742,13 +1175,13 @@ fn run() -> RhiResult<()> {
                                         if let Some(anchor) =
                                             world_view.as_ref().and_then(|view| view.anchor())
                                         {
-                                            let position = anchor + ANCHOR_CAMERA_OFFSET;
-                                            *controller.camera_mut() = Box::new(mirror_camera(
-                                                position,
+                                            let position = place_camera_at_anchor(
+                                                &mut controller,
+                                                anchor,
                                                 0.0,
                                                 ANCHOR_CAMERA_PITCH,
                                                 aspect,
-                                            ));
+                                            );
                                             controller.yaw = 0.0;
                                             controller.pitch = ANCHOR_CAMERA_PITCH;
                                             camera_intro_done = true;
@@ -768,43 +1201,27 @@ fn run() -> RhiResult<()> {
                                         // a position that follows the hull.
                                         // (`RFS_CAMERA_LOCK` zeroes the angles
                                         // every frame on its own.)
-                                        let position = anchor + ANCHOR_CAMERA_OFFSET;
-                                        *controller.camera_mut() = Box::new(mirror_camera(
-                                            position,
-                                            controller.yaw,
-                                            controller.pitch,
+                                        let yaw = controller.yaw;
+                                        let pitch = controller.pitch;
+                                        place_camera_at_anchor(
+                                            &mut controller,
+                                            anchor,
+                                            yaw,
+                                            pitch,
                                             aspect,
-                                        ));
+                                        );
                                     }
                                     // The showcase ship stands down: the
                                     // server's hulls own the picture now.
                                     // Buoyancy owns position and rotation,
                                     // so collapsing the scale is the whole
                                     // hide; the base scale restores it.
-                                    if let Some(id) = ship_id {
-                                        if let Some(entity) = rig.scene.get_entity_mut(id) {
-                                            if let Some(transform) = entity.transform_mut() {
-                                                transform.set_scale(Vec3::ZERO);
-                                            }
-                                        }
-                                    }
+                                    set_showcase_ship_scale(&mut rig, Vec3::ZERO);
                                     // A hull at server scale churns a wider
                                     // collar than the showcase model. The
                                     // water shader reads the radius from the
                                     // material's wake uniform.
-                                    if let Some(water_id) = rig.water_id {
-                                        if let Some(entity) = rig.scene.get_entity_mut(water_id) {
-                                            if let Some(component) =
-                                                entity.get_component_mut::<MaterialComponent>()
-                                            {
-                                                if let Some(water) =
-                                                    component.water_material.as_mut()
-                                                {
-                                                    water.set_wake_radius(SERVER_WAKE_RADIUS);
-                                                }
-                                            }
-                                        }
-                                    }
+                                    set_water_wake_radius(&mut rig, SERVER_WAKE_RADIUS);
                                 }
                             }
                         }
@@ -823,28 +1240,7 @@ fn run() -> RhiResult<()> {
                     // along), and the wake collar returns to the showcase
                     // hull's own.
                     if world_taken_over && net_bridge.is_none() {
-                        if let Some(view) = world_view.as_mut() {
-                            view.reset();
-                            view.sync(&mut rig.scene);
-                        }
-                        if let Some(id) = ship_id {
-                            if let Some(entity) = rig.scene.get_entity_mut(id) {
-                                if let Some(transform) = entity.transform_mut() {
-                                    transform.set_scale(Vec3::splat(rig.ship_base_scale));
-                                }
-                            }
-                        }
-                        if let Some(water_id) = rig.water_id {
-                            if let Some(entity) = rig.scene.get_entity_mut(water_id) {
-                                if let Some(component) =
-                                    entity.get_component_mut::<MaterialComponent>()
-                                {
-                                    if let Some(water) = component.water_material.as_mut() {
-                                        water.set_wake_radius(0.0);
-                                    }
-                                }
-                            }
-                        }
+                        stand_down_server_world(&mut world_view, &mut rig);
                         world_taken_over = false;
                         camera_intro_done = false;
                         println!("[main] server world stood down: the showcase scene is back");
@@ -862,6 +1258,7 @@ fn run() -> RhiResult<()> {
                         }
                     }
 
+                    let frame_no = frames_done + 1;
                     // A minimised window has no swapchain: skip until restored.
                     let extent = renderer.presentation_extent();
                     if extent.width != 0 && extent.height != 0 {
@@ -1040,7 +1437,7 @@ fn run() -> RhiResult<()> {
                                 }
                             }
                         }
-                        let moved = GeometryPass::update_models(&state, &rig.scene);
+                        let moved = GeometryPass::update_models(&geometry_state, &rig.scene);
                         debug_assert!(
                             moved > 0,
                             "the scene's transforms did not reach the pass"
@@ -1051,6 +1448,42 @@ fn run() -> RhiResult<()> {
                         // aspect: one source of pixels-are-not-stretched.
                         let view = controller.camera().view_matrix();
                         let projection = controller.camera().projection_matrix();
+                        // Bug #802/#851/#854: feed per-frame inputs to graph-wired passes.
+                        // Cluster gets scene lights + camera uniforms; shadow gets model/light updates.
+                        let near_plane = 0.1f32;
+                        let far_plane = 1000.0f32;
+                        if let Some(cluster_state) = cluster_state_handle.as_ref() {
+                            let light_count = ClusterPass::lights_from_scene(&rig.scene).len() as u32;
+                            ClusterPass::update_uniforms(
+                                cluster_state,
+                                renderer.device(),
+                                view,
+                                projection,
+                                light_count,
+                                near_plane,
+                                far_plane,
+                                extent.width.max(1),
+                                extent.height.max(1),
+                            );
+                            let _ = ClusterPass::update_lights_from_scene(
+                                cluster_state,
+                                renderer.device(),
+                                &rig.scene,
+                            );
+                        }
+                        if let Some(shadow_state) = shadow_state_handle.as_ref() {
+                            ShadowPass::update_models(shadow_state, renderer.device(), &rig.scene);
+                            let light_dir = Vec3::new(-0.3, -1.0, -0.2).normalize();
+                            let target = controller.camera().position();
+                            let light_pos = target - light_dir * 200.0;
+                            let light_view = Mat4::look_at_rh(light_pos, target, Vec3::Y);
+                            let light_proj = Mat4::orthographic_rh(-120.0, 120.0, -120.0, 120.0, 1.0, 500.0);
+                            let _ = ShadowPass::update_light(
+                                shadow_state,
+                                renderer.device(),
+                                &[light_proj * light_view],
+                            );
+                        }
                         // The wake's focus point: the showcase hull's
                         // waterline normally, our server hull's drawn
                         // position once the connection owns the picture.
@@ -1074,7 +1507,7 @@ fn run() -> RhiResult<()> {
                                 .and_then(|component| component.get_water());
                             let waves = rig.ocean.as_ref().map(|ocean| ocean.ocean().waves());
                             GeometryPass::update_uniforms_with_water(
-                                &state,
+                                &geometry_state,
                                 renderer.device(),
                                 view,
                                 projection,
@@ -1084,6 +1517,13 @@ fn run() -> RhiResult<()> {
                                 Some(wake_focus),
                             )
                         };
+                        if frame_no == dump_frame {
+                            renderer.set_debug_dumps(
+                                dump_scene_color_path.as_ref().map(std::path::PathBuf::from),
+                                dump_presented_path.as_ref().map(std::path::PathBuf::from),
+                                Some(frame_no),
+                            );
+                        }
                         if uniforms_ok {
                             renderer.render_frame(&mut rig.scene);
                         } else {
@@ -1092,12 +1532,7 @@ fn run() -> RhiResult<()> {
                             );
                         }
                     }
-
-                    let frame_no = {
-                        let n = frames_done;
-                        frames_done = n + 1;
-                        n
-                    };
+                    frames_done = frame_no;
                     // Autoplay: press Play once, a few frames in, when the
                     // first frame has certainly been drawn and the menu is
                     // settled. The same `handle` -> `apply_menu_command`

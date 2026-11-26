@@ -4,6 +4,15 @@
 //! ever consumed, so the whole RHI command path was decorative. This module is
 //! the consumer. It replays a recorded list into a `vk::CommandBuffer`.
 //!
+//! #248 status (precise): RHI `CommandPool`/`CommandBuffer` remain logical,
+//! CPU-side overlays with no native Vulkan handle association in the public RHI
+//! API. The Vulkan backend owns a device-lifetime `vk::CommandPool` and a fixed
+//! set of per-frame `vk::CommandBuffer`s, and this module replays logical
+//! `Command` lists into those backend-owned buffers at submit time. Internally,
+//! backend lifetime tracking now records each native command buffer's owning pool
+//! handle (`TrackedObject.pool`) for association/diagnostics. Full 1:1 logical-to-
+//! native command object association still requires a public RHI/API design change.
+//!
 //! Deliberately narrow: it covers the commands a frame needs. Anything else is
 //! reported as unsupported rather than skipped, because a silently dropped
 //! command draws a wrong picture and looks like a driver bug.
@@ -44,43 +53,47 @@ pub fn record(
 }
 
 fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
+    // Bug №229: cheap bounds/parameter validation before recording to Vulkan.
+    command.validate()?;
     let device = t.device;
     let cb = t.cb;
     unsafe {
         match command {
             Command::BeginRenderPass(info) => {
                 let Some(rp) = info.render_pass.backend() else {
-                    return Err(RhiError::BackendError("render pass has no GPU backing".into()));
+                    return Err(RhiError::BackendError(
+                        "render pass has no GPU backing".into(),
+                    ));
                 };
                 let Some(fb) = info.framebuffer.backend() else {
-                    return Err(RhiError::BackendError("framebuffer has no GPU backing".into()));
+                    return Err(RhiError::BackendError(
+                        "framebuffer has no GPU backing".into(),
+                    ));
                 };
-                let clears: Vec<ash::vk::ClearValue> = info
-                    .clear_values
-                    .iter()
-                    .map(clear_value)
-                    .collect();
+                let clears: Vec<ash::vk::ClearValue> =
+                    info.clear_values.iter().map(clear_value).collect();
                 let width = info.framebuffer.desc().width.max(1);
                 let height = info.framebuffer.desc().height.max(1);
                 // The recorded render area is honoured only when it was set;
                 // a default Rect2D is all zeroes, which Vulkan would reject.
-                let area = if info.render_area.extent.width == 0 || info.render_area.extent.height == 0 {
-                    ash::vk::Rect2D {
-                        offset: ash::vk::Offset2D { x: 0, y: 0 },
-                        extent: ash::vk::Extent2D { width, height },
-                    }
-                } else {
-                    ash::vk::Rect2D {
-                        offset: ash::vk::Offset2D {
-                            x: info.render_area.offset.x,
-                            y: info.render_area.offset.y,
-                        },
-                        extent: ash::vk::Extent2D {
-                            width: info.render_area.extent.width,
-                            height: info.render_area.extent.height,
-                        },
-                    }
-                };
+                let area =
+                    if info.render_area.extent.width == 0 || info.render_area.extent.height == 0 {
+                        ash::vk::Rect2D {
+                            offset: ash::vk::Offset2D { x: 0, y: 0 },
+                            extent: ash::vk::Extent2D { width, height },
+                        }
+                    } else {
+                        ash::vk::Rect2D {
+                            offset: ash::vk::Offset2D {
+                                x: info.render_area.offset.x,
+                                y: info.render_area.offset.y,
+                            },
+                            extent: ash::vk::Extent2D {
+                                width: info.render_area.extent.width,
+                                height: info.render_area.extent.height,
+                            },
+                        }
+                    };
                 let begin = ash::vk::RenderPassBeginInfo {
                     render_pass: ash::vk::RenderPass::from_raw(rp.handle),
                     framebuffer: ash::vk::Framebuffer::from_raw(fb.handle),
@@ -98,12 +111,20 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
 
             Command::BindGraphicsPipeline(pipeline) => {
                 let handle = Translated::handle("graphics pipeline", pipeline.backend())?;
-                device.cmd_bind_pipeline(cb, ash::vk::PipelineBindPoint::GRAPHICS, ash::vk::Pipeline::from_raw(handle));
+                device.cmd_bind_pipeline(
+                    cb,
+                    ash::vk::PipelineBindPoint::GRAPHICS,
+                    ash::vk::Pipeline::from_raw(handle),
+                );
             }
 
             Command::BindComputePipeline(pipeline) => {
                 let handle = Translated::handle("compute pipeline", pipeline.backend())?;
-                device.cmd_bind_pipeline(cb, ash::vk::PipelineBindPoint::COMPUTE, ash::vk::Pipeline::from_raw(handle));
+                device.cmd_bind_pipeline(
+                    cb,
+                    ash::vk::PipelineBindPoint::COMPUTE,
+                    ash::vk::Pipeline::from_raw(handle),
+                );
             }
 
             Command::SetViewport(vp) => {
@@ -120,7 +141,10 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
 
             Command::SetScissor(sc) => {
                 let rect = ash::vk::Rect2D {
-                    offset: ash::vk::Offset2D { x: sc.offset.x, y: sc.offset.y },
+                    offset: ash::vk::Offset2D {
+                        x: sc.offset.x,
+                        y: sc.offset.y,
+                    },
                     extent: ash::vk::Extent2D {
                         width: sc.extent.width,
                         height: sc.extent.height,
@@ -129,7 +153,11 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 device.cmd_set_scissor(cb, 0, &[rect]);
             }
 
-            Command::BindDescriptorSets { pipeline, first_set, sets } => {
+            Command::BindDescriptorSets {
+                pipeline,
+                first_set,
+                sets,
+            } => {
                 let mut raw = Vec::with_capacity(sets.len());
                 for set in sets {
                     raw.push(ash::vk::DescriptorSet::from_raw(Translated::handle(
@@ -162,7 +190,11 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 );
             }
 
-            Command::BindComputeDescriptorSets { pipeline, first_set, sets } => {
+            Command::BindComputeDescriptorSets {
+                pipeline,
+                first_set,
+                sets,
+            } => {
                 let mut raw = Vec::with_capacity(sets.len());
                 for set in sets {
                     raw.push(ash::vk::DescriptorSet::from_raw(Translated::handle(
@@ -196,7 +228,10 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 );
             }
 
-            Command::BindVertexBuffers { first_binding, buffers } => {
+            Command::BindVertexBuffers {
+                first_binding,
+                buffers,
+            } => {
                 if buffers.is_empty() {
                     return Ok(());
                 }
@@ -212,7 +247,11 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 device.cmd_bind_vertex_buffers(cb, *first_binding, &raw, &offsets);
             }
 
-            Command::BindIndexBuffer { buffer, offset, index_type } => {
+            Command::BindIndexBuffer {
+                buffer,
+                offset,
+                index_type,
+            } => {
                 let raw = ash::vk::Buffer::from_raw(Translated::handle(
                     "index buffer",
                     buffer.backend(),
@@ -220,8 +259,19 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 device.cmd_bind_index_buffer(cb, raw, *offset, convert::index_type(*index_type));
             }
 
-            Command::Draw { vertex_count, instance_count, first_vertex, first_instance } => {
-                device.cmd_draw(cb, *vertex_count, *instance_count, *first_vertex, *first_instance);
+            Command::Draw {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
+                device.cmd_draw(
+                    cb,
+                    *vertex_count,
+                    *instance_count,
+                    *first_vertex,
+                    *first_instance,
+                );
             }
 
             Command::DrawIndexed {
@@ -245,7 +295,11 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 device.cmd_dispatch(cb, *x, *y, *z);
             }
 
-            Command::ClearColor { texture, value, rects } => {
+            Command::ClearColor {
+                texture,
+                value,
+                rects,
+            } => {
                 // A clear needs the image itself, not a view of it: Vulkan's
                 // clear commands take a VkImage and a subresource range, and the
                 // rects are refused below rather than through a view. The view is
@@ -259,9 +313,9 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 let aspect = clear_aspect_for(texture.texture().desc().format);
                 let ranges = subresource_ranges(texture.mip_level_count(), aspect);
                 let raw = match value {
-                    crate::types::ClearValue::Color { r, g, b, a } => {
-                        ash::vk::ClearColorValue { float32: [*r, *g, *b, *a] }
-                    }
+                    crate::types::ClearValue::Color { r, g, b, a } => ash::vk::ClearColorValue {
+                        float32: [*r, *g, *b, *a],
+                    },
                     // A depth value reaching a colour clear is a caller mistake,
                     // and Vulkan has no sensible way to interpret it. Passing the
                     // clear through silently would write depth into colour, which
@@ -283,7 +337,12 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 );
             }
 
-            Command::ClearDepthStencil { texture, depth, stencil, rects } => {
+            Command::ClearDepthStencil {
+                texture,
+                depth,
+                stencil,
+                rects,
+            } => {
                 refuse_partial_clear("ClearDepthStencil", rects)?;
                 let image = ash::vk::Image::from_raw(Translated::handle(
                     "depth clear target",
@@ -344,22 +403,50 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 let is_1d = dst.desc().dimensions == crate::types::TextureDimensions::D1;
                 let raw: Vec<ash::vk::BufferImageCopy> = regions
                     .iter()
-                    .map(|r| ash::vk::BufferImageCopy {
-                        buffer_offset: r.buffer_offset,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: ash::vk::ImageSubresourceLayers {
-                            aspect_mask: ash::vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        },
-                        image_offset: ash::vk::Offset3D { x: 0, y: 0, z: 0 },
-                        image_extent: ash::vk::Extent3D {
-                            width: dst.desc().width,
-                            height: dst.desc().height,
-                            depth: dst.desc().depth.max(1),
-                        },
+                    .map(|r| {
+                        let extent = if r.image_extent.width == 0
+                            && r.image_extent.height == 0
+                            && r.image_extent.depth == 0
+                        {
+                            ash::vk::Extent3D {
+                                width: dst.desc().width,
+                                height: dst.desc().height,
+                                depth: dst.desc().depth.max(1),
+                            }
+                        } else {
+                            ash::vk::Extent3D {
+                                width: r.image_extent.width.max(1),
+                                height: r.image_extent.height.max(1),
+                                depth: r.image_extent.depth.max(1),
+                            }
+                        };
+                        let aspects = if r.image_subresource.aspects.is_empty() {
+                            clear_aspect_for(dst.desc().format)
+                        } else {
+                            convert::image_aspects(r.image_subresource.aspects)
+                        };
+                        let layer_count = if r.image_subresource.layer_count == 0 {
+                            1
+                        } else {
+                            r.image_subresource.layer_count
+                        };
+                        ash::vk::BufferImageCopy {
+                            buffer_offset: r.buffer_offset,
+                            buffer_row_length: r.buffer_row_length,
+                            buffer_image_height: r.buffer_image_height,
+                            image_subresource: ash::vk::ImageSubresourceLayers {
+                                aspect_mask: aspects,
+                                mip_level: r.image_subresource.mip_level,
+                                base_array_layer: r.image_subresource.base_array_layer,
+                                layer_count,
+                            },
+                            image_offset: ash::vk::Offset3D {
+                                x: r.image_offset.x,
+                                y: r.image_offset.y,
+                                z: r.image_offset.z,
+                            },
+                            image_extent: extent,
+                        }
                     })
                     .collect();
                 if is_1d {
@@ -371,16 +458,52 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                          the copy extent is still 2D"
                     );
                 }
-                // The barrier's aspect comes from the format like every other
-                // image barrier here; the copy itself declares COLOR because it
-                // was written for colour uploads, and a depth-format upload is a
-                // separate pre-existing mismatch this does not worsen.
-                transition_whole_image_to_transfer_dst(
-                    device,
-                    cb,
-                    image,
-                    clear_aspect_for(dst.desc().format),
-                );
+                // Bug #999: transition only affected subresource ranges.
+                // Whole-image UNDEFINED discards untouched mips/layers on partial uploads.
+                let mut seen: std::collections::HashSet<(
+                    u32,
+                    u32,
+                    u32,
+                    ash::vk::ImageAspectFlags,
+                )> = std::collections::HashSet::new();
+                for r in &raw {
+                    let key = (
+                        r.image_subresource.mip_level,
+                        r.image_subresource.base_array_layer,
+                        r.image_subresource.layer_count,
+                        r.image_subresource.aspect_mask,
+                    );
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let barriers = [ash::vk::ImageMemoryBarrier {
+                        src_access_mask: ash::vk::AccessFlags::MEMORY_READ
+                            | ash::vk::AccessFlags::MEMORY_WRITE,
+                        dst_access_mask: ash::vk::AccessFlags::TRANSFER_WRITE,
+                        old_layout: ash::vk::ImageLayout::UNDEFINED,
+                        new_layout: ash::vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        src_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
+                        dst_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
+                        image,
+                        subresource_range: ash::vk::ImageSubresourceRange {
+                            aspect_mask: r.image_subresource.aspect_mask,
+                            base_mip_level: r.image_subresource.mip_level,
+                            level_count: 1,
+                            base_array_layer: r.image_subresource.base_array_layer,
+                            layer_count: r.image_subresource.layer_count,
+                        },
+                        ..Default::default()
+                    }];
+                    device.cmd_pipeline_barrier(
+                        cb,
+                        ash::vk::PipelineStageFlags::ALL_COMMANDS,
+                        ash::vk::PipelineStageFlags::TRANSFER,
+                        ash::vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &barriers,
+                    );
+                }
                 device.cmd_copy_buffer_to_image(
                     cb,
                     src_raw,
@@ -390,13 +513,13 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 );
             }
 
-            Command::PipelineBarrier {
+            Command::PipelineBarrier(crate::sync::barrier::PipelineBarrier {
                 src_stage,
                 dst_stage,
                 memory_barriers,
                 buffer_barriers,
                 texture_barriers,
-            } => {
+            }) => {
                 let src = convert::pipeline_stage(*src_stage);
                 let dst = convert::pipeline_stage(*dst_stage);
                 let mut mem: Vec<ash::vk::MemoryBarrier> = memory_barriers
@@ -409,73 +532,90 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                     .collect();
                 let mut buf: Vec<ash::vk::BufferMemoryBarrier> = Vec::new();
                 for b in buffer_barriers {
+                    if b.is_ownership_transfer() {
+                        return Err(RhiError::NotSupported(format!(
+                            "buffer barrier ownership transfer (src_queue_family_index={}, dst_queue_family_index={}) requires release/acquire on respective queues; single-queue Vulkan recorder cannot emit it safely",
+                            b.src_queue_family_index, b.dst_queue_family_index
+                        )));
+                    }
                     buf.push(ash::vk::BufferMemoryBarrier {
                         src_access_mask: convert::access_flags(b.src_access),
                         dst_access_mask: convert::access_flags(b.dst_access),
-                        src_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
-                        dst_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
+                        src_queue_family_index: b.src_queue_family_index,
+                        dst_queue_family_index: b.dst_queue_family_index,
                         buffer: ash::vk::Buffer::from_raw(Translated::handle(
                             "barrier buffer",
                             b.buffer.backend(),
                         )?),
-                        // `VK_WHOLE_SIZE` rather than the barrier's own size: a
-                        // zero size means "the whole buffer", and a non-zero one
-                        // that disagrees with the caller's intent is not
-                        // something the RHI can second-guess here. The offset is
-                        // passed through because a partial range is a real use.
+                        // Bug #1010: respect explicit range when provided; 0 means whole buffer.
                         offset: b.offset,
-                        size: ash::vk::WHOLE_SIZE,
+                        size: if b.size == 0 {
+                            ash::vk::WHOLE_SIZE
+                        } else {
+                            b.size
+                        },
                         ..Default::default()
                     });
                 }
                 let mut tex: Vec<ash::vk::ImageMemoryBarrier> = Vec::new();
                 for b in texture_barriers {
+                    // Bug #229/#125: cheap validation, then resolve subresource range
+                    // against the actual texture format. Default COLOR on depth/stencil
+                    // formats is tolerated for compatibility; emit format-valid aspects.
+                    b.validate()?;
+                    if b.is_ownership_transfer() {
+                        return Err(RhiError::NotSupported(format!(
+                            "texture barrier ownership transfer (src_queue_family_index={}, dst_queue_family_index={}) requires release/acquire on respective queues; single-queue Vulkan recorder cannot emit it safely",
+                            b.src_queue_family_index, b.dst_queue_family_index
+                        )));
+                    }
                     let image = ash::vk::Image::from_raw(Translated::handle(
                         "barrier texture",
                         b.texture.backend(),
                     )?);
-                // The aspect mask must name exactly the aspects the image has, and
-                // the *format* is what decides that, not the usage. Bug №290: this
-                // used to always pass COLOR|DEPTH|STENCIL, which names aspects the
-                // image does not have — `VUID-VkImageMemoryBarrier-aspectMask`.
-                //
-                // Keying off the usage bit instead looks equivalent and is not: a
-                // texture created with `DEPTH_STENCIL_ATTACHMENT` and format
-                // `D32_SFLOAT` has depth only, so `DEPTH|STENCIL` is itself a
-                // violation —
-                // `VUID-VkImageMemoryBarrier-subresourceRange-09601`. That was
-                // caught by running this under the validator, not by reading it.
-                //
-                // Depth-only formats take DEPTH alone, dual-purpose ones take both,
-                // and anything with neither is a colour image.
-                let format = b.texture.desc().format;
-                let aspect_mask = match (format.is_depth(), format.is_stencil()) {
-                    (true, true) => {
-                        ash::vk::ImageAspectFlags::DEPTH | ash::vk::ImageAspectFlags::STENCIL
+                    let format = b.texture.desc().format;
+                    let format_aspects = match (format.is_depth(), format.is_stencil()) {
+                        (true, true) => {
+                            ash::vk::ImageAspectFlags::DEPTH | ash::vk::ImageAspectFlags::STENCIL
+                        }
+                        (true, false) => ash::vk::ImageAspectFlags::DEPTH,
+                        (false, true) => ash::vk::ImageAspectFlags::STENCIL,
+                        (false, false) => ash::vk::ImageAspectFlags::COLOR,
+                    };
+                    let requested = convert::image_aspects(b.subresource_range.aspects);
+                    let mut aspect_mask = requested & format_aspects;
+                    if aspect_mask.is_empty() {
+                        aspect_mask = format_aspects;
                     }
-                    (true, false) => ash::vk::ImageAspectFlags::DEPTH,
-                    (false, true) => ash::vk::ImageAspectFlags::STENCIL,
-                    (false, false) => ash::vk::ImageAspectFlags::COLOR,
-                };
-                // Each layout change is also a barrier, so the full subresource
-                // range is covered: leaving a mip level behind means it keeps the old
-                // layout while its siblings move on, which is undefined behaviour
-                // rather than a slow path.
-                tex.push(ash::vk::ImageMemoryBarrier {
-                    src_access_mask: convert::access_flags(b.src_access),
-                    dst_access_mask: convert::access_flags(b.dst_access),
-                    old_layout: convert::texture_layout(b.old_layout),
-                    new_layout: convert::texture_layout(b.new_layout),
-                    src_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
-                    image,
-                    subresource_range: ash::vk::ImageSubresourceRange {
-                        aspect_mask,
-                        base_mip_level: 0,
-                        level_count: ash::vk::REMAINING_MIP_LEVELS,
-                        base_array_layer: 0,
-                        layer_count: ash::vk::REMAINING_ARRAY_LAYERS,
-                    },
+                    let level_count = if b.subresource_range.mip_level_count
+                        == crate::sync::barrier::SUBRESOURCE_REMAINING
+                    {
+                        ash::vk::REMAINING_MIP_LEVELS
+                    } else {
+                        b.subresource_range.mip_level_count
+                    };
+                    let layer_count = if b.subresource_range.layer_count
+                        == crate::sync::barrier::SUBRESOURCE_REMAINING
+                    {
+                        ash::vk::REMAINING_ARRAY_LAYERS
+                    } else {
+                        b.subresource_range.layer_count
+                    };
+                    tex.push(ash::vk::ImageMemoryBarrier {
+                        src_access_mask: convert::access_flags(b.src_access),
+                        dst_access_mask: convert::access_flags(b.dst_access),
+                        old_layout: convert::texture_layout(b.old_layout),
+                        new_layout: convert::texture_layout(b.new_layout),
+                        src_queue_family_index: b.src_queue_family_index,
+                        dst_queue_family_index: b.dst_queue_family_index,
+                        image,
+                        subresource_range: ash::vk::ImageSubresourceRange {
+                            aspect_mask,
+                            base_mip_level: b.subresource_range.base_mip_level,
+                            level_count,
+                            base_array_layer: b.subresource_range.base_array_layer,
+                            layer_count,
+                        },
                         ..Default::default()
                     });
                 }
@@ -525,14 +665,18 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 ));
             }
 
-            Command::DispatchRays { width, height, depth } => {
+            Command::DispatchRays {
+                width,
+                height,
+                depth,
+            } => {
                 return Err(RhiError::NotSupported(format!(
                     "ray tracing dispatch ({width}x{height}x{depth}) has no Vulkan path: \
                      the backend never enabled VK_KHR_ray_tracing_pipeline"
                 )));
             }
 
-            Command::BuildAccelerationStructure => {
+            Command::BuildAccelerationStructure(_info) => {
                 return Err(RhiError::NotSupported(
                     "BuildAccelerationStructure has no Vulkan path: \
                      BLAS/TLAS construction is not implemented in the backend"
@@ -557,10 +701,7 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
 /// the whole image: a caller that asked for a quarter of a texture and got all
 /// of it, with the command succeeding, is a corruption that surfaces as a wrong
 /// pixel much later and cannot be traced back here.
-fn refuse_partial_clear(
-    command: &str,
-    rects: &[crate::types::Rect2D],
-) -> RhiResult<()> {
+fn refuse_partial_clear(command: &str, rects: &[crate::types::Rect2D]) -> RhiResult<()> {
     if rects.is_empty() {
         return Ok(());
     }
@@ -605,8 +746,7 @@ fn transition_whole_image_to_transfer_dst(
     aspect_mask: ash::vk::ImageAspectFlags,
 ) {
     let barriers = [ash::vk::ImageMemoryBarrier {
-        src_access_mask: ash::vk::AccessFlags::MEMORY_READ
-            | ash::vk::AccessFlags::MEMORY_WRITE,
+        src_access_mask: ash::vk::AccessFlags::MEMORY_READ | ash::vk::AccessFlags::MEMORY_WRITE,
         dst_access_mask: ash::vk::AccessFlags::TRANSFER_WRITE,
         old_layout: ash::vk::ImageLayout::UNDEFINED,
         new_layout: ash::vk::ImageLayout::TRANSFER_DST_OPTIMAL,

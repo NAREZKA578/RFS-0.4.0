@@ -4,7 +4,7 @@
 //!
 //! High-level rendering system built on top of RHI (Rendering Hardware
 //! Interface). One backend renders today — Vulkan, Windows-only; the
-//! D3D11/D3D12/OpenGL RHI backends are skeletons (bug №796).
+//! D3D11/D3D12 RHI backends are skeletons (bug №796).
 //!
 //! ## Architecture
 //!
@@ -63,15 +63,15 @@ pub use lighting::{DirectionalLight, Light, LightProbe, PointLight, ShadowConfig
 pub use materials::{Material, MaterialLibrary, PbrMaterial};
 pub use meshes::{Mesh, MeshLibrary};
 pub use particles::{EmitterShape, ParticleEmitter, ParticleEmitterConfig, ParticleSystem};
+pub use passes::GeometryPass;
 pub use postprocess::{
     BloomConfig, BloomEffect, DepthOfFieldEffect, DofConfig, FXAAEffect, HDREffect, HdrConfig,
     MotionBlurConfig, MotionBlurEffect, PostProcessConfig, PostProcessManager, ToneMapping,
 };
-pub use passes::GeometryPass;
 pub use scene::{Entity, Renderable, Scene, Transform};
 pub use textures::{SamplerDesc, Texture, TextureLibrary};
 pub use ui::{HUDAlignment, Menu, MenuItem, MenuItemType, MenuType, Minimap, HUD};
-pub use water::{WaterConfig, WaterRenderer, WaveMethod, WaveSystem};
+pub use water::{ReflectionQuality, WaterConfig, WaterRenderer, WaveMethod, WaveSystem};
 
 /// Maximum number of ships visible on screen
 pub const MAX_VISIBLE_SHIPS: usize = 30;

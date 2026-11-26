@@ -1,10 +1,10 @@
 // Integration tests for the rhi::debug module (accessible at rhi::debug::*).
 
+use rhi::config::ValidationSeverity;
 use rhi::debug::capture::{CaptureContext, FrameCapture};
 use rhi::debug::markers::{DebugLabel, DebugMarker, DebugUtils};
 use rhi::debug::stats::{FrameStats, GpuStats, PipelineStats};
 use rhi::debug::validation::{ValidationError, ValidationErrorType};
-use rhi::config::ValidationSeverity;
 
 #[test]
 fn gpu_stats_default_and_fields() {

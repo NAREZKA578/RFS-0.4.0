@@ -1,8 +1,10 @@
-use rfs_core::entity::{EntityId, CompartmentTemplate, Bounds, Vec3f};
+use rfs_core::entity::{Bounds, CompartmentTemplate, EntityId, Vec3f};
 use rfs_ship::compartment::*;
 use std::collections::HashMap;
 
-fn comp_id(n: u64) -> EntityId { EntityId::new(n) }
+fn comp_id(n: u64) -> EntityId {
+    EntityId::new(n)
+}
 
 fn make_template(max_water: f32) -> CompartmentTemplate {
     CompartmentTemplate {

@@ -10,9 +10,7 @@
 //! - Ambient Occlusion maps
 //! - Emissive maps
 
-use super::material::{
-    BlendMode, CullMode, Material, MaterialType,
-};
+use super::material::{BlendMode, CullMode, Material, MaterialType};
 use crate::render::textures::Texture;
 use std::sync::Arc;
 
@@ -177,11 +175,6 @@ impl PbrMaterial {
         set_layouts: &[&crate::rhi::descriptor::DescriptorSetLayout],
     ) {
         self.base.create_pipeline(device, render_pass, set_layouts);
-    }
-
-    /// Bind the material
-    pub fn bind(&self, encoder: &mut crate::rhi::CommandEncoder) {
-        self.base.bind(encoder);
     }
 }
 

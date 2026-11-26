@@ -29,7 +29,9 @@ use rfs_client::render::passes::depth_target::DepthTarget;
 use rfs_client::render::passes::forward::ForwardPass;
 use rfs_client::render::passes::geometry::GeometryItem;
 use rfs_client::render::passes::shadow::{light_view_projection, ShadowConfig, ShadowPass};
-use rfs_client::render::passes::transparent::{BlendMode, TransparentConfig, TransparentItem, TransparentPass};
+use rfs_client::render::passes::transparent::{
+    BlendMode, TransparentConfig, TransparentItem, TransparentPass,
+};
 use rfs_client::render::scene::Scene;
 use rfs_client::render::RenderContext;
 use rhi::core::device::DeviceDesc;
@@ -37,10 +39,10 @@ use rhi::types::{Extent2D, Features};
 use rhi::{Format, FramebufferAttachment, FramebufferDesc, RhiConfig, TextureUsage};
 
 const EXTENT: u32 = 64;
-const FORWARD_SHADER: &[u8] = include_bytes!("../assets/shaders/forward.spv");
-const SHADOW_SHADER: &[u8] = include_bytes!("../assets/shaders/shadow.spv");
-const CLUSTER_SHADER: &[u8] = include_bytes!("../assets/shaders/cluster.spv");
-const TRANSPARENT_SHADER: &[u8] = include_bytes!("../assets/shaders/transparent.spv");
+const FORWARD_SHADER: &[u8] = include_bytes!("../../../assets/shaders/forward.spv");
+const SHADOW_SHADER: &[u8] = include_bytes!("../../../assets/shaders/shadow.spv");
+const CLUSTER_SHADER: &[u8] = include_bytes!("../../../assets/shaders/cluster.spv");
+const TRANSPARENT_SHADER: &[u8] = include_bytes!("../../../assets/shaders/transparent.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -54,7 +56,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -77,7 +82,9 @@ fn red_quad(device: &rhi::Device, z: f32) -> Mesh {
         Vertex::new(Vec3::new(-2.0, 2.0, z)).with_color(colour),
     ];
     let indices = vec![0, 1, 2, 0, 2, 3];
-    let mut mesh = Mesh::new("quad").with_vertices(vertices).with_indices(indices);
+    let mut mesh = Mesh::new("quad")
+        .with_vertices(vertices)
+        .with_indices(indices);
     mesh.create_buffers(device).expect("quad buffers");
     mesh
 }
@@ -239,8 +246,16 @@ fn the_transparent_object_is_behind_the_opaque_one() {
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: forward_state.lock().expect("state").render_pass.clone(),
             attachments: vec![
-                FramebufferAttachment { texture_view: colour_view.clone(), layer: 0, mip_level: 0 },
-                FramebufferAttachment { texture_view: depth_view.clone(), layer: 0, mip_level: 0 },
+                FramebufferAttachment {
+                    texture_view: colour_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
+                FramebufferAttachment {
+                    texture_view: depth_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
             ],
             width: EXTENT,
             height: EXTENT,
@@ -258,15 +273,28 @@ fn the_transparent_object_is_behind_the_opaque_one() {
                 .clone()
                 .expect("the shared-depth render pass"),
             attachments: vec![
-                FramebufferAttachment { texture_view: colour_view.clone(), layer: 0, mip_level: 0 },
-                FramebufferAttachment { texture_view: depth_view.clone(), layer: 0, mip_level: 0 },
+                FramebufferAttachment {
+                    texture_view: colour_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
+                FramebufferAttachment {
+                    texture_view: depth_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
             ],
             width: EXTENT,
             height: EXTENT,
             layers: 1,
         })
         .expect("the transparent framebuffer");
-    TransparentPass::set_framebuffer(&transparent_state, Some(transparent_framebuffer), EXTENT, EXTENT);
+    TransparentPass::set_framebuffer(
+        &transparent_state,
+        Some(transparent_framebuffer),
+        EXTENT,
+        EXTENT,
+    );
 
     assert!(
         ForwardPass::update_uniforms(

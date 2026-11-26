@@ -60,7 +60,9 @@ impl ParticleSystem {
 
     /// Initialize the particle system
     pub fn initialize(&mut self) -> crate::rhi::RhiResult<()> {
-        // Create particle buffer
+        // Create particle buffer. Host-visible so per-frame CPU updates avoid
+        // staging+blocking submit (#805); the GPU reads this as a storage/vertex
+        // buffer each frame.
         let particle_size = std::mem::size_of::<Particle>() as u64;
         let buffer_size = particle_size * self.max_particles as u64;
 
@@ -69,17 +71,18 @@ impl ParticleSystem {
                 .create_buffer(
                     buffer_size,
                     BufferUsage::VERTEX | BufferUsage::STORAGE | BufferUsage::TRANSFER_DST,
-                    false,
+                    true,
                 )
                 .map_err(|e| {
                     crate::rhi::RhiError::BackendError(format!("the particle buffer: {e}"))
                 })?,
         );
 
-        // Create particle count buffer
+        // Create particle count buffer. Host-visible: small per-frame upload
+        // should not pay a staging+blocking submit (#805).
         self.particle_count_buffer = Some(
             self.device
-                .create_buffer(4, BufferUsage::UNIFORM | BufferUsage::TRANSFER_DST, false)
+                .create_buffer(4, BufferUsage::UNIFORM | BufferUsage::TRANSFER_DST, true)
                 .map_err(|e| {
                     crate::rhi::RhiError::BackendError(format!("the particle count buffer: {e}"))
                 })?,

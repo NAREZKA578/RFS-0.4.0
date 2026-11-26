@@ -9,8 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Material type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum MaterialType {
     /// Standard PBR material
     #[default]
@@ -23,10 +22,8 @@ pub enum MaterialType {
     Custom,
 }
 
-
 /// Blend mode for transparent materials
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum BlendMode {
     /// Opaque (no blending)
     #[default]
@@ -41,10 +38,8 @@ pub enum BlendMode {
     Screen,
 }
 
-
 /// Cull mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum CullMode {
     /// No culling
     None,
@@ -55,10 +50,8 @@ pub enum CullMode {
     Back,
 }
 
-
 /// Material parameters that can be updated at runtime
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MaterialParameters {
     /// Custom float parameters
     pub floats: HashMap<String, f32>,
@@ -69,7 +62,6 @@ pub struct MaterialParameters {
     /// Custom texture parameters
     pub textures: HashMap<String, Arc<Texture>>,
 }
-
 
 /// Base material struct
 #[derive(Debug, Clone)]
@@ -202,22 +194,10 @@ impl Material {
             // is visibly "no pipeline", rather than panic somewhere unrelated.
             match device.create_graphics_pipeline(&pipeline_desc, render_pass, set_layouts) {
                 Ok(pipeline) => self.pipeline = Some(pipeline),
-                Err(e) => crate::error!(
-                    "material",
-                    "material pipeline could not be created: {}",
-                    e
-                ),
+                Err(e) => {
+                    crate::error!("material", "material pipeline could not be created: {}", e)
+                }
             }
-        }
-    }
-
-    /// Update descriptor set with material parameters
-    pub fn update_descriptor_set(&mut self, _device: &Device) {
-        if let Some(_descriptor_set) = &mut self.descriptor_set {
-            // Update descriptor set with current parameters
-            // This would bind textures, buffers, etc.
-
-            // For now, this is a placeholder
         }
     }
 
@@ -241,40 +221,14 @@ impl Material {
         self.parameters.textures.insert(name.to_string(), texture);
     }
 
-    /// Get a float parameter
-    pub fn get_float(&self, name: &str) -> Option<f32> {
-        self.parameters.floats.get(name).copied()
-    }
-
-    /// Get a vector parameter
-    pub fn get_vector(&self, name: &str) -> Option<[f32; 4]> {
-        self.parameters.vectors.get(name).copied()
-    }
-
-    /// Get a color parameter
-    pub fn get_color(&self, name: &str) -> Option<[f32; 4]> {
-        self.parameters.colors.get(name).copied()
+    /// Access material parameters (for inspection/debug/tools).
+    pub fn parameters(&self) -> &MaterialParameters {
+        &self.parameters
     }
 
     /// Get a texture parameter
     pub fn get_texture(&self, name: &str) -> Option<Arc<Texture>> {
         self.parameters.textures.get(name).cloned()
-    }
-
-    /// Bind the material for rendering
-    pub fn bind(&self, encoder: &mut crate::rhi::CommandEncoder) {
-        // The pipeline is required, not optional: binding a descriptor set
-        // needs the bound pipeline's `PipelineLayout`, and Vulkan has no way
-        // to bind a set without one. The descriptor set is therefore only
-        // bound when a pipeline is actually present.
-        let Some(pipeline) = &self.pipeline else {
-            return;
-        };
-        encoder.bind_pipeline(pipeline);
-
-        if let Some(descriptor_set) = &self.descriptor_set {
-            encoder.bind_descriptor_set(pipeline, descriptor_set, 0);
-        }
     }
 
     /// Clean up resources

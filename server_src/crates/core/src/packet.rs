@@ -25,7 +25,7 @@ use uuid::Uuid;
 // smallest-three (largest axis as u8, the other three quantized i16), scale
 // present only when it is not ONE. Cross-version agrees are impossible by the
 // same logic as №732 — the two sides would misread each other's transforms.
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 /// Bug №239: the single statement of the per-datagram wire budget. It does
 /// not deliberately enforce itself inside core — core only serializes — but
 /// the net crate re-exports exactly this value as `connection::MAX_PACKET_SIZE`
@@ -348,6 +348,8 @@ pub enum ConnectRejectReason {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DisconnectPacket {
     pub reason: DisconnectReason,
+    /// Connection session minted by the server; required for spoof-resistant disconnect.
+    pub session: u128,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1064,6 +1066,8 @@ pub struct RpcResponsePacket {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResyncRequestPacket {
     pub layer: u8,
+    /// Connection session minted by the server; required for session-gated resync.
+    pub session: u128,
 }
 
 /// Bug №30 (B): the client's answer to the server's blind base advance. The

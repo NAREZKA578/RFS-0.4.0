@@ -4,7 +4,7 @@ use rfs_core::math::{Quatf, Transform, Vec3f};
 use rfs_core::packet::{EntityFlags, EntityType, ProjectileType, StateDeltaPacket};
 use rfs_core::time::Tick;
 use rfs_net::{
-    DeltaCompressor, EntitySnapshot, ProjectileSnapshot, Snapshot, SnapshotBuffer, entity_layer,
+    entity_layer, DeltaCompressor, EntitySnapshot, ProjectileSnapshot, Snapshot, SnapshotBuffer,
     LAYER_COMPARTMENT, LAYER_PLAYER, LAYER_PROJECTILE, LAYER_SHIP, MAX_DELTA_CREATED,
     MAX_DELTA_PROJECTILES, MAX_DELTA_UPDATED,
 };
@@ -41,9 +41,14 @@ fn buffer_latest_tracks_writes() {
     assert!(buf.get_latest().is_none());
     for tick in 1..=200u64 {
         buf.write_snapshot(empty_snapshot(tick));
-        let latest = buf.get_latest().expect("latest must be present after write");
+        let latest = buf
+            .get_latest()
+            .expect("latest must be present after write");
         assert_eq!(latest.tick, Tick(tick));
-        assert_eq!(buf.get_snapshot(Tick(tick)).map(|s| s.tick), Some(Tick(tick)));
+        assert_eq!(
+            buf.get_snapshot(Tick(tick)).map(|s| s.tick),
+            Some(Tick(tick))
+        );
     }
 }
 
@@ -75,7 +80,9 @@ fn layered_deltas_track_bases_independently() {
     let mut base0 = empty_snapshot(10);
     base0.entities.push(test_entity(1, EntityType::Ship, 100.0));
     let mut target0 = empty_snapshot(12);
-    target0.entities.push(test_entity(1, EntityType::Ship, 90.0));
+    target0
+        .entities
+        .push(test_entity(1, EntityType::Ship, 90.0));
     let d0 = comp.create_delta(7, LAYER_SHIP, &base0, &target0);
     assert_eq!(d0.layer, LAYER_SHIP);
     assert_eq!(d0.updated.len(), 1);
@@ -84,9 +91,13 @@ fn layered_deltas_track_bases_independently() {
     // Same client, another layer: its base tracking starts fresh,
     // unaffected by the ship layer's tick 12.
     let mut base2 = empty_snapshot(5);
-    base2.entities.push(test_entity(2, EntityType::Player, 100.0));
+    base2
+        .entities
+        .push(test_entity(2, EntityType::Player, 100.0));
     let mut target2 = empty_snapshot(6);
-    target2.entities.push(test_entity(2, EntityType::Player, 80.0));
+    target2
+        .entities
+        .push(test_entity(2, EntityType::Player, 80.0));
     let d2 = comp.create_delta(7, LAYER_PLAYER, &base2, &target2);
     assert_eq!(d2.layer, LAYER_PLAYER);
     assert_eq!(d2.base_tick, Tick(5));
@@ -161,14 +172,20 @@ fn a_delta_over_the_created_cap_is_withheld_and_the_base_stays_put() {
     // If the ring had advanced to 11, the next delta would declare base 11 and
     // the client would reject it for a base mismatch — permanently.
     let mut small = empty_snapshot(12);
-    small.entities.push(test_entity(900, EntityType::Player, 100.0));
+    small
+        .entities
+        .push(test_entity(900, EntityType::Player, 100.0));
     let next = comp.create_delta(1, LAYER_PLAYER, &base, &small);
     assert_eq!(
         next.base_tick,
         Tick(10),
         "the base must survive a withheld delta unchanged"
     );
-    assert_eq!(next.created.len(), 1, "a small delta still goes out normally");
+    assert_eq!(
+        next.created.len(),
+        1,
+        "a small delta still goes out normally"
+    );
     assert!(!next.is_empty());
 }
 
@@ -183,8 +200,11 @@ fn a_delta_over_the_updated_cap_is_withheld() {
         // no diff for it and the cap is never reached — the test would then
         // pass for the wrong reason.
         let health = 50.0 - id as f32;
-        base.entities.push(test_entity(id, EntityType::Player, 100.0));
-        target.entities.push(test_entity(id, EntityType::Player, health));
+        base.entities
+            .push(test_entity(id, EntityType::Player, 100.0));
+        target
+            .entities
+            .push(test_entity(id, EntityType::Player, health));
     }
 
     let delta = comp.create_delta(2, LAYER_PLAYER, &base, &target);

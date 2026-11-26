@@ -72,7 +72,12 @@ fn split_container(bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), GltfError
         let mut json = None;
         let mut bin = None;
         while offset + 8 <= bytes.len() {
-            let len = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
             let kind = &bytes[offset + 4..offset + 8];
             let start = offset + 8;
             let end = start.checked_add(len).ok_or(GltfError::NotGltf)?;
@@ -93,11 +98,7 @@ fn split_container(bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), GltfError
 }
 
 /// Build a mesh from an already-parsed glTF document.
-fn load_from_json(
-    root: &Value,
-    glb_bin: Option<&[u8]>,
-    path: &Path,
-) -> Result<Mesh, GltfError> {
+fn load_from_json(root: &Value, glb_bin: Option<&[u8]>, path: &Path) -> Result<Mesh, GltfError> {
     let base_dir = path.parent().unwrap_or(Path::new("."));
 
     let buffers = resolve_buffers(root, glb_bin, base_dir)?;
@@ -105,7 +106,10 @@ fn load_from_json(
         return Err(GltfError::NoBuffers);
     }
 
-    let meshes = root.get("meshes").and_then(Value::as_array).ok_or(GltfError::NoMesh)?;
+    let meshes = root
+        .get("meshes")
+        .and_then(Value::as_array)
+        .ok_or(GltfError::NoMesh)?;
     let mesh = meshes.first().ok_or(GltfError::NoMesh)?;
     let primitives = mesh
         .get("primitives")
@@ -135,7 +139,14 @@ fn load_from_json(
     };
 
     let indices = match primitive.get("indices").and_then(Value::as_u64) {
-        Some(index) => read_indices(root, &buffers, index as usize)?,
+        Some(index) => {
+            let idx = read_indices(root, &buffers, index as usize)?;
+            // Bug #1018: reject out-of-range indices from malformed assets.
+            if idx.iter().any(|&i| i as usize >= count) {
+                return Err(GltfError::BadAccessor("index out of range"));
+            }
+            idx
+        }
         // A primitive without indices is a point/line/list; for triangles the
         // spec requires them, so refuse rather than inventing an order.
         None => (0..count as u32).collect(),
@@ -255,8 +266,11 @@ fn resolve_buffers(
 /// Decode a `data:` URI. Only base64 is accepted; plain percent-encoded
 /// payloads are rejected instead of silently mis-parsed.
 fn decode_data_uri(uri: &str) -> Result<Vec<u8>, GltfError> {
-    let payload = uri.split_once(',').map(|(_, p)| p).ok_or(GltfError::BadBufferView)?;
-    if !uri.contains(";base64") {
+    let payload = uri
+        .split_once(',')
+        .map(|(_, p)| p)
+        .ok_or(GltfError::BadBufferView)?;
+    if !uri.to_ascii_lowercase().contains(";base64") {
         return Err(GltfError::BadBufferView);
     }
     base64_decode(payload)
@@ -318,7 +332,10 @@ fn buffer_view_bytes<'a>(
     let buffer_index = view.get("buffer").and_then(Value::as_u64).unwrap_or(0) as usize;
     let buffer = buffers.get(buffer_index).ok_or(GltfError::BadBufferView)?;
     let offset = view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let length = view.get("byteLength").and_then(Value::as_u64).ok_or(GltfError::BadBufferView)? as usize;
+    let length = view
+        .get("byteLength")
+        .and_then(Value::as_u64)
+        .ok_or(GltfError::BadBufferView)? as usize;
 
     buffer
         .get(offset..offset + length)
@@ -336,8 +353,11 @@ fn read_vec3(
         .get(name)
         .and_then(Value::as_u64)
         .ok_or(GltfError::MissingAttribute(name))? as usize;
-    let (bytes, count, comp, normalized, stride) = accessor_layout(root, buffers, index)?;
+    let (bytes, count, comp, normalized, stride, acc_type) = accessor_layout(root, buffers, index)?;
 
+    if acc_type != "VEC3" {
+        return Err(GltfError::BadAccessor(name));
+    }
     if comp != FLOAT {
         return Err(GltfError::BadAccessor(name));
     }
@@ -370,8 +390,11 @@ fn read_vec2(
         .get(name)
         .and_then(Value::as_u64)
         .ok_or(GltfError::MissingAttribute(name))? as usize;
-    let (bytes, count, comp, _, stride) = accessor_layout(root, buffers, index)?;
+    let (bytes, count, comp, _, stride, acc_type) = accessor_layout(root, buffers, index)?;
 
+    if acc_type != "VEC2" {
+        return Err(GltfError::BadAccessor(name));
+    }
     if comp != FLOAT {
         return Err(GltfError::BadAccessor(name));
     }
@@ -388,12 +411,11 @@ fn read_vec2(
 }
 
 /// Read an index accessor into `u32`.
-fn read_indices(
-    root: &Value,
-    buffers: &[Vec<u8>],
-    index: usize,
-) -> Result<Vec<u32>, GltfError> {
-    let (bytes, count, comp, _, stride) = accessor_layout(root, buffers, index)?;
+fn read_indices(root: &Value, buffers: &[Vec<u8>], index: usize) -> Result<Vec<u32>, GltfError> {
+    let (bytes, count, comp, _, stride, acc_type) = accessor_layout(root, buffers, index)?;
+    if acc_type != "SCALAR" {
+        return Err(GltfError::BadAccessor("index accessor must be SCALAR"));
+    }
     let mut out = Vec::with_capacity(count);
     match comp {
         UNSIGNED_BYTE | UNSIGNED_SHORT | UNSIGNED_INT => {
@@ -439,7 +461,7 @@ fn accessor_layout<'a>(
     root: &Value,
     buffers: &'a [Vec<u8>],
     index: usize,
-) -> Result<(&'a [u8], usize, u64, bool, usize), GltfError> {
+) -> Result<(&'a [u8], usize, u64, bool, usize, String), GltfError> {
     let accessor = root
         .get("accessors")
         .and_then(Value::as_array)
@@ -455,7 +477,14 @@ fn accessor_layout<'a>(
         .get("normalized")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let accessor_offset = accessor.get("byteOffset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let accessor_type = accessor
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or(GltfError::BadAccessor("accessor type"))?;
+    let accessor_offset = accessor
+        .get("byteOffset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
 
     let view_index = accessor
         .get("bufferView")
@@ -484,7 +513,9 @@ fn accessor_layout<'a>(
         Some(s) if s > 0 => {
             let stride = s as usize;
             if stride < tight {
-                return Err(GltfError::BadAccessor("byteStride smaller than one element"));
+                return Err(GltfError::BadAccessor(
+                    "byteStride smaller than one element",
+                ));
             }
             if count > 0 && stride * (count - 1) + tight > slice.len() {
                 return Err(GltfError::BadAccessor("strided accessor overruns view"));
@@ -498,7 +529,14 @@ fn accessor_layout<'a>(
             0
         }
     };
-    Ok((slice, count, comp, normalized, stride))
+    Ok((
+        slice,
+        count,
+        comp,
+        normalized,
+        stride,
+        accessor_type.to_string(),
+    ))
 }
 
 /// Distance in bytes between element `i` and element `i + 1`.
@@ -520,7 +558,11 @@ fn comp_size(comp: u64) -> usize {
 }
 
 fn components_of(accessor: &Value) -> Result<usize, GltfError> {
-    match accessor.get("type").and_then(Value::as_str).unwrap_or("SCALAR") {
+    match accessor
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("SCALAR")
+    {
         "SCALAR" => Ok(1),
         "VEC2" => Ok(2),
         "VEC3" => Ok(3),
@@ -531,8 +573,8 @@ fn components_of(accessor: &Value) -> Result<usize, GltfError> {
 }
 
 fn read_f32(bytes: &[u8], at: usize, name: &'static str) -> Result<f32, GltfError> {
-    let raw = bytes
-        .get(at..at + 4)
-        .ok_or(GltfError::BadAccessor(name))?;
-    Ok(f32::from_le_bytes(raw.try_into().map_err(|_| GltfError::BadAccessor(name))?))
+    let raw = bytes.get(at..at + 4).ok_or(GltfError::BadAccessor(name))?;
+    Ok(f32::from_le_bytes(
+        raw.try_into().map_err(|_| GltfError::BadAccessor(name))?,
+    ))
 }

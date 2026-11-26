@@ -59,9 +59,9 @@ impl BanList {
             let empty = Self {
                 banned: HashMap::new(),
             };
-            empty.save(path).with_context(|| {
-                format!("creating the ban list file {}", path.display())
-            })?;
+            empty
+                .save(path)
+                .with_context(|| format!("creating the ban list file {}", path.display()))?;
             return Ok(empty);
         }
         let text = std::fs::read_to_string(path)
@@ -79,10 +79,8 @@ impl BanList {
                     .with_context(|| format!("creating {}", parent.display()))?;
             }
         }
-        let text = serde_json::to_string_pretty(self)
-            .context("serializing the ban list")?;
-        std::fs::write(path, text)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let text = serde_json::to_string_pretty(self).context("serializing the ban list")?;
+        std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
 
@@ -195,11 +193,7 @@ mod banlist_tests {
         list.ban("steam:b".into(), "r".into(), "a".into());
         list.ban("steam:a".into(), "r".into(), "a".into());
         list.ban("steam:c".into(), "r".into(), "a".into());
-        let targets: Vec<String> = list
-            .entries()
-            .iter()
-            .map(|e| e.target.clone())
-            .collect();
+        let targets: Vec<String> = list.entries().iter().map(|e| e.target.clone()).collect();
         assert_eq!(targets, vec!["steam:a", "steam:b", "steam:c"]);
     }
 }

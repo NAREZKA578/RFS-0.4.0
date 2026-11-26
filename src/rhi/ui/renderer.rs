@@ -22,7 +22,8 @@
 //! target is described by plain handles, so the same path serves every backend
 //! that can supply them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::DefaultHasher, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::command::commands::Command;
@@ -31,8 +32,8 @@ use crate::command::pass::render::{
     Framebuffer, FramebufferAttachment, FramebufferDesc, RenderPass, RenderPassBeginInfo,
 };
 use crate::descriptor::{
-    DescriptorBinding, DescriptorInfo, DescriptorSet, DescriptorSetLayout,
-    DescriptorSetLayoutDesc, DescriptorType, DescriptorWrite,
+    DescriptorBinding, DescriptorInfo, DescriptorSet, DescriptorSetLayout, DescriptorSetLayoutDesc,
+    DescriptorType, DescriptorWrite,
 };
 use crate::pipeline::graphics::{
     BlendFactor, BlendOp, ColorBlendAttachment, ColorBlendState, CullMode, GraphicsPipelineDesc,
@@ -240,10 +241,10 @@ impl UiBuilder {
         Self {
             batches: Vec::new(),
             current: UiDrawBatch::default(),
-text_batches: Vec::new(),
-    text_current: UiDrawBatch::default(),
-images: Vec::new(),
-    transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            text_batches: Vec::new(),
+            text_current: UiDrawBatch::default(),
+            images: Vec::new(),
+            transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             transform_stack: Vec::new(),
             scissor: None,
             scissor_stack: Vec::new(),
@@ -259,15 +260,7 @@ images: Vec::new(),
     /// UVs because only it knows the atlas dimensions. A zero-area glyph —
     /// a space, or a combining mark — emits nothing rather than a degenerate
     /// triangle that still costs a draw.
-    fn glyph(
-        &mut self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        uv: [f32; 4],
-        color: [f32; 4],
-    ) {
+    fn glyph(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], color: [f32; 4]) {
         if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
             return;
         }
@@ -303,9 +296,14 @@ images: Vec::new(),
                 color,
             });
         }
-        self.text_current
-            .indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.text_current.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+        ]);
 
         self.vertex_total += 4;
         self.index_total += 6;
@@ -394,12 +392,7 @@ images: Vec::new(),
         }
 
         let base = self.current.vertices.len() as u32;
-        let corners = [
-            (x, y),
-            (x + w, y),
-            (x + w, y + h),
-            (x, y + h),
-        ];
+        let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
         for (cx, cy) in corners {
             let p = self.apply(cx, cy);
             self.current.vertices.push(UiVertex {
@@ -408,9 +401,14 @@ images: Vec::new(),
                 color,
             });
         }
-        self.current
-            .indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.current.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+        ]);
 
         self.vertex_total += 4;
         self.index_total += 6;
@@ -483,9 +481,7 @@ images: Vec::new(),
         let pending = std::mem::take(&mut self.images);
         let mut groups: Vec<(u64, UiDrawBatch)> = Vec::new();
         for (texture_id, scissor, quad) in pending {
-            let extends_last = groups
-                .last()
-                .is_some_and(|(id, _)| *id == texture_id)
+            let extends_last = groups.last().is_some_and(|(id, _)| *id == texture_id)
                 && groups.last().is_some_and(|(_, b)| b.scissor == scissor);
             if !extends_last {
                 groups.push((
@@ -497,12 +493,18 @@ images: Vec::new(),
                     },
                 ));
             }
-            let (_, batch) = groups.last_mut().expect("a group was just ensured");
-            let base = batch.vertices.len() as u32;
-            batch.vertices.extend_from_slice(&quad);
-            batch
-                .indices
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            if let Some((_, batch)) = groups.last_mut() {
+                let base = batch.vertices.len() as u32;
+                batch.vertices.extend_from_slice(&quad);
+                batch.indices.extend_from_slice(&[
+                    base,
+                    base + 1,
+                    base + 2,
+                    base,
+                    base + 2,
+                    base + 3,
+                ]);
+            }
         }
         groups
     }
@@ -553,9 +555,14 @@ images: Vec::new(),
                 color,
             });
         }
-        self.current
-            .indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.current.indices.extend_from_slice(&[
+            base,
+            base + 1,
+            base + 2,
+            base,
+            base + 2,
+            base + 3,
+        ]);
         self.vertex_total += 4;
         self.index_total += 6;
     }
@@ -649,16 +656,20 @@ fn sample_transition_barrier(
             PipelineStage::COLOR_ATTACHMENT_OUTPUT,
             AccessFlags::COLOR_ATTACHMENT_WRITE,
         )),
-        Some(layout @ (TextureLayout::DepthStencilAttachmentOptimal
-        | TextureLayout::DepthAttachmentOptimal
-        | TextureLayout::StencilAttachmentOptimal)) => Some((
+        Some(
+            layout @ (TextureLayout::DepthStencilAttachmentOptimal
+            | TextureLayout::DepthAttachmentOptimal
+            | TextureLayout::StencilAttachmentOptimal),
+        ) => Some((
             layout,
             PipelineStage::LATE_FRAGMENT_TESTS,
             AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )),
-        Some(layout @ (TextureLayout::DepthStencilReadOnlyOptimal
-        | TextureLayout::DepthReadOnlyOptimal
-        | TextureLayout::StencilReadOnlyOptimal)) => Some((
+        Some(
+            layout @ (TextureLayout::DepthStencilReadOnlyOptimal
+            | TextureLayout::DepthReadOnlyOptimal
+            | TextureLayout::StencilReadOnlyOptimal),
+        ) => Some((
             layout,
             PipelineStage::EARLY_FRAGMENT_TESTS,
             AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
@@ -676,18 +687,27 @@ pub struct UiRenderer {
     shaders: UiShaderManager,
     pass: Option<UiRenderPass>,
     gpu: Option<UiGpu>,
-    /// One framebuffer per swapchain image view, keyed by the view's handle.
+    /// One framebuffer per swapchain image view+extent, keyed by (view handle, width, height).
     ///
     /// Not one framebuffer reused for all of them: a swapchain cycles through
     /// several images, so a single cached framebuffer would send every frame
     /// into whichever image happened to be acquired first, and the rest would
-    /// be presented never having been written.
-    presentation_framebuffers: HashMap<u64, Framebuffer>,
+    /// be presented never having been written. Extent is part of the key because
+    /// resize/swapchain recreation can invalidate framebuffer dimensions (#985).
+    presentation_framebuffers: HashMap<(u64, u32, u32), Framebuffer>,
     command_queue: Vec<UiCommand>,
     elements: HashMap<UiElementId, UiElement>,
     texture_cache: HashMap<u64, Arc<crate::resource::Texture>>,
     /// One descriptor set per sampled texture, created on first use.
     image_descriptor_sets: HashMap<u64, DescriptorSet>,
+    /// Bug №835: cache GPU texture views by texture id to avoid per-frame/per-call creation.
+    image_views: HashMap<u64, crate::resource::TextureView>,
+    /// Tracks image descriptor sets that have been written with current resources.
+    /// Bug #801: avoid per-frame descriptor rewrites when texture/sampler/uniform are unchanged.
+    image_descriptor_sets_written: HashSet<u64>,
+    /// Bug #801/#835: text descriptor set uses the same uniform/sampler/atlas view
+    /// for most frames; skip rewrites when those inputs are unchanged.
+    text_descriptors_written: bool,
     /// Textures already moved from the transfer layout to the sampled layout.
     ///
     /// `Texture` does not track its own current layout, so the renderer remembers
@@ -704,6 +724,8 @@ pub struct UiRenderer {
     default_font: Option<String>,
     /// The glyph atlas, with its size in texels.
     atlas: Option<(Arc<crate::resource::Texture>, u32, u32)>,
+    /// Bug №835: cached view for the current atlas texture.
+    atlas_view: Option<crate::resource::TextureView>,
     /// Text laid out ahead of recording, waiting to become geometry.
     pending_text: Vec<(super::text::UiTextLayout, [f32; 4])>,
     /// Cursor and press state, resolved once per frame from the queued events.
@@ -739,6 +761,20 @@ pub struct UiRenderer {
     stats: UiRenderStats,
     frame_number: u64,
     initialized: bool,
+    /// Bug №835: cache UI sampler (ClampToEdge/Linear, no anisotropy) to avoid per-frame creation.
+    ui_sampler: Option<crate::resource::Sampler>,
+    /// Bug #801/#835: skip vertex/index reupload when frame geometry is unchanged.
+    last_geometry_hash: Option<u64>,
+    /// Bug #801/#835: skip uniform upload when projection is unchanged.
+    last_projection: Option<[f32; 16]>,
+    /// Bug #801: skip build/flatten/hash when nothing affecting UI output changed.
+    needs_rebuild: bool,
+    cached_vertices: Vec<UiVertex>,
+    cached_indices: Vec<u32>,
+    cached_geometry_spans: Vec<UiSpan>,
+    cached_text_spans: Vec<UiSpan>,
+    cached_image_spans: Vec<(u64, UiSpan)>,
+    cached_build: UiBuildStats,
 }
 
 impl UiRenderer {
@@ -754,20 +790,34 @@ impl UiRenderer {
             command_queue: Vec::new(),
             elements: HashMap::new(),
             texture_cache: HashMap::new(),
-    image_descriptor_sets: HashMap::new(),
+            image_descriptor_sets: HashMap::new(),
+            image_views: HashMap::new(),
+            image_descriptor_sets_written: HashSet::new(),
+            text_descriptors_written: false,
             transitioned_images: HashSet::new(),
             fonts: HashMap::new(),
             default_font: None,
             atlas: None,
+            atlas_view: None,
             pending_text: Vec::new(),
-        input: Default::default(),
-        theme: Default::default(),
-        themes: Default::default(),
-        pending_input: Vec::new(),
-        interaction: Default::default(),
+            input: Default::default(),
+            theme: Default::default(),
+            themes: Default::default(),
+            pending_input: Vec::new(),
+            interaction: Default::default(),
             stats: UiRenderStats::default(),
             frame_number: 0,
             initialized: false,
+            ui_sampler: None,
+            last_geometry_hash: None,
+            last_projection: None,
+            needs_rebuild: true,
+            cached_vertices: Vec::new(),
+            cached_indices: Vec::new(),
+            cached_geometry_spans: Vec::new(),
+            cached_text_spans: Vec::new(),
+            cached_image_spans: Vec::new(),
+            cached_build: UiBuildStats::default(),
         }
     }
 
@@ -849,6 +899,9 @@ impl UiRenderer {
         geometry_spirv: &[u8],
         text_spirv: Option<&[u8]>,
     ) -> UiResult<()> {
+        // Reinit/resize rebuild replaces GPU-owned resources. Release old ones
+        // before creating new ones to avoid tracked-object growth.
+        self.release_gpu_resources();
         self.shaders.load_geometry(geometry_spirv)?;
 
         let (uniform_buffer, descriptor_layout, descriptor_set) = self.build_uniforms()?;
@@ -867,7 +920,8 @@ impl UiRenderer {
             }
             if self.shaders.is_loaded(UiShaderType::Text) {
                 let layout = self.build_text_layout()?;
-                let set = self.device
+                let set = self
+                    .device
                     .create_descriptor_set(&layout)
                     .map_err(|e| UiError::BackendError(format!("UI text descriptor set: {e}")))?;
                 let pipeline = self.build_textured_pipeline(UiShaderType::Text, &layout, &pass)?;
@@ -881,11 +935,31 @@ impl UiRenderer {
         let index_capacity = self.config.initial_index_capacity.max(MIN_INDEX_CAPACITY);
         let (vertex_buffer, index_buffer) = self.build_buffers(vertex_capacity, index_capacity)?;
 
+        if self.ui_sampler.is_none() {
+            let sampler = self
+                .device
+                .create_sampler(
+                    crate::resource::sampler::AddressMode::ClampToEdge,
+                    crate::resource::sampler::FilterMode::Linear,
+                    0.0,
+                )
+                .map_err(|e| UiError::BackendError(format!("UI sampler: {e}")))?;
+            self.ui_sampler = Some(sampler);
+        }
         self.pass = Some(pass);
         // A framebuffer is built against one render pass. Keeping them across a
         // rebuild would leave framebuffers pointing at the previous pass, which
         // the driver rejects when the pass is begun with a mismatched one.
-        self.presentation_framebuffers.clear();
+        for (_, fb) in self.presentation_framebuffers.drain() {
+            self.device.release_framebuffer(&fb);
+        }
+        // Reinit replaces descriptor layouts/pipelines; cached image descriptor sets
+        // and their write-tracking are no longer valid for the new layout.
+        self.image_descriptor_sets.clear();
+        self.image_descriptor_sets_written.clear();
+        self.text_descriptors_written = false;
+        self.last_geometry_hash = None;
+        self.last_projection = None;
         self.gpu = Some(UiGpu {
             pipeline,
             descriptor_layout,
@@ -1165,6 +1239,67 @@ impl UiRenderer {
         Ok((vertex, index))
     }
 
+    /// Release GPU-owned resources held by this renderer.
+    ///
+    /// This is used on reinit/drop to avoid tracked-object growth across resize or
+    /// renderer rebuilds. Descriptor sets are pool-allocated and have no individual
+    /// release API; their pools/layouts are released where possible.
+    fn release_gpu_resources(&mut self) {
+        if let Some(gpu) = self.gpu.take() {
+            // Descriptor sets are pool-allocated; release their pools before layouts.
+            if let Some(set) = gpu.text_descriptor_set.as_ref() {
+                self.device.release_descriptor_set(set);
+            }
+            self.device.release_descriptor_set(&gpu.descriptor_set);
+
+            if let Some(pipeline) = gpu.image_pipeline {
+                self.device.release_graphics_pipeline(&pipeline);
+            }
+            if let Some(pipeline) = gpu.text_pipeline {
+                self.device.release_graphics_pipeline(&pipeline);
+            }
+            if let Some(layout) = gpu.text_descriptor_layout {
+                self.device.release_descriptor_set_layout(&layout);
+            }
+            self.device.release_graphics_pipeline(&gpu.pipeline);
+            self.device
+                .release_descriptor_set_layout(&gpu.descriptor_layout);
+            self.device.release_buffer(&gpu.uniform_buffer);
+            self.device.release_buffer(&gpu.vertex_buffer);
+            self.device.release_buffer(&gpu.index_buffer);
+        }
+
+        if let Some(pass) = self.pass.take() {
+            self.device.release_render_pass(pass.render_pass());
+        }
+
+        for (_, fb) in self.presentation_framebuffers.drain() {
+            self.device.release_framebuffer(&fb);
+        }
+        for (_, set) in self.image_descriptor_sets.drain() {
+            self.device.release_descriptor_set(&set);
+        }
+        self.image_descriptor_sets_written.clear();
+        for (_, view) in self.image_views.drain() {
+            self.device.release_texture_view(&view);
+        }
+        if let Some(view) = self.atlas_view.take() {
+            self.device.release_texture_view(&view);
+        }
+        if let Some((atlas, _, _)) = self.atlas.take() {
+            self.device.release_texture(&atlas);
+        }
+        if let Some(sampler) = self.ui_sampler.take() {
+            self.device.release_sampler(&sampler);
+        }
+
+        self.text_descriptors_written = false;
+        self.transitioned_images.clear();
+        self.last_geometry_hash = None;
+        self.last_projection = None;
+        self.initialized = false;
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
@@ -1197,6 +1332,14 @@ impl UiRenderer {
         if let Some(pass) = self.pass.as_mut() {
             pass.resize(width, height);
         }
+        if self.ui_config.screen_width != width || self.ui_config.screen_height != height {
+            self.needs_rebuild = true;
+            // Bug #985: cached presentation framebuffers are sized to old extent;
+            // release them so resized frames rebuild correct framebuffers.
+            for (_, fb) in self.presentation_framebuffers.drain() {
+                self.device.release_framebuffer(&fb);
+            }
+        }
         self.ui_config.screen_width = width;
         self.ui_config.screen_height = height;
     }
@@ -1205,6 +1348,9 @@ impl UiRenderer {
     pub fn submit_commands(&mut self, commands: Vec<UiCommand>) -> UiResult<()> {
         if !self.initialized {
             return Err(UiError::RendererNotInitialized);
+        }
+        if !commands.is_empty() {
+            self.needs_rebuild = true;
         }
         self.command_queue.extend(commands);
         Ok(())
@@ -1215,21 +1361,44 @@ impl UiRenderer {
             return Err(UiError::RendererNotInitialized);
         }
         self.elements.insert(element.id, element);
+        self.needs_rebuild = true;
         Ok(())
     }
 
     pub fn remove_element(&mut self, id: UiElementId) -> Option<UiElement> {
-        self.elements.remove(&id)
+        let removed = self.elements.remove(&id);
+        if removed.is_some() {
+            self.needs_rebuild = true;
+        }
+        removed
     }
 
     pub fn clear_elements(&mut self) {
+        if !self.elements.is_empty() {
+            self.needs_rebuild = true;
+        }
         self.elements.clear();
     }
 
     pub fn add_texture(&mut self, id: u64, texture: Arc<crate::resource::Texture>) {
+        if let Some(existing) = self.texture_cache.get(&id) {
+            if Arc::ptr_eq(existing, &texture) {
+                // Bug №835: same texture identity+id - keep cached view/set/write state.
+                return;
+            }
+        }
+        self.needs_rebuild = true;
         // A newly registered image has not been moved to the sampled layout yet,
         // even if an earlier texture carried the same id.
         self.transitioned_images.remove(&id);
+        // Bug №835: invalidate cached view/descriptor for replaced texture id.
+        if let Some(view) = self.image_views.remove(&id) {
+            self.device.release_texture_view(&view);
+        }
+        if let Some(set) = self.image_descriptor_sets.remove(&id) {
+            self.device.release_descriptor_set(&set);
+        }
+        self.image_descriptor_sets_written.remove(&id);
         self.texture_cache.insert(id, texture);
     }
 
@@ -1243,6 +1412,7 @@ impl UiRenderer {
         if self.default_font.is_none() {
             self.default_font = Some(name.to_string());
         }
+        self.needs_rebuild = true;
     }
 
     /// Attach the glyph atlas the fonts were rasterised into.
@@ -1250,13 +1420,38 @@ impl UiRenderer {
     /// Dimensions are in texels and are required: glyph rectangles from the
     /// layout are texel rectangles and cannot be turned into UVs without them.
     pub fn set_atlas(&mut self, texture: Arc<crate::resource::Texture>, width: u32, height: u32) {
+        if let Some((old, ow, oh)) = self.atlas.as_ref() {
+            if Arc::ptr_eq(old, &texture) && *ow == width && *oh == height {
+                return;
+            }
+        }
+        if let Some(view) = self.atlas_view.take() {
+            self.device.release_texture_view(&view);
+        }
+        if let Some((old, _, _)) = self.atlas.take() {
+            if !Arc::ptr_eq(&old, &texture) {
+                self.device.release_texture(&old);
+            }
+        }
         self.atlas = Some((texture, width, height));
+        self.text_descriptors_written = false; // Bug #801/#835
+        self.needs_rebuild = true;
     }
 
     /// Remove the atlas. Subsequent text is reported as skipped rather than
     /// sampling a texture that is no longer bound.
     pub fn clear_atlas(&mut self) {
-        self.atlas = None;
+        let had_atlas = self.atlas.is_some() || self.atlas_view.is_some();
+        if let Some(view) = self.atlas_view.take() {
+            self.device.release_texture_view(&view);
+        }
+        if let Some((atlas, _, _)) = self.atlas.take() {
+            self.device.release_texture(&atlas);
+        }
+        self.text_descriptors_written = false; // Bug #801/#835
+        if had_atlas {
+            self.needs_rebuild = true;
+        }
     }
 
     pub fn has_atlas(&self) -> bool {
@@ -1267,7 +1462,12 @@ impl UiRenderer {
     /// font installer: glyph coverage is single-channel, the fragment shader
     /// samples it as alpha, and `R8` keeps three quarters of the bytes from
     /// being replicated colour.
-    fn create_atlas_texture(&self, pixels: &[u8], width: u32, height: u32) -> UiResult<Arc<crate::resource::Texture>> {
+    fn create_atlas_texture(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> UiResult<Arc<crate::resource::Texture>> {
         let texture = self
             .device
             .create_texture(
@@ -1352,11 +1552,24 @@ impl UiRenderer {
         // measure it. Cloning a layout is a Vec of small Copy structs, cheaper
         // than laying the same string out twice.
         self.pending_text.push((layout.clone(), style.color));
+        self.needs_rebuild = true;
         Some(layout)
     }
 
     pub fn remove_texture(&mut self, id: u64) -> Option<Arc<crate::resource::Texture>> {
-        self.texture_cache.remove(&id)
+        self.transitioned_images.remove(&id);
+        if let Some(view) = self.image_views.remove(&id) {
+            self.device.release_texture_view(&view);
+        }
+        if let Some(set) = self.image_descriptor_sets.remove(&id) {
+            self.device.release_descriptor_set(&set);
+        }
+        self.image_descriptor_sets_written.remove(&id);
+        let removed = self.texture_cache.remove(&id);
+        if removed.is_some() {
+            self.needs_rebuild = true;
+        }
+        removed
     }
 
     /// Turn the queued commands and elements into draw batches.
@@ -1403,14 +1616,16 @@ impl UiRenderer {
                 .and_then(|g| g.text_pipeline.as_ref())
                 .is_some();
         if can_draw_text {
-            let (_, aw, ah) = self.atlas.as_ref().expect("checked above").clone();
-            for (layout, color) in &pending {
-                b.text(&UiTextDraw {
-                    layout,
-                    color: *color,
-                    atlas_width: aw as f32,
-                    atlas_height: ah as f32,
-                });
+            if let Some((_, aw, ah)) = self.atlas.as_ref() {
+                let (aw, ah) = (*aw as f32, *ah as f32);
+                for (layout, color) in &pending {
+                    b.text(&UiTextDraw {
+                        layout,
+                        color: *color,
+                        atlas_width: aw,
+                        atlas_height: ah,
+                    });
+                }
             }
         } else {
             b.skipped += pending.len() as u32;
@@ -1427,7 +1642,8 @@ impl UiRenderer {
         // immediate path uses - one code path means one set of bugs rather than
         // two that agree today and drift tomorrow.
         let mut retained_text: Vec<(super::text::UiTextLayout, [f32; 4])> = Vec::new();
-        let rects = super::layout::resolve_rects(&self.elements, (0.0, 0.0, width as f32, height as f32));
+        let rects =
+            super::layout::resolve_rects(&self.elements, (0.0, 0.0, width as f32, height as f32));
         for id in ids {
             let Some(element) = self.elements.get(&id) else {
                 continue;
@@ -1451,14 +1667,16 @@ impl UiRenderer {
         // Retained text is resolved after the immediate text, in draw order, so
         // the two streams merge into one set of glyph batches.
         if can_draw_text && !retained_text.is_empty() {
-            let (_, aw, ah) = self.atlas.as_ref().expect("checked above").clone();
-            for (layout, color) in &retained_text {
-                b.text(&UiTextDraw {
-                    layout,
-                    color: *color,
-                    atlas_width: aw as f32,
-                    atlas_height: ah as f32,
-                });
+            if let Some((_, aw, ah)) = self.atlas.as_ref() {
+                let (aw, ah) = (*aw as f32, *ah as f32);
+                for (layout, color) in &retained_text {
+                    b.text(&UiTextDraw {
+                        layout,
+                        color: *color,
+                        atlas_width: aw,
+                        atlas_height: ah,
+                    });
+                }
             }
         } else if !can_draw_text {
             b.skipped += retained_text.len() as u32;
@@ -1472,7 +1690,7 @@ impl UiRenderer {
             indices: b.index_total as u32,
             skipped: b.skipped,
         };
-// Collected before the other fields are moved out of the builder.
+        // Collected before the other fields are moved out of the builder.
         let images = b.flush_images();
         (
             UiDrawBatches {
@@ -1495,7 +1713,14 @@ impl UiRenderer {
         out_text: &mut Vec<(super::text::UiTextLayout, [f32; 4])>,
     ) {
         match command {
-            UiCommand::Rectangle { x, y, width: w, height: h, color, corner_radius } => {
+            UiCommand::Rectangle {
+                x,
+                y,
+                width: w,
+                height: h,
+                color,
+                corner_radius,
+            } => {
                 if *corner_radius > 0.0 {
                     // Rounded corners need a signed-distance shader; a square
                     // quad is closer to the intent than silently ignoring the
@@ -1513,9 +1738,14 @@ impl UiRenderer {
                 thickness,
                 corner_radius: _,
             } => b.outline(*x, *y, *w, *h, *thickness, *color),
-            UiCommand::Line { x1, y1, x2, y2, color, thickness } => {
-                b.line(*x1, *y1, *x2, *y2, *thickness, *color)
-            }
+            UiCommand::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                color,
+                thickness,
+            } => b.line(*x1, *y1, *x2, *y2, *thickness, *color),
             UiCommand::ProgressBar {
                 x,
                 y,
@@ -1568,7 +1798,12 @@ impl UiRenderer {
                     );
                 }
             }
-            UiCommand::ScissorBegin { x, y, width: w, height: h } => {
+            UiCommand::ScissorBegin {
+                x,
+                y,
+                width: w,
+                height: h,
+            } => {
                 b.scissor_stack.push(b.scissor);
                 b.scissor = UiBuilder::clamp_scissor((*x, *y, *w, *h), width, height);
             }
@@ -1626,7 +1861,16 @@ impl UiRenderer {
                 color,
             } => {
                 if textures.contains_key(texture_id) {
-                    b.image_quad(*texture_id, *x, *y, *width, *height, *uv_min, *uv_max, *color);
+                    b.image_quad(
+                        *texture_id,
+                        *x,
+                        *y,
+                        *width,
+                        *height,
+                        *uv_min,
+                        *uv_max,
+                        *color,
+                    );
                 } else {
                     // Counted, not drawn. An unknown id is a caller mistake, and
                     // drawing an untextured quad in its place would show a solid
@@ -1637,9 +1881,7 @@ impl UiRenderer {
             }
             // Cursor bookkeeping is the context's concern; by the time commands
             // reach the renderer the positions are already resolved.
-            UiCommand::SetCursor { .. }
-            | UiCommand::PushCursor
-            | UiCommand::PopCursor => {}
+            UiCommand::SetCursor { .. } | UiCommand::PushCursor | UiCommand::PopCursor => {}
         }
     }
 
@@ -1658,10 +1900,12 @@ impl UiRenderer {
         // Anchor and pivot are resolved once per frame in `build`, from the
         // same map the hit test uses. Reading `position` directly here is what
         // made both of those fields do nothing.
-        let (x, y, w, h) = rects
-            .get(&element.id)
-            .copied()
-            .unwrap_or((element.position.0, element.position.1, element.size.0, element.size.1));
+        let (x, y, w, h) = rects.get(&element.id).copied().unwrap_or((
+            element.position.0,
+            element.position.1,
+            element.size.0,
+            element.size.1,
+        ));
         *elements_rendered += 1;
 
         match element.element_type {
@@ -1671,7 +1915,8 @@ impl UiRenderer {
                     c[3] *= element.style.opacity;
                     b.quad(x, y, w, h, c);
                 }
-                if let (Some(border), true) = (element.style.border_color, element.style.border_width > 0.0)
+                if let (Some(border), true) =
+                    (element.style.border_color, element.style.border_width > 0.0)
                 {
                     b.outline(x, y, w, h, element.style.border_width, border);
                 }
@@ -1691,7 +1936,10 @@ impl UiRenderer {
                 }
             }
             UiElementType::Slider => {
-                if let UiElementData::Slider { min, max, value, .. } = &element.data {
+                if let UiElementData::Slider {
+                    min, max, value, ..
+                } = &element.data
+                {
                     let span = max - min;
                     let t = if span.abs() > f32::EPSILON {
                         ((value - min) / span).clamp(0.0, 1.0)
@@ -1712,20 +1960,23 @@ impl UiRenderer {
             }
             UiElementType::Checkbox => {
                 if let UiElementData::Checkbox { checked, .. } = &element.data {
-                    let off = element
-                        .style
-                        .background_color
-                        .unwrap_or_else(|| theme.get_button_color(super::theme::ButtonState::Normal));
-                    let on = element
-                        .style
-                        .foreground_color
-                        .unwrap_or_else(|| theme.get_button_color(super::theme::ButtonState::Hover));
+                    let off = element.style.background_color.unwrap_or_else(|| {
+                        theme.get_button_color(super::theme::ButtonState::Normal)
+                    });
+                    let on = element.style.foreground_color.unwrap_or_else(|| {
+                        theme.get_button_color(super::theme::ButtonState::Hover)
+                    });
                     b.quad(x, y, w, h, if *checked { on } else { off });
                 }
             }
             UiElementType::Button => {
-                if let UiElementData::Button { text: _, normal_color, hover_color, pressed_color, .. } =
-                    &element.data
+                if let UiElementData::Button {
+                    text: _,
+                    normal_color,
+                    hover_color,
+                    pressed_color,
+                    ..
+                } = &element.data
                 {
                     let base = if element.pressed {
                         *pressed_color
@@ -1740,10 +1991,8 @@ impl UiRenderer {
                     if element.hovered || element.focused {
                         // A highlight is the only feedback a pointer-only build can
                         // give; keyboard focus reuses it via the same border.
-                        let highlight = element
-                            .style
-                            .border_color
-                            .unwrap_or_else(|| theme.accent());
+                        let highlight =
+                            element.style.border_color.unwrap_or_else(|| theme.accent());
                         b.outline(x, y, w, h, 1.0, highlight);
                     }
                 }
@@ -1763,10 +2012,7 @@ impl UiRenderer {
                     // Focus is shown as an accent border, so the caret — and the
                     // text — are not the only cues.
                     if element.focused {
-                        let accent = element
-                            .style
-                            .border_color
-                            .unwrap_or_else(|| theme.accent());
+                        let accent = element.style.border_color.unwrap_or_else(|| theme.accent());
                         b.outline(x, y, w, h, 2.0, accent);
                     }
                 }
@@ -1778,10 +2024,9 @@ impl UiRenderer {
                     // rather than a circle: this pipeline has no round primitive,
                     // and a square that fills on selection is unambiguous next to a
                     // checkbox in the same list.
-                    let off = element
-                        .style
-                        .background_color
-                        .unwrap_or_else(|| theme.get_button_color(super::theme::ButtonState::Normal));
+                    let off = element.style.background_color.unwrap_or_else(|| {
+                        theme.get_button_color(super::theme::ButtonState::Normal)
+                    });
                     let on = element
                         .style
                         .foreground_color
@@ -1813,12 +2058,12 @@ impl UiRenderer {
                         element
                             .style
                             .background_color
-.unwrap_or_else(|| theme.muted()),
-                      );
-                      let thumb = element
-                          .style
-                          .foreground_color
-                          .unwrap_or_else(|| theme.border());
+                            .unwrap_or_else(|| theme.muted()),
+                    );
+                    let thumb = element
+                        .style
+                        .foreground_color
+                        .unwrap_or_else(|| theme.border());
                     let fraction = |visible: f32, content: f32| -> f32 {
                         if content > 0.0 && content.is_finite() {
                             (visible / content).clamp(0.0, 1.0)
@@ -1851,7 +2096,11 @@ impl UiRenderer {
                 }
             }
             UiElementType::Dropdown => {
-                if let UiElementData::Dropdown { selected_index, items, is_open } = &element.data
+                if let UiElementData::Dropdown {
+                    selected_index,
+                    items,
+                    is_open,
+                } = &element.data
                 {
                     let bg = element
                         .style
@@ -1887,7 +2136,11 @@ impl UiRenderer {
                 }
             }
             UiElementType::ListView => {
-                if let UiElementData::ListView { items, selected_indices } = &element.data {
+                if let UiElementData::ListView {
+                    items,
+                    selected_indices,
+                } = &element.data
+                {
                     let bg = element
                         .style
                         .background_color
@@ -1912,7 +2165,12 @@ impl UiRenderer {
                 }
             }
             UiElementType::GridView => {
-                if let UiElementData::GridView { columns, items, selected_indices } = &element.data {
+                if let UiElementData::GridView {
+                    columns,
+                    items,
+                    selected_indices,
+                } = &element.data
+                {
                     let bg = element
                         .style
                         .background_color
@@ -1986,9 +2244,17 @@ impl UiRenderer {
                 // that machinery exists now - `image_descriptor_set` and
                 // `write_image_descriptors`. A retained image takes the same path
                 // as `UiCommand::Image`, so the two cannot drift apart.
-                if let UiElementData::Image { texture_id, uv_min, uv_max } = &element.data {
+                if let UiElementData::Image {
+                    texture_id,
+                    uv_min,
+                    uv_max,
+                } = &element.data
+                {
                     if textures.contains_key(texture_id) {
-                        let color = element.style.foreground_color.unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                        let color = element
+                            .style
+                            .foreground_color
+                            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                         b.image_quad(*texture_id, x, y, w, h, *uv_min, *uv_max, color);
                     } else {
                         b.skipped += 1;
@@ -2006,6 +2272,7 @@ impl UiRenderer {
     /// Replaces the fallback theme.
     pub fn set_theme(&mut self, theme: super::theme::UiTheme) {
         self.theme = theme;
+        self.needs_rebuild = true;
     }
 
     /// The names of the themes that can be selected.
@@ -2027,6 +2294,7 @@ impl UiRenderer {
             return false;
         }
         self.theme = self.themes.current().clone();
+        self.needs_rebuild = true;
         true
     }
 
@@ -2037,6 +2305,7 @@ impl UiRenderer {
     /// flags - doing it on arrival is how an element ends up stuck pressed.
     pub fn push_input_event(&mut self, event: super::input::UiInputEvent) {
         self.pending_input.push(event);
+        self.needs_rebuild = true;
     }
 
     /// The retained element tree.
@@ -2078,8 +2347,8 @@ impl UiRenderer {
     /// argument.
     pub fn debug_visible_bytes(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         let gpu = self.gpu.as_ref()?;
-        let uniform = self.device.buffer_data(&gpu.uniform_buffer)?.to_vec();
-        let vertices = self.device.buffer_data(&gpu.vertex_buffer)?.to_vec();
+        let uniform = self.device.buffer_data(&gpu.uniform_buffer)?;
+        let vertices = self.device.buffer_data(&gpu.vertex_buffer)?;
         Some((uniform, vertices))
     }
 
@@ -2108,9 +2377,23 @@ impl UiRenderer {
         target: Option<&UiRenderTarget>,
     ) -> UiResult<bool> {
         let Some(target) = target else {
-            // Nothing to draw into: headless, or the chain was rebuilt this
-            // frame. Recording against a guessed-at image is worse than drawing
-            // nothing.
+            // Bug #986: no-target/headless path must still consume pending input
+            // and command queue to avoid stale state accumulating between frames.
+            let (w, h) = (self.ui_config.screen_width, self.ui_config.screen_height);
+            let events = std::mem::take(&mut self.pending_input);
+            self.interaction = super::input::update(
+                &mut self.elements,
+                &mut self.input,
+                &events,
+                (0.0, 0.0, w as f32, h as f32),
+            );
+            if self.needs_rebuild || !events.is_empty() {
+                // Consume command queue/pending text by building; no GPU target to draw into.
+                let _ = self.build(w, h);
+                // Force next real-target frame to rebuild/upload from current state.
+                self.needs_rebuild = true;
+                self.last_geometry_hash = None;
+            }
             return Ok(false);
         };
 
@@ -2140,11 +2423,22 @@ impl UiRenderer {
         width: u32,
         height: u32,
     ) -> UiResult<bool> {
-        let key = view.backend().map(|b| b.handle).unwrap_or(0);
+        let handle = view.backend().map(|b| b.handle).unwrap_or(0);
+        let key = (handle, width, height);
         if !self.presentation_framebuffers.contains_key(&key) {
-            let render_pass = self
-                .render_pass()
-                .ok_or(UiError::RendererNotInitialized)?;
+            // Bug #985: same view handle with different extent means stale framebuffer.
+            let stale: Vec<(u64, u32, u32)> = self
+                .presentation_framebuffers
+                .keys()
+                .filter(|(h, _, _)| *h == handle)
+                .copied()
+                .collect();
+            for stale_key in stale {
+                if let Some(fb) = self.presentation_framebuffers.remove(&stale_key) {
+                    self.device.release_framebuffer(&fb);
+                }
+            }
+            let render_pass = self.render_pass().ok_or(UiError::RendererNotInitialized)?;
             let framebuffer = self
                 .device
                 .create_gpu_framebuffer(&FramebufferDesc {
@@ -2209,10 +2503,8 @@ impl UiRenderer {
         framebuffer: Option<&Framebuffer>,
         extent: Option<(u32, u32)>,
     ) -> UiResult<bool> {
-        let (width, height) = extent.unwrap_or((
-            self.ui_config.screen_width,
-            self.ui_config.screen_height,
-        ));
+        let (width, height) =
+            extent.unwrap_or((self.ui_config.screen_width, self.ui_config.screen_height));
         let target: Option<&UiRenderTarget> = None;
 
         if !self.initialized {
@@ -2252,74 +2544,104 @@ impl UiRenderer {
             (0.0, 0.0, width as f32, height as f32),
         );
 
-        let (batches, build) = self.build(width, height);
+        // Bug #801: rebuild/flatten/hash only when something affecting UI output
+        // changed. Input events may mutate hover/pressed state, so they count.
+        let rebuild = self.needs_rebuild || !events.is_empty();
+        let (vertex_count, index_count, geometry_spans, text_spans, image_spans, build, fresh_hash) =
+            if rebuild {
+                let (batches, build) = self.build(width, height);
 
-        // Flatten both streams into one pair of buffers. Scissors are re-emitted
-        // at the batch boundaries below, so the split is what carries them, not
-        // the upload.
-        let mut vertices: Vec<UiVertex> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
-        let mut geometry_spans: Vec<UiSpan> = Vec::with_capacity(batches.geometry.len());
-        let mut text_spans: Vec<UiSpan> = Vec::with_capacity(batches.text.len());
+                // Flatten both streams into one pair of buffers. Scissors are re-emitted
+                // at the batch boundaries below, so the split is what carries them, not
+                // the upload.
+                let mut vertices: Vec<UiVertex> = Vec::new();
+                let mut indices: Vec<u32> = Vec::new();
+                let mut geometry_spans: Vec<UiSpan> = Vec::with_capacity(batches.geometry.len());
+                let mut text_spans: Vec<UiSpan> = Vec::with_capacity(batches.text.len());
 
-        for batch in &batches.geometry {
-            let first = indices.len() as u32;
-            let base = vertices.len() as u32;
-            for &i in &batch.indices {
-                indices.push(base + i);
-            }
-            vertices.extend_from_slice(&batch.vertices);
-            geometry_spans.push((first, batch.indices.len() as u32, batch.scissor));
-        }
-        // Text starts after the geometry so its indices need no rebasing against
-        // a second vertex array.
-        for batch in &batches.text {
-            let first = indices.len() as u32;
-            let base = vertices.len() as u32;
-            for &i in &batch.indices {
-                indices.push(base + i);
-            }
-            vertices.extend_from_slice(&batch.vertices);
-            text_spans.push((first, batch.indices.len() as u32, batch.scissor));
-        }
-
-        // Images come last, one group per texture, each with its own descriptor
-        // set. The texture id travels with the span because the draw has to bind
-        // the set that samples it.
-        let mut image_spans: Vec<(u64, UiSpan)> = Vec::with_capacity(batches.images.len());
-        for (texture_id, batch) in &batches.images {
-            if !self.texture_cache.contains_key(texture_id) {
-                continue;
-            }
-            let first = indices.len() as u32;
-            let base = vertices.len() as u32;
-            for &i in &batch.indices {
-                indices.push(base + i);
-            }
-            vertices.extend_from_slice(&batch.vertices);
-            image_spans.push((
-                *texture_id,
-                (first, batch.indices.len() as u32, batch.scissor),
-            ));
-        }
-        image_spans.retain(|(_, span)| span.1 > 0);
-
-        // The sampler descriptors declare `ShaderReadOnlyOptimal`, but a texture
-        // is left in the transfer layout its upload wrote through. Move each one
-        // the first time it is sampled, and record that it has been moved so a
-        // later frame does not name `TransferDstOptimal` as the old layout of an
-        // image that is already readable. Collected here, before the render pass
-        // begins and before `gpu` is borrowed: a sampled texture is not the pass
-        // attachment, so its layout change belongs outside the pass.
-        let mut sample_transitions: Vec<Texture> = Vec::new();
-        {
-            let mut already_named: HashSet<u64> = HashSet::new();
-            for &(texture_id, _) in &image_spans {
-                if !already_named.insert(texture_id)
-                    || self.transitioned_images.contains(&texture_id)
-                {
-                    continue;
+                for batch in &batches.geometry {
+                    let first = indices.len() as u32;
+                    let base = vertices.len() as u32;
+                    for &i in &batch.indices {
+                        indices.push(base + i);
+                    }
+                    vertices.extend_from_slice(&batch.vertices);
+                    geometry_spans.push((first, batch.indices.len() as u32, batch.scissor));
                 }
+                // Text starts after the geometry so its indices need no rebasing against
+                // a second vertex array.
+                for batch in &batches.text {
+                    let first = indices.len() as u32;
+                    let base = vertices.len() as u32;
+                    for &i in &batch.indices {
+                        indices.push(base + i);
+                    }
+                    vertices.extend_from_slice(&batch.vertices);
+                    text_spans.push((first, batch.indices.len() as u32, batch.scissor));
+                }
+
+                // Images come last, one group per texture, each with its own descriptor
+                // set. The texture id travels with the span because the draw has to bind
+                // the set that samples it.
+                let mut image_spans: Vec<(u64, UiSpan)> = Vec::with_capacity(batches.images.len());
+                for (texture_id, batch) in &batches.images {
+                    if !self.texture_cache.contains_key(texture_id) {
+                        continue;
+                    }
+                    let first = indices.len() as u32;
+                    let base = vertices.len() as u32;
+                    for &i in &batch.indices {
+                        indices.push(base + i);
+                    }
+                    vertices.extend_from_slice(&batch.vertices);
+                    image_spans.push((
+                        *texture_id,
+                        (first, batch.indices.len() as u32, batch.scissor),
+                    ));
+                }
+                image_spans.retain(|(_, span)| span.1 > 0);
+
+                let vertex_count = vertices.len();
+                let index_count = indices.len();
+                let fresh_hash = hash_geometry(&vertices, &indices);
+                self.cached_vertices = vertices;
+                self.cached_indices = indices;
+                self.cached_geometry_spans = geometry_spans.clone();
+                self.cached_text_spans = text_spans.clone();
+                self.cached_image_spans = image_spans.clone();
+                self.cached_build = build;
+                self.needs_rebuild = false;
+                (
+                    vertex_count,
+                    index_count,
+                    geometry_spans,
+                    text_spans,
+                    image_spans,
+                    build,
+                    Some(fresh_hash),
+                )
+            } else {
+                (
+                    self.cached_vertices.len(),
+                    self.cached_indices.len(),
+                    self.cached_geometry_spans.clone(),
+                    self.cached_text_spans.clone(),
+                    self.cached_image_spans.clone(),
+                    self.cached_build,
+                    None,
+                )
+            };
+
+        // Resolve image groups and collect first-use layout transitions in one
+        // pass. Sampler descriptors declare `ShaderReadOnlyOptimal`, but an
+        // uploaded/cleared image arrives in `TransferDstOptimal`; move it once
+        // before the render pass begins. Descriptor sets are resolved here too,
+        // before `gpu` is borrowed immutably for recording.
+        let mut sample_transitions: Vec<Texture> = Vec::new();
+        let mut image_groups: Vec<(DescriptorSet, Vec<UiSpan>)> = Vec::new();
+        let mut last_image_id: Option<u64> = None;
+        for (texture_id, span) in image_spans.iter().copied() {
+            if !self.transitioned_images.contains(&texture_id) {
                 if let Some(texture) = self.texture_cache.get(&texture_id) {
                     // A CPU-only texture has no image to move.
                     if texture.backend().is_some() {
@@ -2328,29 +2650,23 @@ impl UiRenderer {
                     }
                 }
             }
-        }
 
-        // Resolve every group's descriptor set here, before `gpu` is borrowed for
-        // the recording below. Doing it later would need `&mut self` while the
-        // buffers are borrowed immutably by the closures that emit the binds.
-        let mut image_groups: Vec<(DescriptorSet, Vec<UiSpan>)> = Vec::new();
-        let mut last_image_id: Option<u64> = None;
-        for (texture_id, span) in image_spans.iter().copied() {
-            let set = self.image_descriptor_set(texture_id)?;
-            self.write_image_descriptors(&set, texture_id)?;
-            match image_groups.last_mut() {
-                Some((_, spans)) if last_image_id == Some(texture_id) => {
+            // Consecutive spans of the same texture reuse the last group; the
+            // descriptor set was already resolved and written on first sight.
+            if last_image_id == Some(texture_id) {
+                if let Some((_, spans)) = image_groups.last_mut() {
                     spans.push(span);
-                }
-                _ => {
-                    last_image_id = Some(texture_id);
-                    image_groups.push((set, vec![span]));
+                    continue;
                 }
             }
+            let set = self.image_descriptor_set(texture_id)?;
+            if !self.image_descriptor_sets_written.contains(&texture_id) {
+                self.write_image_descriptors(&set, texture_id)?;
+                self.image_descriptor_sets_written.insert(texture_id);
+            }
+            last_image_id = Some(texture_id);
+            image_groups.push((set, vec![span]));
         }
-
-        let vertex_count = vertices.len();
-        let index_count = indices.len();
 
         if index_count == 0 {
             self.stats = UiRenderStats {
@@ -2379,19 +2695,49 @@ impl UiRenderer {
         // Grow before uploading: the bound buffers must cover the whole frame.
         self.upload_geometry(vertex_count, index_count)?;
 
-        let gpu = self
-            .gpu
-            .as_ref()
-            .ok_or(UiError::RendererNotInitialized)?;
-        self.device
-            .upload_buffer(&gpu.uniform_buffer, &projection)
-            .map_err(|e| UiError::BackendError(format!("UI uniform upload: {e}")))?;
-        self.device
-            .upload_buffer(&gpu.vertex_buffer, &vertices)
-            .map_err(|e| UiError::BackendError(format!("UI vertex upload: {e}")))?;
-        self.device
-            .upload_buffer(&gpu.index_buffer, &indices)
-            .map_err(|e| UiError::BackendError(format!("UI index upload: {e}")))?;
+        // Bug №835/#801: write text descriptors before taking a long-lived immutable
+        // borrow of `self.gpu` for command recording. Skip rewrite when unchanged.
+        if !text_spans.is_empty() && !self.text_descriptors_written {
+            let text_info = {
+                let gpu = self.gpu.as_ref().ok_or(UiError::RendererNotInitialized)?;
+                (gpu.text_pipeline.clone(), gpu.text_descriptor_set.clone())
+            };
+            if let (Some(pipeline), Some(set)) = text_info {
+                if let Some((texture, _, _)) = self.atlas.clone() {
+                    self.write_text_descriptors(&pipeline, &set, &texture)?;
+                    self.text_descriptors_written = true;
+                }
+            }
+        }
+
+        let (geometry_changed, geometry_hash) = match fresh_hash {
+            Some(h) => (self.last_geometry_hash != Some(h), Some(h)),
+            None if self.last_geometry_hash.is_some() => (false, None),
+            None => {
+                let h = hash_geometry(&self.cached_vertices, &self.cached_indices);
+                (self.last_geometry_hash != Some(h), Some(h))
+            }
+        };
+        let projection_changed = self.last_projection != Some(projection);
+
+        let gpu = self.gpu.as_ref().ok_or(UiError::RendererNotInitialized)?;
+        if projection_changed {
+            self.device
+                .upload_buffer(&gpu.uniform_buffer, &projection)
+                .map_err(|e| UiError::BackendError(format!("UI uniform upload: {e}")))?;
+            self.last_projection = Some(projection);
+        }
+        if geometry_changed {
+            self.device
+                .upload_buffer(&gpu.vertex_buffer, &self.cached_vertices)
+                .map_err(|e| UiError::BackendError(format!("UI vertex upload: {e}")))?;
+            self.device
+                .upload_buffer(&gpu.index_buffer, &self.cached_indices)
+                .map_err(|e| UiError::BackendError(format!("UI index upload: {e}")))?;
+            if let Some(h) = geometry_hash {
+                self.last_geometry_hash = Some(h);
+            }
+        }
 
         // One-shot dump of what is actually uploaded. A correct pass, viewport,
         // scissor and draw that rasterise nothing are the signature of degenerate
@@ -2399,23 +2745,38 @@ impl UiRenderer {
         if std::env::var_os("UI_SPIKE_DUMP").is_some()
             && DUMP_DONE.swap(true, std::sync::atomic::Ordering::Relaxed) == false
         {
-            eprintln!("[ui] upload: {} verts, {} indices", vertices.len(), indices.len());
-            for (i, v) in vertices.iter().take(4).enumerate() {
+            eprintln!(
+                "[ui] upload: {} verts, {} indices",
+                self.cached_vertices.len(),
+                self.cached_indices.len()
+            );
+            for (i, v) in self.cached_vertices.iter().take(4).enumerate() {
                 eprintln!(
                     "  v[{i}] pos=({:.3},{:.3}) uv=({:.3},{:.3}) color=({:.2},{:.2},{:.2},{:.2})",
-                    v.position[0], v.position[1], v.tex_coords[0], v.tex_coords[1],
-                    v.color[0], v.color[1], v.color[2], v.color[3]
+                    v.position[0],
+                    v.position[1],
+                    v.tex_coords[0],
+                    v.tex_coords[1],
+                    v.color[0],
+                    v.color[1],
+                    v.color[2],
+                    v.color[3]
                 );
             }
-            eprintln!("  i[..] = {:?}", &indices[..indices.len().min(6)]);
+            eprintln!(
+                "  i[..] = {:?}",
+                &self.cached_indices[..self.cached_indices.len().min(6)]
+            );
             // Which buffers are actually bound, and what reached the mapped
             // memory. If the upload never lands, every vertex is (0,0), the quad
             // collapses to a point and nothing rasterises - with no validation
             // error, because nothing Vulkan sees is actually invalid.
             if let Some(gpu) = self.gpu.as_ref() {
                 if let Some(bytes) = self.device.buffer_data(&gpu.vertex_buffer) {
-                    let head: Vec<String> =
-                        bytes[..16.min(bytes.len())].iter().map(|b| b.to_string()).collect();
+                    let head: Vec<String> = bytes[..16.min(bytes.len())]
+                        .iter()
+                        .map(|b| b.to_string())
+                        .collect();
                     eprintln!("  vbuf[0..16] bytes = [{}]", head.join(", "));
                 }
                 if let Some(bytes) = self.device.buffer_data(&gpu.index_buffer) {
@@ -2439,7 +2800,9 @@ impl UiRenderer {
             );
         }
 
-        let mut commands: Vec<Command> = Vec::with_capacity(20 + geometry_spans.len() + text_spans.len());        if self.config.debug_label {
+        let mut commands: Vec<Command> =
+            Vec::with_capacity(20 + geometry_spans.len() + text_spans.len());
+        if self.config.debug_label {
             commands.push(Command::BeginDebugLabel {
                 label: "ui".into(),
                 color: [0.0, 0.85, 0.35, 1.0],
@@ -2457,19 +2820,22 @@ impl UiRenderer {
             if let Some((old_layout, src_stage, src_access)) =
                 sample_transition_barrier(self.device.texture_layout(texture))
             {
-                commands.push(Command::PipelineBarrier {
-                    src_stage,
-                    dst_stage: PipelineStage::FRAGMENT_SHADER,
-                    memory_barriers: Vec::new(),
-                    buffer_barriers: Vec::new(),
-                    texture_barriers: vec![TextureBarrier {
-                        texture: texture.clone(),
-                        src_access,
-                        dst_access: AccessFlags::SHADER_READ,
-                        old_layout,
-                        new_layout: TextureLayout::ShaderReadOnlyOptimal,
-                    }],
-                });
+                commands.push(Command::PipelineBarrier(
+                    crate::sync::barrier::PipelineBarrier {
+                        src_stage,
+                        dst_stage: PipelineStage::FRAGMENT_SHADER,
+                        memory_barriers: Vec::new(),
+                        buffer_barriers: Vec::new(),
+                        texture_barriers: vec![TextureBarrier {
+                            texture: texture.clone(),
+                            src_access,
+                            dst_access: AccessFlags::SHADER_READ,
+                            old_layout,
+                            new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                            ..Default::default()
+                        }],
+                    },
+                ));
             }
         }
 
@@ -2515,16 +2881,14 @@ impl UiRenderer {
                 },
                 // One clear value, one attachment.
                 //
-                // This used to be an empty list, which is invalid whenever the
-                // pass declares `LoadOp::Clear` — VUID-VkRenderPassBeginInfo-
-                // clearValueCount-00902 — and leaves the attachment's contents
-                // undefined rather than merely unwritten. Both the presentation
-                // and the offscreen pass clear, so both were affected.
+                // The presentation/overlay pass uses LoadOp::Load (it composites over
+                // the 3D/composed frame), so this value is ignored there. The offscreen
+                // readback pass uses LoadOp::Clear, where VUID-VkRenderPassBeginInfo-
+                // clearValueCount-00902 requires a matching clear value. Providing it
+                // in both cases keeps the record path uniform and safe.
                 //
-                // The colour is fully transparent black: it must not leave a
-                // visible wash where the UI has nothing to draw. The real fix for
-                // an overlay is `LoadOp::Load` with an acquire barrier, so the 3D
-                // frame survives — that is still open, and is tracked separately.
+                // Transparent black avoids a visible wash for the clear case and is
+                // harmless for Load.
                 clear_values: vec![crate::primitives::ClearValue::color(0.0, 0.0, 0.0, 0.0)],
             }));
         }
@@ -2554,9 +2918,9 @@ impl UiRenderer {
 
         let mut draw_calls = 0u32;
         let draw_spans = |commands: &mut Vec<Command>,
-                              spans: &[UiSpan],
-                              previous: &mut Option<Option<(i32, i32, u32, u32)>>,
-                              draw_calls: &mut u32| {
+                          spans: &[UiSpan],
+                          previous: &mut Option<Option<(i32, i32, u32, u32)>>,
+                          draw_calls: &mut u32| {
             for (first_index, count, scissor) in spans.iter().copied() {
                 let scissor = scissor.unwrap_or((0, 0, width, height));
                 // Only emit when it differs: a redundant `SetScissor` between
@@ -2594,7 +2958,12 @@ impl UiRenderer {
             sets: vec![gpu.descriptor_set.clone()],
         });
         bind_buffers(&mut commands);
-        draw_spans(&mut commands, &geometry_spans, &mut previous, &mut draw_calls);
+        draw_spans(
+            &mut commands,
+            &geometry_spans,
+            &mut previous,
+            &mut draw_calls,
+        );
 
         if !text_spans.is_empty() {
             match (
@@ -2602,8 +2971,8 @@ impl UiRenderer {
                 gpu.text_descriptor_set.as_ref(),
                 self.atlas.as_ref(),
             ) {
-                (Some(pipeline), Some(set), Some((texture, _, _))) => {
-                    self.write_text_descriptors(pipeline, set, texture)?;
+                (Some(pipeline), Some(set), Some((_texture, _, _))) => {
+                    // Descriptors written before the long-lived `gpu` borrow (Bug №835).
                     commands.push(Command::BindGraphicsPipeline(pipeline.clone()));
                     commands.push(Command::BindDescriptorSets {
                         pipeline: pipeline.clone(),
@@ -2711,7 +3080,7 @@ impl UiRenderer {
 
     /// Point the text descriptor set at the current atlas and sampler.
     fn write_text_descriptors(
-        &self,
+        &mut self,
         _pipeline: &GraphicsPipeline,
         set: &DescriptorSet,
         atlas: &Arc<crate::resource::Texture>,
@@ -2728,11 +3097,26 @@ impl UiRenderer {
         // validator rejects. Zero leaves anisotropy off, which is what was
         // wanted anyway. The backend predicate is the real bug and is in
         // `src/rhi/backend/vulkan/device.rs`; it should be `> 1.0`.
-        let sampler = self
-            .device
-            .create_sampler(AddressMode::ClampToEdge, FilterMode::Linear, 0.0)
-            .map_err(|e| UiError::BackendError(format!("UI text sampler: {e}")))?;
-        let view = self.gpu_texture_view(atlas)?;
+        let sampler = if let Some(sampler) = &self.ui_sampler {
+            sampler.clone()
+        } else {
+            let sampler = self
+                .device
+                .create_sampler(AddressMode::ClampToEdge, FilterMode::Linear, 0.0)
+                .map_err(|e| UiError::BackendError(format!("UI text sampler: {e}")))?;
+            self.ui_sampler = Some(sampler.clone());
+            sampler
+        };
+        let view = if let Some(view) = &self.atlas_view {
+            view.clone()
+        } else {
+            let view = self
+                .device
+                .create_texture_view(atlas.as_ref(), atlas.create_default_view().desc())
+                .map_err(|e| UiError::BackendError(format!("UI texture view: {e}")))?;
+            self.atlas_view = Some(view.clone());
+            view
+        };
 
         self.device
             .write_descriptors(
@@ -2770,23 +3154,7 @@ impl UiRenderer {
         Ok(())
     }
 
-    /// A GPU-backed view of `texture`, for binding as a sampled image.
-///
-/// Not `Texture::create_view`: that returns a CPU-side handle with no GPU
-/// backing, and the failure surfaces much later as "descriptor texture view has
-/// no GPU backing" when the write is issued — pointing at the descriptor rather
-/// than at the view that was built the wrong way. Going through the device is
-/// what actually allocates the view.
-fn gpu_texture_view(
-    &self,
-    texture: &crate::resource::Texture,
-) -> UiResult<crate::resource::TextureView> {
-    self.device
-        .create_texture_view(texture, texture.create_default_view().desc())
-        .map_err(|e| UiError::BackendError(format!("UI texture view: {e}")))
-}
-
-/// The descriptor set that samples the texture registered under `texture_id`.
+    /// The descriptor set that samples the texture registered under `texture_id`.
     ///
     /// One set per texture, cached, because the layout is the text layout
     /// (uniform, texture, sampler) and only the texture differs between images.
@@ -2814,19 +3182,35 @@ fn gpu_texture_view(
     /// The same three bindings the atlas uses - uniform at 0, sampled texture at
     /// 1, sampler at 2 - so the textured pipeline serves both glyphs and images
     /// without a second layout.
-    fn write_image_descriptors(&self, set: &DescriptorSet, texture_id: u64) -> UiResult<()> {
+    fn write_image_descriptors(&mut self, set: &DescriptorSet, texture_id: u64) -> UiResult<()> {
         use crate::resource::sampler::{AddressMode, FilterMode};
 
         let texture = self
             .texture_cache
             .get(&texture_id)
+            .cloned()
             .ok_or_else(|| UiError::BackendError(format!("unknown UI texture {texture_id}")))?;
         // See `write_text_descriptors` for why the anisotropy argument is 0.
-        let sampler = self
-            .device
-            .create_sampler(AddressMode::ClampToEdge, FilterMode::Linear, 0.0)
-            .map_err(|e| UiError::BackendError(format!("UI image sampler: {e}")))?;
-        let view = self.gpu_texture_view(texture)?;
+        let sampler = if let Some(sampler) = &self.ui_sampler {
+            sampler.clone()
+        } else {
+            let sampler = self
+                .device
+                .create_sampler(AddressMode::ClampToEdge, FilterMode::Linear, 0.0)
+                .map_err(|e| UiError::BackendError(format!("UI image sampler: {e}")))?;
+            self.ui_sampler = Some(sampler.clone());
+            sampler
+        };
+        let view = if let Some(view) = self.image_views.get(&texture_id) {
+            view.clone()
+        } else {
+            let view = self
+                .device
+                .create_texture_view(texture.as_ref(), texture.create_default_view().desc())
+                .map_err(|e| UiError::BackendError(format!("UI texture view: {e}")))?;
+            self.image_views.insert(texture_id, view.clone());
+            view
+        };
         let uniform = self
             .gpu
             .as_ref()
@@ -2878,6 +3262,9 @@ fn gpu_texture_view(
         let index_capacity = grow(old.index_capacity, index_count, MIN_INDEX_CAPACITY);
 
         let (vertex_buffer, index_buffer) = self.build_buffers(vertex_capacity, index_capacity)?;
+        // Release replaced buffers now; dropping handles would leak backend objects.
+        self.device.release_buffer(&old.vertex_buffer);
+        self.device.release_buffer(&old.index_buffer);
         self.gpu = Some(UiGpu {
             vertex_buffer,
             index_buffer,
@@ -2885,8 +3272,32 @@ fn gpu_texture_view(
             index_capacity,
             ..old
         });
+        // New buffers are empty; force reupload on next draw.
+        self.last_geometry_hash = None;
         Ok(())
     }
+}
+
+fn hash_geometry(vertices: &[UiVertex], indices: &[u32]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    vertices.len().hash(&mut hasher);
+    indices.len().hash(&mut hasher);
+    // UiVertex is #[repr(C)] POD (f32 fields only, no padding). Hash raw bytes for speed.
+    let vbytes = unsafe {
+        std::slice::from_raw_parts(
+            vertices.as_ptr() as *const u8,
+            std::mem::size_of_val(vertices),
+        )
+    };
+    hasher.write(vbytes);
+    let ibytes = unsafe {
+        std::slice::from_raw_parts(
+            indices.as_ptr() as *const u8,
+            std::mem::size_of_val(indices),
+        )
+    };
+    hasher.write(ibytes);
+    hasher.finish()
 }
 
 fn grow(current: usize, needed: usize, minimum: usize) -> usize {
@@ -2916,8 +3327,7 @@ mod tests {
         assert!(matches!(stage, PipelineStage::TRANSFER));
         assert!(matches!(access, AccessFlags::TRANSFER_WRITE));
 
-        let (old, _, access) =
-            sample_transition_barrier(Some(TextureLayout::Undefined)).unwrap();
+        let (old, _, access) = sample_transition_barrier(Some(TextureLayout::Undefined)).unwrap();
         assert!(matches!(old, TextureLayout::Undefined));
         // A transition out of `Undefined` carries no source access at all.
         assert!(matches!(access, AccessFlags::NONE));
@@ -3194,29 +3604,69 @@ mod tests {
         use crate::ui::elements::{UiElementData, UiElementType};
 
         let cases: Vec<(&str, UiElementType, UiElementData)> = vec![
-            ("radio unchecked", UiElementType::RadioButton, UiElementData::RadioButton {
-                checked: false, label: "a".into(), group: "g".into(),
-            }),
-            ("radio checked", UiElementType::RadioButton, UiElementData::RadioButton {
-                checked: true, label: "a".into(), group: "g".into(),
-            }),
-            ("scroll", UiElementType::ScrollContainer, UiElementData::ScrollContainer {
-                scroll_x: 0.0, scroll_y: 20.0, scroll_width: 100.0, scroll_height: 400.0,
-            }),
-            ("dropdown closed", UiElementType::Dropdown, UiElementData::Dropdown {
-                selected_index: Some(1), items: vec!["a".into(), "b".into()], is_open: false,
-            }),
-            ("dropdown open", UiElementType::Dropdown, UiElementData::Dropdown {
-                selected_index: Some(0), items: vec!["a".into(), "b".into()], is_open: true,
-            }),
-            ("list", UiElementType::ListView, UiElementData::ListView {
-                items: vec!["a".into(), "b".into(), "c".into()], selected_indices: vec![1],
-            }),
-            ("grid", UiElementType::GridView, UiElementData::GridView {
-                columns: 3,
-                items: vec!["a".into(), "b".into(), "c".into(), "d".into()],
-                selected_indices: vec![2],
-            }),
+            (
+                "radio unchecked",
+                UiElementType::RadioButton,
+                UiElementData::RadioButton {
+                    checked: false,
+                    label: "a".into(),
+                    group: "g".into(),
+                },
+            ),
+            (
+                "radio checked",
+                UiElementType::RadioButton,
+                UiElementData::RadioButton {
+                    checked: true,
+                    label: "a".into(),
+                    group: "g".into(),
+                },
+            ),
+            (
+                "scroll",
+                UiElementType::ScrollContainer,
+                UiElementData::ScrollContainer {
+                    scroll_x: 0.0,
+                    scroll_y: 20.0,
+                    scroll_width: 100.0,
+                    scroll_height: 400.0,
+                },
+            ),
+            (
+                "dropdown closed",
+                UiElementType::Dropdown,
+                UiElementData::Dropdown {
+                    selected_index: Some(1),
+                    items: vec!["a".into(), "b".into()],
+                    is_open: false,
+                },
+            ),
+            (
+                "dropdown open",
+                UiElementType::Dropdown,
+                UiElementData::Dropdown {
+                    selected_index: Some(0),
+                    items: vec!["a".into(), "b".into()],
+                    is_open: true,
+                },
+            ),
+            (
+                "list",
+                UiElementType::ListView,
+                UiElementData::ListView {
+                    items: vec!["a".into(), "b".into(), "c".into()],
+                    selected_indices: vec![1],
+                },
+            ),
+            (
+                "grid",
+                UiElementType::GridView,
+                UiElementData::GridView {
+                    columns: 3,
+                    items: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                    selected_indices: vec![2],
+                },
+            ),
         ];
 
         for (name, element_type, data) in cases {
@@ -3246,7 +3696,9 @@ mod tests {
 
         let text = retained(
             UiElementType::Text,
-            UiElementData::Text { content: "hi".into() },
+            UiElementData::Text {
+                content: "hi".into(),
+            },
         );
         assert_eq!(
             emitted(&text).2,
@@ -3279,10 +3731,16 @@ mod tests {
 
         let element = retained(
             UiElementType::Custom,
-            UiElementData::Custom { render_function: Some("draw_hud".into()) },
+            UiElementData::Custom {
+                render_function: Some("draw_hud".into()),
+            },
         );
         let (batches, vertices, skipped) = emitted(&element);
-        assert_eq!((batches, vertices), (0, 0), "a custom element drew a placeholder");
+        assert_eq!(
+            (batches, vertices),
+            (0, 0),
+            "a custom element drew a placeholder"
+        );
         assert_eq!(skipped, 0, "a custom element reported a missing resource");
     }
 
@@ -3356,7 +3814,16 @@ mod tests {
     fn images_of_one_texture_share_a_group() {
         let mut b = builder();
         for i in 0..4 {
-            b.image_quad(1, i as f32 * 10.0, 0.0, 8.0, 8.0, [0.0, 0.0], [1.0, 1.0], RED);
+            b.image_quad(
+                1,
+                i as f32 * 10.0,
+                0.0,
+                8.0,
+                8.0,
+                [0.0, 0.0],
+                [1.0, 1.0],
+                RED,
+            );
         }
         b.image_quad(2, 0.0, 20.0, 8.0, 8.0, [0.0, 0.0], [1.0, 1.0], RED);
         let groups = b.flush_images();
@@ -3382,7 +3849,10 @@ mod tests {
         // bind intervened. Ordering is preserved, so the middle group is what
         // split.
         assert_eq!(groups.len(), 3);
-        assert_eq!(groups.iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2, 1]);
+        assert_eq!(
+            groups.iter().map(|g| g.0).collect::<Vec<_>>(),
+            vec![1, 2, 1]
+        );
     }
 
     /// A zero-area UV rect is dropped, not drawn. A degenerate primitive still
@@ -3405,7 +3875,16 @@ mod tests {
         b.image_quad(1, nan, 0.0, 8.0, 8.0, [0.0, 0.0], [1.0, 1.0], RED);
         b.image_quad(1, 0.0, 0.0, nan, 8.0, [0.0, 0.0], [1.0, 1.0], RED);
         b.image_quad(1, 0.0, 0.0, 8.0, 8.0, [0.0, 0.0], [nan, 1.0], RED);
-        b.image_quad(1, 0.0, 0.0, 8.0, 8.0, [0.0, 0.0], [1.0, 1.0], [nan, 0.0, 0.0, 1.0]);
+        b.image_quad(
+            1,
+            0.0,
+            0.0,
+            8.0,
+            8.0,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [nan, 0.0, 0.0, 1.0],
+        );
         let groups = b.flush_images();
         assert!(groups.is_empty(), "a non-finite image produced geometry");
     }
@@ -3415,8 +3894,7 @@ mod tests {
 static DUMP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One-shot gate for the `UI_SPIKE_DUMP` command-order dump.
-static DUMP_ORDER_DONE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static DUMP_ORDER_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A short label for a recorded command, used only by the debug dump.
 fn command_name(command: &Command) -> &'static str {
@@ -3445,9 +3923,15 @@ fn command_name(command: &Command) -> &'static str {
         Command::SetScissor(_) => "SetScissor",
         Command::DrawIndexed { .. } => "DrawIndexed",
         Command::Draw { .. } => "Draw",
-        Command::PipelineBarrier { .. } => "PipelineBarrier",
+        Command::PipelineBarrier(_) => "PipelineBarrier",
         Command::BeginDebugLabel { .. } => "BeginDebugLabel",
         Command::EndDebugLabel => "EndDebugLabel",
         _ => "other",
+    }
+}
+
+impl Drop for UiRenderer {
+    fn drop(&mut self) {
+        self.release_gpu_resources();
     }
 }

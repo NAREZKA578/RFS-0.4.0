@@ -4,6 +4,21 @@
 
 /// Round `value` up to the next multiple of `alignment`.
 ///
+/// Returns `None` on overflow instead of panicking/wrapping.
+pub fn try_align_up(value: u64, alignment: u64) -> Option<u64> {
+    if alignment <= 1 {
+        return Some(value);
+    }
+    let remainder = value % alignment;
+    if remainder == 0 {
+        Some(value)
+    } else {
+        value.checked_add(alignment - remainder)
+    }
+}
+
+/// Round `value` up to the next multiple of `alignment`.
+///
 /// Bug №223: the old body was `(value + alignment - 1) & !(alignment - 1)`.
 /// That has two defects:
 ///
@@ -16,19 +31,10 @@
 /// This version works for any non-zero alignment and treats 0 as "no
 /// alignment required", which is the only meaningful reading of a zero
 /// alignment request.
+///
+/// On overflow, panics with a clear message. Use [`try_align_up`] for fallible handling.
 pub fn align_up(value: u64, alignment: u64) -> u64 {
-    if alignment <= 1 {
-        return value;
-    }
-    let remainder = value % alignment;
-    if remainder == 0 {
-        value
-    } else {
-        // Checked so a huge alignment cannot wrap back to a small offset.
-        value
-            .checked_add(alignment - remainder)
-            .expect("align_up overflow: value plus alignment exceeds u64")
-    }
+    try_align_up(value, alignment).expect("align_up overflow: value plus alignment exceeds u64")
 }
 
 /// Round `value` down to a multiple of `alignment`.

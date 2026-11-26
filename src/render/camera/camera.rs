@@ -102,8 +102,49 @@ pub trait Camera: Send + Sync + Debug {
     /// Set rotation
     fn set_rotation(&mut self, rotation: Quat);
 
-    /// Get frustum planes
-    fn frustum_planes(&self) -> [Mat4; 6];
+    /// Get frustum planes in scene-culling format.
+    fn frustum_planes(&self) -> [crate::render::scene::culling::FrustumPlane; 6] {
+        self.frustum().planes
+    }
+
+    /// Frustum in the scene-culling format.
+    fn frustum(&self) -> crate::render::scene::culling::Frustum {
+        crate::render::scene::culling::Frustum::from_matrix(self.view_projection_matrix())
+    }
+
+    /// Viewport rectangle as `(x, y, width, height)` in render-target units.
+    ///
+    /// Contract (#107):
+    /// - Perspective cameras: pixel/logical render-target rect. `(0, 0, 0, 0)` means
+    ///   "full target" (use camera aspect/target size).
+    /// - Orthographic cameras: projection bounds origin/size in world units.
+    /// - `normalized_viewport` is the canonical normalized form for render-target mapping.
+    fn viewport_rect(&self) -> (f32, f32, f32, f32) {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+
+    /// Viewport in normalized [0,1] coordinates relative to a render target of `target_width` x `target_height`.
+    /// Returns full viewport when target size is invalid or the camera reports a full-target viewport.
+    fn normalized_viewport(&self, target_width: f32, target_height: f32) -> (f32, f32, f32, f32) {
+        let (x, y, w, h) = self.viewport_rect();
+        if target_width <= 1e-6
+            || target_height <= 1e-6
+            || !target_width.is_finite()
+            || !target_height.is_finite()
+        {
+            return (0.0, 0.0, 1.0, 1.0);
+        }
+        // (0,0,0,0) is the full-target sentinel for perspective cameras.
+        if w <= 1e-6 || h <= 1e-6 || !w.is_finite() || !h.is_finite() {
+            return (0.0, 0.0, 1.0, 1.0);
+        }
+        (
+            (x / target_width).clamp(0.0, 1.0),
+            (y / target_height).clamp(0.0, 1.0),
+            (w / target_width).clamp(0.0, 1.0),
+            (h / target_height).clamp(0.0, 1.0),
+        )
+    }
 }
 
 /// Perspective camera
@@ -115,7 +156,10 @@ pub struct PerspectiveCamera {
     pub aspect_ratio: f32,
     pub near_plane: f32,
     pub far_plane: f32,
-    /// Viewport
+    /// Viewport rectangle as (x, y, width, height) in render-target units.
+    ///
+    /// `(0, 0, 0, 0)` means full render target (#107 contract). Projection uses
+    /// `aspect_ratio`; `with_viewport` updates aspect from width/height.
     pub viewport: (f32, f32, f32, f32),
 }
 
@@ -128,7 +172,8 @@ impl PerspectiveCamera {
             aspect_ratio,
             near_plane: near,
             far_plane: far,
-            viewport: (0.0, 0.0, aspect_ratio * near, near),
+            // Full-target sentinel; normalized_viewport() maps this to (0,0,1,1).
+            viewport: (0.0, 0.0, 0.0, 0.0),
         }
     }
 
@@ -234,25 +279,12 @@ impl Camera for PerspectiveCamera {
         self.rotation = rotation;
     }
 
-    fn frustum_planes(&self) -> [Mat4; 6] {
-        let vp = self.view_projection_matrix();
-        let planes = [
-            vp.row(3) + vp.row(0),
-            vp.row(3) - vp.row(0),
-            vp.row(3) + vp.row(1),
-            vp.row(3) - vp.row(1),
-            vp.row(3) + vp.row(2),
-            vp.row(3) - vp.row(2),
-        ];
-        let mut result = [Mat4::IDENTITY; 6];
-        for (i, plane) in planes.iter().enumerate() {
-            let len = plane.truncate().length();
-            if len > 1e-6 {
-                let n = *plane / len;
-                result[i] = Mat4::from_cols(n, n, n, n);
-            }
-        }
-        result
+    fn frustum_planes(&self) -> [crate::render::scene::culling::FrustumPlane; 6] {
+        self.frustum().planes
+    }
+
+    fn viewport_rect(&self) -> (f32, f32, f32, f32) {
+        self.viewport
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -287,7 +319,9 @@ pub struct OrthographicCamera {
     pub top: f32,
     pub near_plane: f32,
     pub far_plane: f32,
-    /// Viewport
+    /// Viewport/projection rectangle as (x, y, width, height).
+    ///
+    /// For orthographic cameras this maps to projection bounds: left=x, bottom=y, right=x+width, top=y+height.
     pub viewport: (f32, f32, f32, f32),
 }
 
@@ -394,25 +428,20 @@ impl Camera for OrthographicCamera {
         self.rotation = rotation;
     }
 
-    fn frustum_planes(&self) -> [Mat4; 6] {
-        let vp = self.view_projection_matrix();
-        let planes = [
-            vp.row(3) + vp.row(0),
-            vp.row(3) - vp.row(0),
-            vp.row(3) + vp.row(1),
-            vp.row(3) - vp.row(1),
-            vp.row(3) + vp.row(2),
-            vp.row(3) - vp.row(2),
-        ];
-        let mut result = [Mat4::IDENTITY; 6];
-        for (i, plane) in planes.iter().enumerate() {
-            let len = plane.truncate().length();
-            if len > 1e-6 {
-                let n = *plane / len;
-                result[i] = Mat4::from_cols(n, n, n, n);
-            }
-        }
-        result
+    fn frustum_planes(&self) -> [crate::render::scene::culling::FrustumPlane; 6] {
+        self.frustum().planes
+    }
+
+    fn viewport_rect(&self) -> (f32, f32, f32, f32) {
+        self.viewport
+    }
+
+    fn normalized_viewport(&self, _target_width: f32, _target_height: f32) -> (f32, f32, f32, f32) {
+        // Orthographic `viewport` stores projection bounds in world units
+        // (left,bottom,width,height), not a render-target subrect (#107).
+        // Normalizing world bounds by pixel target size is meaningless, so
+        // report the full render target.
+        (0.0, 0.0, 1.0, 1.0)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -631,5 +660,123 @@ mod bug_212 {
         assert!(cam.position.is_finite());
         assert!(cam.forward().is_finite() && cam.up().is_finite());
         assert!((cam.forward().length() - 1.0).abs() < 1e-3);
+    }
+}
+
+#[cfg(test)]
+mod bug_107_contract {
+    use super::*;
+    use crate::render::scene::culling::{Frustum, FrustumPlane};
+    use glam::Vec3;
+
+    fn planes_close(a: &[FrustumPlane; 6], b: &[FrustumPlane; 6]) {
+        for (i, (pa, pb)) in a.iter().zip(b.iter()).enumerate() {
+            let n = (pa.normal - pb.normal).length();
+            let d = (pa.distance - pb.distance).abs();
+            assert!(
+                n < 1e-4 && d < 1e-4,
+                "plane {i} differs: normal delta {n}, distance delta {d}"
+            );
+        }
+    }
+
+    #[test]
+    fn camera_frustum_matches_scene_culling_matrix_contract() {
+        let cam = PerspectiveCamera::new(
+            Vec3::new(0.0, 2.0, 5.0),
+            std::f32::consts::PI / 3.0,
+            16.0 / 9.0,
+            0.1,
+            500.0,
+        )
+        .with_rotation(Quat::from_euler(glam::EulerRot::YXZ, 0.3, -0.1, 0.0));
+
+        let from_camera = cam.frustum();
+        let from_matrix = Frustum::from_matrix(cam.view_projection_matrix());
+        planes_close(&from_camera.planes, &from_matrix.planes);
+
+        let planes = cam.frustum_planes();
+        planes_close(&planes, &from_matrix.planes);
+    }
+
+    #[test]
+    fn camera_frustum_culls_like_scene_culling() {
+        let cam = PerspectiveCamera::look_at(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::ZERO,
+            Vec3::Y,
+            std::f32::consts::PI / 3.0,
+            1.0,
+            0.1,
+            100.0,
+        );
+        let frustum = cam.frustum();
+        let inside = crate::render::scene::culling::Aabb::new(
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        );
+        let behind = crate::render::scene::culling::Aabb::new(
+            Vec3::new(-1.0, -1.0, 20.0),
+            Vec3::new(1.0, 1.0, 22.0),
+        );
+        assert!(frustum.is_visible(&inside));
+        assert!(!frustum.is_visible(&behind));
+    }
+
+    #[test]
+    fn perspective_normalized_viewport_contract() {
+        let cam = PerspectiveCamera::default();
+        assert_eq!(
+            cam.normalized_viewport(1920.0, 1080.0),
+            (0.0, 0.0, 1.0, 1.0)
+        );
+
+        let cam = PerspectiveCamera::default().with_viewport(100.0, 50.0, 400.0, 200.0);
+        let (x, y, w, h) = cam.normalized_viewport(800.0, 400.0);
+        assert!((x - 0.125).abs() < 1e-6);
+        assert!((y - 0.125).abs() < 1e-6);
+        assert!((w - 0.5).abs() < 1e-6);
+        assert!((h - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn orthographic_normalized_viewport_is_full_target() {
+        // Ortho viewport stores projection bounds in world units, not a render-target
+        // subrect, so normalized_viewport must not divide world units by pixels (#107).
+        let cam = OrthographicCamera::new(-10.0, 10.0, -5.0, 5.0, 0.1, 100.0);
+        assert_eq!(
+            cam.normalized_viewport(1920.0, 1080.0),
+            (0.0, 0.0, 1.0, 1.0)
+        );
+        assert_eq!(cam.viewport_rect(), (-10.0, -5.0, 20.0, 10.0));
+    }
+
+    #[test]
+    fn orthographic_zoom_keeps_viewport_in_sync() {
+        use crate::render::camera::CameraController;
+
+        let mut ctrl = CameraController::new(Box::new(OrthographicCamera::new(
+            -10.0, 10.0, -10.0, 10.0, 0.1, 100.0,
+        )));
+        ctrl.handle_mouse_wheel(1.0);
+
+        let cam = ctrl
+            .camera()
+            .as_any()
+            .downcast_ref::<OrthographicCamera>()
+            .expect("orthographic camera");
+        let (vx, vy, vw, vh) = cam.viewport_rect();
+        assert!((vx - cam.left).abs() < 1e-6, "viewport x desynced");
+        assert!((vy - cam.bottom).abs() < 1e-6, "viewport y desynced");
+        assert!(
+            (vw - (cam.right - cam.left)).abs() < 1e-6,
+            "viewport w desynced"
+        );
+        assert!(
+            (vh - (cam.top - cam.bottom)).abs() < 1e-6,
+            "viewport h desynced"
+        );
+        // Zoom changed bounds, so viewport must not be the original default.
+        assert!(vw < 20.0, "zoom should have reduced width, got {vw}");
     }
 }

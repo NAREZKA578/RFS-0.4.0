@@ -93,6 +93,57 @@ pub struct SubpassDependency {
     pub dependency_flags: DependencyFlags,
 }
 
+impl SubpassDependency {
+    /// Vulkan `VK_SUBPASS_EXTERNAL`: marks a dependency on commands outside the
+    /// render pass (before `src_subpass` or after `dst_subpass`).
+    ///
+    /// Bug №125: the type previously had no named constant for this sentinel;
+    /// callers had to know the raw `!0u32` value.
+    pub const EXTERNAL: u32 = u32::MAX;
+
+    /// Returns true when `src_subpass` is `VK_SUBPASS_EXTERNAL`.
+    pub fn is_src_external(&self) -> bool {
+        self.src_subpass == Self::EXTERNAL
+    }
+
+    /// Returns true when `dst_subpass` is `VK_SUBPASS_EXTERNAL`.
+    pub fn is_dst_external(&self) -> bool {
+        self.dst_subpass == Self::EXTERNAL
+    }
+
+    /// Returns true when the dependency is a self-dependency (same subpass,
+    /// neither external).
+    pub fn is_self_dependency(&self) -> bool {
+        !self.is_src_external() && !self.is_dst_external() && self.src_subpass == self.dst_subpass
+    }
+
+    /// Cheap structural validation for subpass dependency fields (Bug №125).
+    ///
+    /// Checks Vulkan structural rules that do not require render-pass context:
+    /// - `src_subpass` and `dst_subpass` must not both be `EXTERNAL`.
+    /// - If neither is `EXTERNAL`, `src_subpass` must be <= `dst_subpass`.
+    ///
+    /// Does not validate subpass indices against render-pass subpass count or
+    /// stage/access compatibility; that requires render-pass context.
+    pub fn validate(&self) -> crate::error::RhiResult<()> {
+        use crate::error::RhiError;
+
+        if self.is_src_external() && self.is_dst_external() {
+            return Err(RhiError::ValidationError(
+                "subpass dependency src_subpass and dst_subpass must not both be EXTERNAL".into(),
+            ));
+        }
+        if !self.is_src_external() && !self.is_dst_external() && self.src_subpass > self.dst_subpass
+        {
+            return Err(RhiError::ValidationError(format!(
+                "subpass dependency src_subpass ({}) must be <= dst_subpass ({}) unless one is EXTERNAL",
+                self.src_subpass, self.dst_subpass
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Render pass description
 #[derive(Debug, Clone, Default)]
 pub struct RenderPassDesc {
@@ -128,6 +179,10 @@ impl RenderPass {
 
     pub(crate) fn backend(&self) -> Option<GpuResource> {
         self.backend
+    }
+
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
     }
 
     pub fn desc(&self) -> &RenderPassDesc {
@@ -182,6 +237,10 @@ impl Framebuffer {
         self.backend
     }
 
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
+    }
+
     pub fn desc(&self) -> &FramebufferDesc {
         &self.desc
     }
@@ -194,4 +253,101 @@ pub struct RenderPassBeginInfo {
     pub framebuffer: Framebuffer,
     pub render_area: Rect2D,
     pub clear_values: Vec<ClearValue>,
+}
+
+#[cfg(test)]
+mod bug_125_subpass_dependency {
+    use super::*;
+
+    #[test]
+    fn external_constant_matches_vulkan_sentinel() {
+        assert_eq!(SubpassDependency::EXTERNAL, u32::MAX);
+    }
+
+    #[test]
+    fn external_helpers_detect_external_subpasses() {
+        let dep = SubpassDependency {
+            src_subpass: SubpassDependency::EXTERNAL,
+            dst_subpass: 0,
+            ..Default::default()
+        };
+        assert!(dep.is_src_external());
+        assert!(!dep.is_dst_external());
+        assert!(!dep.is_self_dependency());
+
+        let dep = SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: SubpassDependency::EXTERNAL,
+            ..Default::default()
+        };
+        assert!(!dep.is_src_external());
+        assert!(dep.is_dst_external());
+        assert!(!dep.is_self_dependency());
+    }
+
+    #[test]
+    fn self_dependency_is_detected() {
+        let dep = SubpassDependency {
+            src_subpass: 1,
+            dst_subpass: 1,
+            ..Default::default()
+        };
+        assert!(dep.is_self_dependency());
+        dep.validate().expect("self-dependency should be valid");
+    }
+
+    #[test]
+    fn validate_rejects_both_external() {
+        let dep = SubpassDependency {
+            src_subpass: SubpassDependency::EXTERNAL,
+            dst_subpass: SubpassDependency::EXTERNAL,
+            ..Default::default()
+        };
+        let err = dep
+            .validate()
+            .expect_err("both-external dependency is invalid");
+        let msg = format!("{err}");
+        assert!(msg.contains("both be EXTERNAL"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn validate_rejects_src_greater_than_dst_when_not_external() {
+        let dep = SubpassDependency {
+            src_subpass: 2,
+            dst_subpass: 1,
+            ..Default::default()
+        };
+        let err = dep
+            .validate()
+            .expect_err("src_subpass > dst_subpass must be rejected");
+        let msg = format!("{err}");
+        assert!(msg.contains("src_subpass"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn validate_accepts_valid_dependencies() {
+        SubpassDependency {
+            src_subpass: SubpassDependency::EXTERNAL,
+            dst_subpass: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect("external->subpass should be valid");
+
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: SubpassDependency::EXTERNAL,
+            ..Default::default()
+        }
+        .validate()
+        .expect("subpass->external should be valid");
+
+        SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: 1,
+            ..Default::default()
+        }
+        .validate()
+        .expect("ordered subpass dependency should be valid");
+    }
 }

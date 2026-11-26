@@ -325,9 +325,12 @@ impl Transform {
         // fabricates inf/NaN and silently corrupts the transform. Guard at the
         // door: a non-invertible transform falls back to IDENTITY, the same way
         // Quatf::normalize returns IDENTITY for a degenerate quaternion.
-        if !self.scale.x.is_finite() || self.scale.x == 0.0
-            || !self.scale.y.is_finite() || self.scale.y == 0.0
-            || !self.scale.z.is_finite() || self.scale.z == 0.0
+        if !self.scale.x.is_finite()
+            || self.scale.x == 0.0
+            || !self.scale.y.is_finite()
+            || self.scale.y == 0.0
+            || !self.scale.z.is_finite()
+            || self.scale.z == 0.0
         {
             return Transform::IDENTITY;
         }

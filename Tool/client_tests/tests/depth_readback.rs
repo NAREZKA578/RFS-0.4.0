@@ -30,7 +30,7 @@ use rhi::{
 };
 
 const EXTENT: u32 = 128;
-const SHADER: &[u8] = include_bytes!("../assets/shaders/geometry.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/geometry.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -44,7 +44,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -152,8 +155,16 @@ fn the_depth_buffer_holds_the_geometry_and_nothing_else() {
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
             attachments: vec![
-                FramebufferAttachment { texture_view: colour_view, layer: 0, mip_level: 0 },
-                FramebufferAttachment { texture_view: depth_view, layer: 0, mip_level: 0 },
+                FramebufferAttachment {
+                    texture_view: colour_view,
+                    layer: 0,
+                    mip_level: 0,
+                },
+                FramebufferAttachment {
+                    texture_view: depth_view,
+                    layer: 0,
+                    mip_level: 0,
+                },
             ],
             width: EXTENT,
             height: EXTENT,

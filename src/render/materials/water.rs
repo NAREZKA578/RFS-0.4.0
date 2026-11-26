@@ -182,7 +182,9 @@ impl WaterMaterial {
     /// Set foam intensity
     pub fn set_foam_intensity(&mut self, intensity: f32) {
         self.foam_intensity = intensity.clamp(0.0, 1.0);
-        self.base.set_float("foam_intensity", intensity);
+        // Same class as bug №117: the uniform must carry the clamped value,
+        // not the raw one, so shader and struct agree.
+        self.base.set_float("foam_intensity", self.foam_intensity);
     }
 
     /// Set fresnel parameters
@@ -206,20 +208,6 @@ impl WaterMaterial {
         set_layouts: &[&crate::rhi::descriptor::DescriptorSetLayout],
     ) {
         self.base.create_pipeline(device, render_pass, set_layouts);
-    }
-
-    /// Bind the material
-    pub fn bind(&self, encoder: &mut crate::rhi::CommandEncoder) {
-        self.base.bind(encoder);
-    }
-
-    /// Update water parameters (called every frame for animation)
-    pub fn update(&mut self, delta_time: std::time::Duration) {
-        // Update wave parameters based on time
-        let _time = delta_time.as_secs_f32();
-
-        // In the actual implementation, we would update wave offsets
-        // based on time and wave speed
     }
 }
 
@@ -390,11 +378,46 @@ mod bug_117 {
 
         water.set_clarity(-0.7);
         assert_eq!(water.clarity, 0.0);
-        assert_eq!(water.base.parameters.floats.get("water_clarity"), Some(&0.0));
+        assert_eq!(
+            water.base.parameters.floats.get("water_clarity"),
+            Some(&0.0)
+        );
 
         // A value inside the range is passed through unchanged.
         water.set_clarity(0.4);
         assert_eq!(water.clarity, 0.4);
-        assert_eq!(water.base.parameters.floats.get("water_clarity"), Some(&0.4));
+        assert_eq!(
+            water.base.parameters.floats.get("water_clarity"),
+            Some(&0.4)
+        );
+    }
+
+    // Same validation class as #117/#808 residual: foam intensity is clamped
+    // in the struct, and the uniform must receive the same clamped value.
+    #[test]
+    fn set_foam_intensity_sends_the_clamped_value_to_the_uniform() {
+        let mut water = WaterMaterial::new("probe_water");
+
+        water.set_foam_intensity(1.5);
+        assert_eq!(water.foam_intensity, 1.0);
+        assert_eq!(
+            water.base.parameters.floats.get("foam_intensity"),
+            Some(&1.0),
+            "the uniform must carry the clamped value, not the raw one"
+        );
+
+        water.set_foam_intensity(-0.2);
+        assert_eq!(water.foam_intensity, 0.0);
+        assert_eq!(
+            water.base.parameters.floats.get("foam_intensity"),
+            Some(&0.0)
+        );
+
+        water.set_foam_intensity(0.3);
+        assert_eq!(water.foam_intensity, 0.3);
+        assert_eq!(
+            water.base.parameters.floats.get("foam_intensity"),
+            Some(&0.3)
+        );
     }
 }

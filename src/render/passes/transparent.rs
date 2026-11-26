@@ -2,7 +2,7 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 //!
-//! Draws the scene's transparent objects — water, smoke, glass — with proper
+//! Draws the scene's transparent objects вЂ” water, smoke, glass вЂ” with proper
 //! blending, back to front, so that a thing behind a thing behind it blends
 //! in the right order.
 //!
@@ -36,7 +36,7 @@ use crate::rhi::{
     FramebufferAttachment, FramebufferDesc, GraphicsPipeline, Offset2D, Rect2D,
 };
 
-/// The uniform block, matching `transparent.wgsl`:
+/// The uniform block, matching the canonical transparent shader source in `assets/shaders/`:
 /// `mat4 mvp` + `mat4 model` + `mat4 normal_matrix` = 192 bytes.
 const UNIFORM_SIZE: u64 = 16 * 4 * 3;
 
@@ -67,8 +67,8 @@ impl BlendMode {
         // The colour factors and the alpha factors are separate, and they have
         // to be: the standard alpha blend is `src * a + dst * (1 - a)` for the
         // colour and `src.a + dst.a * (1 - a)` for the alpha. Reusing the
-        // colour's factors for the alpha squares the source's alpha — 0.5
-        // becomes 0.25 — and the result is a transparent thing that is twice
+        // colour's factors for the alpha squares the source's alpha вЂ” 0.5
+        // becomes 0.25 вЂ” and the result is a transparent thing that is twice
         // as transparent as it was asked to be.
         let (src, dst, alpha_src, alpha_dst) = match self {
             BlendMode::Alpha => (
@@ -195,6 +195,11 @@ pub struct TransparentPassState {
     /// The generation of the shared depth the framebuffer was built with.
     pub framebuffer_depth_generation: Option<u64>,
     pub config: TransparentConfig,
+    /// Optional graph resource names for offscreen composition targets.
+    offscreen_color_target: Option<String>,
+    offscreen_depth_target: Option<String>,
+    offscreen_color_view: Option<crate::rhi::TextureView>,
+    offscreen_depth_view: Option<crate::rhi::TextureView>,
 }
 
 /// Shared handle to the pass state.
@@ -207,6 +212,10 @@ pub struct TransparentPass {
     state: Option<SharedState>,
     /// The particle system, drawn with the same blend as the objects.
     pub particle_system: Option<Arc<crate::render::particles::ParticleSystem>>,
+    /// Scratch buffers reused across frames to avoid per-frame allocations (#813).
+    scratch_order: Vec<usize>,
+    scratch_distances: Vec<f32>,
+    scratch_commands: Vec<Command>,
 }
 
 impl TransparentPass {
@@ -220,7 +229,7 @@ impl TransparentPass {
         // The dependency names the pass that writes the depth, because the
         // graph orders by that name. It used to name "opaque", and no pass
         // has ever been called that: the dependency matched nothing, so the
-        // transparent pass was never ordered after the geometry — and with the
+        // transparent pass was never ordered after the geometry вЂ” and with the
         // shared depth it has to be, or the pass reads a depth nobody wrote.
         base.add_dependency(
             "forward",
@@ -233,6 +242,9 @@ impl TransparentPass {
             config,
             state: None,
             particle_system: None,
+            scratch_order: Vec::new(),
+            scratch_distances: Vec::new(),
+            scratch_commands: Vec::new(),
         }
     }
 
@@ -255,6 +267,9 @@ impl TransparentPass {
             config,
             state: Some(shared.clone()),
             particle_system: None,
+            scratch_order: Vec::new(),
+            scratch_distances: Vec::new(),
+            scratch_commands: Vec::new(),
         };
         (pass, shared)
     }
@@ -262,8 +277,8 @@ impl TransparentPass {
     /// Build a transparent pass with real GPU objects.
     ///
     /// `items` are the scene's transparent meshes. `color_format` is the
-    /// format of the image the objects are drawn into — the surface's, for a
-    /// windowed run — and a pipeline that declares a different colour format
+    /// format of the image the objects are drawn into вЂ” the surface's, for a
+    /// windowed run вЂ” and a pipeline that declares a different colour format
     /// than its framebuffer is undefined behaviour rather than a warning.
     pub fn create(
         device: &crate::rhi::Device,
@@ -331,7 +346,7 @@ impl TransparentPass {
         //   already in it, and clearing it would throw the picture away and
         //   draw the transparent objects over black;
         // - the depth is **read-only**: the transparent objects are tested
-        //   against the opaque geometry's depth, and they do not write it — a
+        //   against the opaque geometry's depth, and they do not write it вЂ” a
         //   transparent object that wrote depth would hide the transparent
         //   objects behind it, and the depth would no longer be the opaque
         //   geometry's.
@@ -384,7 +399,7 @@ impl TransparentPass {
 
         // One uniform buffer and one descriptor set per object: the uniform
         // holds the object's model matrix, and one buffer for the whole pass
-        // would make every object use the last one's matrix (§654).
+        // would make every object use the last one's matrix (В§654).
         let descriptor_layout = device
             .create_descriptor_set_layout(
                 &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
@@ -486,11 +501,7 @@ impl TransparentPass {
             // opaque geometry's and not written.
             desc.depth_stencil_state = Some(DepthStencilState::read_only());
             let pipeline = device
-                .create_gpu_graphics_pipeline(
-                    &desc,
-                    &shared_render_pass,
-                    &[&descriptor_layout],
-                )
+                .create_gpu_graphics_pipeline(&desc, &shared_render_pass, &[&descriptor_layout])
                 .map_err(|e| {
                     RhiError::BackendError(format!("the transparent shared-depth pipeline: {e}"))
                 })?;
@@ -523,7 +534,34 @@ impl TransparentPass {
             framebuffer_generation: None,
             framebuffer_depth_generation: None,
             config,
+            offscreen_color_target: None,
+            offscreen_depth_target: None,
+            offscreen_color_view: None,
+            offscreen_depth_view: None,
         }))
+    }
+
+    /// Configure offscreen graph-resource targets for composition.
+    pub fn set_offscreen_targets(
+        state: &SharedState,
+        color_target: Option<String>,
+        depth_target: Option<String>,
+    ) {
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        let changed = state.offscreen_color_target != color_target
+            || state.offscreen_depth_target != depth_target;
+        state.offscreen_color_target = color_target;
+        state.offscreen_depth_target = depth_target;
+        if changed {
+            state.framebuffer = None;
+            state.framebuffer_pinned = false;
+            state.framebuffer_image = None;
+            state.offscreen_color_view = None;
+            state.offscreen_depth_view = None;
+            state.framebuffer_depth_generation = None;
+        }
     }
 
     /// The frame's shared depth, the one the opaque geometry wrote.
@@ -580,12 +618,7 @@ impl TransparentPass {
             // The normal matrix: the inverse transpose of the model, so that
             // a non-uniform scale does not tilt the normals. The cube is
             // uniform, but the water is not.
-            let normal = entry
-                .item
-                .model
-                .inverse()
-                .transpose()
-                .to_cols_array();
+            let normal = entry.item.model.inverse().transpose().to_cols_array();
             data[32..].copy_from_slice(&normal);
             if device.upload_buffer(buffer, &data).is_err() {
                 ok = false;
@@ -607,7 +640,7 @@ impl TransparentPass {
     /// geometry pass has, narrowed to the objects that are not opaque: a light
     /// and a camera are not drawn, and neither is an opaque box.
     ///
-    /// The scene's own frustum cull (`Scene::cull`, №723) gates what is even
+    /// The scene's own frustum cull (`Scene::cull`, в„–723) gates what is even
     /// considered, the same way it gates the geometry pass: an entity the
     /// active camera cannot see is not drawn and not reported. A scene with no
     /// active camera is not culled at all.
@@ -666,7 +699,7 @@ impl TransparentPass {
 
 /// The framebuffer the objects are drawn into this frame.
 ///
-/// A pinned framebuffer wins — the caller said exactly where to draw. Otherwise
+/// A pinned framebuffer wins вЂ” the caller said exactly where to draw. Otherwise
 /// the pass draws into the image the renderer acquired, and the framebuffer is
 /// cached per image, rebuilt when the image, the extent or the chain's
 /// generation changes. The generation is the part that matters for liveness:
@@ -676,10 +709,108 @@ fn resolve_target(
     state: &mut TransparentPassState,
     context: &RenderContext,
     device: &crate::rhi::Device,
+    resources: &HashMap<String, GraphResource>,
 ) -> Option<Framebuffer> {
     if state.framebuffer_pinned {
         return state.framebuffer.clone();
     }
+
+    // Offscreen graph-resource target path.
+    if let Some(color_name) = state.offscreen_color_target.clone() {
+        let color_res = resources.get(&color_name)?;
+        let color_view = color_res.view.clone()?;
+        let (width, height) = (color_res.width, color_res.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let depth_view = if let Some(depth_name) = state.offscreen_depth_target.as_ref() {
+            let dr = resources.get(depth_name)?;
+            if dr.width != width || dr.height != height {
+                return None;
+            }
+            dr.view.clone()?
+        } else if let Some(target) = state.depth_target.clone() {
+            target.view(device, width, height)?
+        } else {
+            // own depth
+            let depth_stale = state
+                .depth_texture
+                .as_ref()
+                .is_none_or(|t| t.width() != width || t.height() != height);
+            if depth_stale {
+                let depth = device
+                    .create_texture(
+                        width,
+                        height,
+                        1,
+                        crate::rhi::Format::D32_SFLOAT,
+                        crate::rhi::TextureUsage::DEPTH_STENCIL_ATTACHMENT,
+                        1,
+                    )
+                    .ok()?;
+                let view = device
+                    .create_texture_view(
+                        &depth,
+                        &crate::rhi::TextureViewDesc {
+                            texture: depth.clone(),
+                            format: None,
+                            view_type: crate::rhi::TextureViewType::D2,
+                            aspects: crate::rhi::TextureAspectFlags::DEPTH,
+                            base_mip_level: 0,
+                            mip_level_count: 1,
+                            base_array_layer: 0,
+                            array_layer_count: 1,
+                        },
+                    )
+                    .ok()?;
+                state.depth_texture = Some(depth);
+                state.depth_view = Some(view);
+                state.framebuffer = None;
+            }
+            state.depth_view.clone()?
+        };
+        let same = state.framebuffer_extent == Some((width, height))
+            && state.offscreen_color_view.as_ref() == Some(&color_view)
+            && state.offscreen_depth_view.as_ref() == Some(&depth_view);
+        if same {
+            if let Some(fb) = state.framebuffer.clone() {
+                return Some(fb);
+            }
+        }
+        let shared = state.offscreen_depth_target.is_some() || state.depth_target.is_some();
+        let render_pass = if shared {
+            state.shared_render_pass.clone()
+        } else {
+            Some(state.render_pass.clone())
+        }?;
+        let framebuffer = device
+            .create_gpu_framebuffer(&FramebufferDesc {
+                render_pass,
+                attachments: vec![
+                    FramebufferAttachment {
+                        texture_view: color_view.clone(),
+                        layer: 0,
+                        mip_level: 0,
+                    },
+                    FramebufferAttachment {
+                        texture_view: depth_view.clone(),
+                        layer: 0,
+                        mip_level: 0,
+                    },
+                ],
+                width,
+                height,
+                layers: 1,
+            })
+            .ok()?;
+        state.framebuffer = Some(framebuffer.clone());
+        state.framebuffer_extent = Some((width, height));
+        state.framebuffer_image = None;
+        state.offscreen_color_view = Some(color_view);
+        state.offscreen_depth_view = Some(depth_view);
+        return Some(framebuffer);
+    }
+
     let index = context.swapchain_image_index;
     let Some(view) = context.presentation_texture_views.get(index as usize) else {
         return None;
@@ -696,14 +827,6 @@ fn resolve_target(
         state.framebuffer = None;
         state.framebuffer_extent = Some((width, height));
     }
-    // The depth attachment: the frame's shared depth when the caller gave one,
-    // and the pass's own otherwise.
-    //
-    // The shared depth is the whole point: the transparent objects are tested
-    // against the **opaque** geometry's depth. A depth of their own is a depth
-    // of nothing — the pass would clear it to the far plane, and every
-    // transparent object would be in front of every other, including the ones
-    // behind a wall.
     let shared = state.depth_target.is_some();
     let depth_view = if let Some(target) = state.depth_target.clone() {
         let Some(view) = target.view(device, width, height) else {
@@ -711,9 +834,6 @@ fn resolve_target(
         };
         view
     } else {
-        // The pass's own depth, rebuilt when the size changes: a framebuffer's
-        // attachments must all be the size of the render area. The old
-        // framebuffer is dropped first, because it holds the old depth's view.
         let depth_stale = state
             .depth_texture
             .as_ref()
@@ -761,8 +881,6 @@ fn resolve_target(
         };
         view
     };
-    // The framebuffer is rebuilt when the depth was: the old one holds the old
-    // depth's view.
     let depth_generation = state
         .depth_target
         .as_ref()
@@ -844,7 +962,7 @@ impl RenderPass for TransparentPass {
         encoder: &mut CommandEncoder,
         context: &mut RenderContext,
         scene: &mut Scene,
-        _resources: &HashMap<String, GraphResource>,
+        resources: &HashMap<String, GraphResource>,
     ) -> PassOutcome {
         if !self.base.is_enabled() {
             return PassOutcome::skipped("disabled");
@@ -859,40 +977,49 @@ impl RenderPass for TransparentPass {
             return PassOutcome::skipped("no transparent objects");
         }
         let device = context.device().clone();
-        let Some(framebuffer) = resolve_target(&mut state, context, device.as_ref()) else {
+        let Some(framebuffer) = resolve_target(&mut state, context, device.as_ref(), resources)
+        else {
             return PassOutcome::skipped("no target for the acquired image");
         };
 
         // Back to front: the distance is what decides it, and it changes with
         // the camera, so the order is computed per frame and not once.
-        let mut order: Vec<usize> = (0..state.items.len()).collect();
+        self.scratch_order.clear();
+        self.scratch_order.extend(0..state.items.len());
         if state.config.sort_mode != SortMode::None {
-            let distances: Vec<f32> = state
-                .items
-                .iter()
-                .map(|entry| {
+            self.scratch_distances.clear();
+            self.scratch_distances
+                .extend(state.items.iter().map(|entry| {
                     let position = entry.item.model.w_axis.truncate();
                     let camera = context.camera_position();
                     (position - camera).length()
-                })
-                .collect();
-            order.sort_by(|a, b| {
-                let (a, b) = (distances[*a], distances[*b]);
-                match state.config.sort_mode {
-                    SortMode::BackToFront => b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal),
-                    SortMode::FrontToBack => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+                }));
+            let distances = &self.scratch_distances;
+            let sort_mode = state.config.sort_mode;
+            self.scratch_order.sort_by(|a, b| {
+                let (da, db) = (distances[*a], distances[*b]);
+                match sort_mode {
+                    SortMode::BackToFront => {
+                        db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+                    }
+                    SortMode::FrontToBack => {
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    }
                     SortMode::None => std::cmp::Ordering::Equal,
                 }
             });
         }
-        order.truncate(state.config.max_transparent_objects);
+        let max_objects = state.config.max_transparent_objects;
+        if self.scratch_order.len() > max_objects {
+            self.scratch_order.truncate(max_objects);
+        }
 
         // The size of the *target*, not of the window.
         //
         // The render area has to fit inside the framebuffer, and the
         // viewport has to be the size of what is being drawn into. The
         // framebuffer's own descriptor is the size of its attachments, which
-        // is the size of the image — and a headless context has no window at
+        // is the size of the image вЂ” and a headless context has no window at
         // all, so its resolution is a default that has nothing to do with the
         // target.
         let desc = framebuffer.desc();
@@ -900,7 +1027,9 @@ impl RenderPass for TransparentPass {
         if width == 0 || height == 0 {
             return PassOutcome::skipped("the target has no size");
         }
-        let mut commands: Vec<Command> = Vec::with_capacity(8 + order.len() * 4);
+        self.scratch_commands.clear();
+        self.scratch_commands
+            .reserve(8 + self.scratch_order.len() * 4);
 
         // The shared-depth mode: the opaque picture is in the target and the
         // opaque depth is the depth, so the target is **loaded** and the depth
@@ -936,29 +1065,31 @@ impl RenderPass for TransparentPass {
             // pass wrote the depth and the colour, and without this the
             // transparent pass would read them without being guaranteed to see
             // them. A render pass's own dependencies do not cover the gap
-            // between two render passes — the second pass's "external" subpass
+            // between two render passes вЂ” the second pass's "external" subpass
             // dependencies would, and this render pass declares none.
             //
             // So the barrier is **before** the render pass starts: inside a
             // render pass instance a barrier needs a self-dependency, and the
             // render pass has none.
-            commands.push(Command::PipelineBarrier {
-                src_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
-                    | crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS,
-                dst_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
-                    | crate::rhi::PipelineStage::FRAGMENT_SHADER
-                    | crate::rhi::PipelineStage::EARLY_FRAGMENT_TESTS,
-                memory_barriers: vec![crate::rhi::sync::barrier::MemoryBarrier {
-                    src_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    dst_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_READ
-                        | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
-                }],
-                buffer_barriers: vec![],
-                texture_barriers: vec![],
-            });
+            self.scratch_commands.push(Command::PipelineBarrier(
+                crate::rhi::sync::barrier::PipelineBarrier {
+                    src_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
+                        | crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS,
+                    dst_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
+                        | crate::rhi::PipelineStage::FRAGMENT_SHADER
+                        | crate::rhi::PipelineStage::EARLY_FRAGMENT_TESTS,
+                    memory_barriers: vec![crate::rhi::sync::barrier::MemoryBarrier {
+                        src_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        dst_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_READ
+                            | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+                    }],
+                    buffer_barriers: vec![],
+                    texture_barriers: vec![],
+                },
+            ));
         }
-        commands.push(Command::BeginRenderPass(
+        self.scratch_commands.push(Command::BeginRenderPass(
             crate::rhi::command::pass::render::RenderPassBeginInfo {
                 render_pass,
                 framebuffer: framebuffer.clone(),
@@ -969,20 +1100,21 @@ impl RenderPass for TransparentPass {
                 clear_values,
             },
         ));
-        commands.push(Command::SetViewport(crate::rhi::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: width as f32,
-            height: height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }));
-        commands.push(Command::SetScissor(Rect2D {
+        self.scratch_commands
+            .push(Command::SetViewport(crate::rhi::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }));
+        self.scratch_commands.push(Command::SetScissor(Rect2D {
             offset: Offset2D { x: 0, y: 0 },
             extent: crate::rhi::Extent2D { width, height },
         }));
 
-        for index in order {
+        for &index in &self.scratch_order {
             let Some(entry) = state.items.get(index) else {
                 continue;
             };
@@ -997,17 +1129,18 @@ impl RenderPass for TransparentPass {
             let Some(descriptor_set) = state.descriptor_sets.get(index) else {
                 continue;
             };
-            commands.push(Command::BindGraphicsPipeline(pipeline.clone()));
-            commands.push(Command::BindDescriptorSets {
+            self.scratch_commands
+                .push(Command::BindGraphicsPipeline(pipeline.clone()));
+            self.scratch_commands.push(Command::BindDescriptorSets {
                 pipeline: pipeline.clone(),
                 first_set: 0,
                 sets: vec![descriptor_set.clone()],
             });
-            commands.push(Command::BindVertexBuffers {
+            self.scratch_commands.push(Command::BindVertexBuffers {
                 first_binding: 0,
                 buffers: vec![((*entry.item.vertex_buffer).clone(), 0)],
             });
-            commands.push(Command::BindIndexBuffer {
+            self.scratch_commands.push(Command::BindIndexBuffer {
                 buffer: (*entry.item.index_buffer).clone(),
                 offset: 0,
                 index_type: match entry.item.index_type {
@@ -1023,7 +1156,7 @@ impl RenderPass for TransparentPass {
                     }
                 },
             });
-            commands.push(Command::DrawIndexed {
+            self.scratch_commands.push(Command::DrawIndexed {
                 index_count: entry.item.index_count,
                 instance_count: 1,
                 first_index: 0,
@@ -1032,9 +1165,9 @@ impl RenderPass for TransparentPass {
             });
         }
 
-        commands.push(Command::EndRenderPass);
+        self.scratch_commands.push(Command::EndRenderPass);
 
-        for command in commands {
+        for command in self.scratch_commands.drain(..) {
             if !encoder.record(command) {
                 crate::error!(
                     "transparent",

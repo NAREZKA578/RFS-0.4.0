@@ -14,7 +14,6 @@ pub struct InterestManager {
     station_grid: RwLock<SpatialGrid<StationEntity>>,
     projectile_grid: RwLock<SpatialGrid<ProjectileEntity>>,
     compartment_grid: RwLock<SpatialGrid<CompartmentEntity>>,
-    player_ships: RwLock<HashMap<EntityId, EntityId>>,
     player_interests: RwLock<HashMap<u32, PlayerInterest>>,
     entity_layers: RwLock<HashMap<EntityId, InterestLayer>>,
 }
@@ -29,7 +28,6 @@ pub struct PlayerInterest {
     pub visible_players: HashSet<EntityId>,
     pub visible_projectiles: HashSet<EntityId>,
     pub visible_compartments: HashSet<EntityId>,
-    pub last_update: std::time::Instant,
 }
 
 impl Default for PlayerInterest {
@@ -43,7 +41,6 @@ impl Default for PlayerInterest {
             visible_players: HashSet::new(),
             visible_projectiles: HashSet::new(),
             visible_compartments: HashSet::new(),
-            last_update: std::time::Instant::now(),
         }
     }
 }
@@ -57,7 +54,6 @@ impl InterestManager {
             station_grid: RwLock::new(SpatialGrid::new()),
             projectile_grid: RwLock::new(SpatialGrid::new()),
             compartment_grid: RwLock::new(SpatialGrid::new()),
-            player_ships: RwLock::new(HashMap::new()),
             player_interests: RwLock::new(HashMap::new()),
             entity_layers: RwLock::new(HashMap::new()),
         }
@@ -107,7 +103,6 @@ impl InterestManager {
             .write()
             .insert(entity_id, InterestLayer::PLAYER);
         self.player_grid.write().insert(player);
-        self.player_ships.write().insert(entity_id, ship_id);
 
         let mut interests = self.player_interests.write();
         interests.insert(
@@ -121,20 +116,17 @@ impl InterestManager {
                 visible_players: HashSet::new(),
                 visible_projectiles: HashSet::new(),
                 visible_compartments: HashSet::new(),
-                last_update: std::time::Instant::now(),
             },
         );
     }
 
     pub fn remove_player(&self, player_id: u32, entity_id: EntityId) {
         self.player_grid.write().remove(entity_id);
-        self.player_ships.write().remove(&entity_id);
         self.entity_layers.write().remove(&entity_id);
         self.player_interests.write().remove(&player_id);
     }
 
     pub fn update_player(&self, player: PlayerEntity) {
-        let entity_id = player.entity_id();
         let player_id = player.player_id;
         let position = player.position();
         // Bug №174: `current_ship` is an `Option`, so a player who left their
@@ -151,8 +143,6 @@ impl InterestManager {
             // must clear the interest, not preserve it.
             interests.ship_id = ship_id;
         }
-
-        self.player_ships.write().insert(entity_id, ship_id);
     }
 
     pub fn add_station(&self, station: StationEntity) {
@@ -211,24 +201,36 @@ impl InterestManager {
         self.compartment_grid.write().insert(compartment);
     }
 
-    pub fn get_ships(&self) -> Vec<ShipEntity> {
-        self.ship_grid.read().all_entities()
+    /// Bug #868: iterate without cloning all entities into an intermediate Vec.
+    /// build_snapshot uses these to convert directly into snapshot records.
+    pub fn for_each_ship(&self, mut f: impl FnMut(&ShipEntity)) {
+        self.ship_grid.read().for_each_entity(&mut f);
     }
 
-    pub fn get_players(&self) -> Vec<PlayerEntity> {
-        self.player_grid.read().all_entities()
+    pub fn for_each_player(&self, mut f: impl FnMut(&PlayerEntity)) {
+        self.player_grid.read().for_each_entity(&mut f);
     }
 
-    pub fn get_stations(&self) -> Vec<StationEntity> {
-        self.station_grid.read().all_entities()
+    pub fn for_each_station(&self, mut f: impl FnMut(&StationEntity)) {
+        self.station_grid.read().for_each_entity(&mut f);
     }
 
-    pub fn get_compartments(&self) -> Vec<CompartmentEntity> {
-        self.compartment_grid.read().all_entities()
+    pub fn for_each_compartment(&self, mut f: impl FnMut(&CompartmentEntity)) {
+        self.compartment_grid.read().for_each_entity(&mut f);
     }
 
-    pub fn get_projectiles(&self) -> Vec<ProjectileEntity> {
-        self.projectile_grid.read().all_entities()
+    pub fn for_each_projectile(&self, mut f: impl FnMut(&ProjectileEntity)) {
+        self.projectile_grid.read().for_each_entity(&mut f);
+    }
+
+    /// Bug #868: counts for snapshot pre-allocation without building intermediate Vecs.
+    pub fn snapshot_entity_counts(&self) -> (usize, usize, usize, usize, usize) {
+        let ships = self.ship_grid.read().entity_count();
+        let stations = self.station_grid.read().entity_count();
+        let players = self.player_grid.read().entity_count();
+        let compartments = self.compartment_grid.read().entity_count();
+        let projectiles = self.projectile_grid.read().entity_count();
+        (ships, stations, players, compartments, projectiles)
     }
 
     /// Recompute a player's visible sets in place, without cloning.
@@ -316,7 +318,6 @@ impl InterestManager {
             interest.visible_projectiles.extend(visible_projectiles);
             interest.visible_compartments.clear();
             interest.visible_compartments.extend(visible_compartments);
-            interest.last_update = std::time::Instant::now();
         }
     }
 

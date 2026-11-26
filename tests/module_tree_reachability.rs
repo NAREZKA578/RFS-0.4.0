@@ -45,17 +45,11 @@ struct AllowedDead {
 /// Files currently outside the module tree.
 ///
 /// Every entry is real, found by walking `src/`, not imagined.
-const ALLOWED_DEAD: &[AllowedDead] = &[
-    AllowedDead {
-        path: "src/rhi/prelude.rs",
-        reason: "References `crate::rhi::Rhi`, a module that does not exist, so it \
+const ALLOWED_DEAD: &[AllowedDead] = &[AllowedDead {
+    path: "src/rhi/prelude.rs",
+    reason: "References `crate::rhi::Rhi`, a module that does not exist, so it \
                  cannot compile even if declared. Delete it rather than connect it.",
-    },
-    AllowedDead {
-        path: "src/rhi/backend/opengl/device.rs",
-        reason: "OpenGL backend stub, same as D3D11/D3D12.",
-    },
-];
+}];
 
 fn repo_root() -> PathBuf {
     // CARGO_MANIFEST_DIR is the `rfs-client` package root, which is the repo root.
@@ -155,21 +149,16 @@ fn every_source_file_is_reachable_from_the_module_tree() {
     for file in &files {
         let path = Path::new(file);
         if let Some(parent) = path.parent() {
-            by_dir.entry(parent.to_path_buf()).or_default().push(
-                path.file_stem()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string(),
-            );
+            by_dir
+                .entry(parent.to_path_buf())
+                .or_default()
+                .push(path.file_stem().unwrap().to_string_lossy().to_string());
         }
     }
 
     // Crate roots are declared by Cargo, not by a parent `mod`.
     const CRATE_ROOTS: &[&str] = &["src/rhi", "src/render", "src"];
-    let allowed: BTreeMap<&str, &str> = ALLOWED_DEAD
-        .iter()
-        .map(|a| (a.path, a.reason))
-        .collect();
+    let allowed: BTreeMap<&str, &str> = ALLOWED_DEAD.iter().map(|a| (a.path, a.reason)).collect();
 
     let mut unconnected: Vec<String> = Vec::new();
     let mut stale_allowlist: Vec<String> = Vec::new();
@@ -209,7 +198,11 @@ fn every_source_file_is_reachable_from_the_module_tree() {
                  reason on record: {reason}"
             ));
         } else {
-            let stem = Path::new(path).file_stem().unwrap().to_string_lossy().to_string();
+            let stem = Path::new(path)
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
             if let Some(dir) = Path::new(path).parent() {
                 if let Some(declared) = declared_stems(dir) {
                     if declared.iter().any(|d| *d == stem) {

@@ -62,17 +62,13 @@ fn texture_format_maps_to_rhi_format() {
 
     for (texture_format, expected) in cases {
         let rhi_format = Format::from(texture_format);
-        assert_eq!(
-            rhi_format, expected,
-            "mismatch for {:?}",
-            texture_format
-        );
+        assert_eq!(rhi_format, expected, "mismatch for {:?}", texture_format);
     }
 }
 
 #[test]
 fn diffuse_usage_maps_to_sampled() {
-    let usages = [
+    let sampled_only = [
         TextureUsage::Diffuse,
         TextureUsage::Normal,
         TextureUsage::Specular,
@@ -82,11 +78,15 @@ fn diffuse_usage_maps_to_sampled() {
         TextureUsage::Emissive,
         TextureUsage::Height,
         TextureUsage::Sampled,
-        TextureUsage::Storage,
     ];
-    for usage in usages {
+    for usage in sampled_only {
         assert_eq!(RhiTextureUsage::from(usage), RhiTextureUsage::SAMPLED);
     }
+    // Bug 116: Storage must keep STORAGE bit in addition to SAMPLED.
+    assert_eq!(
+        RhiTextureUsage::from(TextureUsage::Storage),
+        RhiTextureUsage::SAMPLED | RhiTextureUsage::STORAGE
+    );
 }
 
 #[test]
@@ -99,19 +99,13 @@ fn depth_usage_maps_to_depth_stencil_sampled() {
 #[test]
 fn render_target_usage_maps_to_color_attachment_sampled() {
     let expected = RhiTextureUsage::COLOR_ATTACHMENT | RhiTextureUsage::SAMPLED;
-    assert_eq!(
-        RhiTextureUsage::from(TextureUsage::RenderTarget),
-        expected
-    );
+    assert_eq!(RhiTextureUsage::from(TextureUsage::RenderTarget), expected);
 }
 
 #[test]
 fn wrap_and_filter_mode_defaults() {
     assert_eq!(TextureWrapMode::default(), TextureWrapMode::Repeat);
-    assert_eq!(
-        TextureFilterMode::default(),
-        TextureFilterMode::Linear
-    );
+    assert_eq!(TextureFilterMode::default(), TextureFilterMode::Linear);
 
     assert!(matches!(
         TextureWrapMode::MirroredRepeat,

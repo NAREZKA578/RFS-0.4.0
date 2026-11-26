@@ -46,11 +46,7 @@ impl PostProcessManager {
 
     /// Prepare the effects — refuses as soon as an unbuilt effect is reached
     /// (Bug №204); the first refusal is propagated, not swallowed.
-    pub fn initialize(
-        &mut self,
-        context: &RenderContext,
-        input_format: Format,
-    ) -> RhiResult<()> {
+    pub fn initialize(&mut self, context: &RenderContext, input_format: Format) -> RhiResult<()> {
         self.bloom.initialize(&self.device, context, input_format)?;
         self.motion_blur
             .initialize(&self.device, context, input_format)?;
@@ -84,17 +80,35 @@ impl PostProcessManager {
             return Ok(());
         }
 
+        let original_input = input as *const TextureView;
         let mut current = input;
         let mut temp = output;
 
+        // Bug #989: with only input/output views, ping-pong cannot overwrite
+        // the caller's input buffer. If a non-final effect would write to
+        // original input, refuse explicitly instead of corrupting it.
+        let ensure_not_overwriting_input =
+            |target: &TextureView, input_ptr: *const TextureView| -> RhiResult<()> {
+                if std::ptr::eq(target as *const TextureView, input_ptr) {
+                    return Err(RhiError::NotSupported(
+                        "postprocess ping-pong would overwrite caller input; \
+                         scratch texture required (Bug #989)"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            };
+
         // Apply HDR first
         if self.hdr.enabled() {
+            ensure_not_overwriting_input(temp, original_input)?;
             self.hdr.apply(encoder, context, current, temp)?;
             std::mem::swap(&mut current, &mut temp);
         }
 
         // Apply bloom
         if self.bloom.enabled() {
+            ensure_not_overwriting_input(temp, original_input)?;
             self.bloom.apply(encoder, context, current, temp)?;
             std::mem::swap(&mut current, &mut temp);
         }
@@ -103,6 +117,7 @@ impl PostProcessManager {
         if self.depth_of_field.enabled() {
             match depth {
                 Some(depth) => {
+                    ensure_not_overwriting_input(temp, original_input)?;
                     self.depth_of_field
                         .apply(encoder, context, current, depth, temp)?;
                     std::mem::swap(&mut current, &mut temp);
@@ -121,6 +136,7 @@ impl PostProcessManager {
 
         // Apply motion blur
         if self.motion_blur.enabled() {
+            ensure_not_overwriting_input(temp, original_input)?;
             self.motion_blur.apply(encoder, context, current, temp)?;
             std::mem::swap(&mut current, &mut temp);
         }
@@ -129,7 +145,13 @@ impl PostProcessManager {
         if self.fxaa.enabled() {
             self.fxaa.apply(encoder, context, current, output)?;
         } else if !std::ptr::eq(current, output) {
-            encoder.copy_texture(current, output)?;
+            // Bug #989: no generic GPU texture-copy path exists in this manager.
+            // Returning NotSupported is safer than silently claiming success.
+            return Err(RhiError::NotSupported(
+                "postprocess chain ended on non-output buffer and no GPU copy \
+                 path is available (Bug #989)"
+                    .into(),
+            ));
         }
 
         Ok(())

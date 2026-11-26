@@ -278,13 +278,18 @@ fn vulkan_offscreen_indexed_depth_roundtrip() {
             Some((&index_buffer, 0)),
             IndexType::U16,
             8,
+            1,
+            0,
             0,
             12,
             0,
             0,
             &[
                 rhi::ClearValue::color(0.0, 0.0, 1.0, 1.0),
-                rhi::ClearValue::DepthStencil { depth: 1.0, stencil: 0 },
+                rhi::ClearValue::DepthStencil {
+                    depth: 1.0,
+                    stencil: 0,
+                },
             ],
         )
         .expect("indexed draw framebuffer");

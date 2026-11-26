@@ -54,14 +54,28 @@ mod tests {
     #[test]
     fn non_finite_input_and_degenerate_grids_are_rejected() {
         let cfg = LightProbeConfig::default();
-        assert!(LightProbeGrid::try_new(cfg.clone(), Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO).is_none());
-        assert!(LightProbeGrid::try_new(cfg.clone(), Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).is_none());
-        assert!(LightProbeGrid::try_new(cfg.clone(), Vec3::new(f32::NAN, 2.0, 2.0), Vec3::new(1.0, 1.0, 1.0)).is_none());
+        assert!(
+            LightProbeGrid::try_new(cfg.clone(), Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO).is_none()
+        );
+        assert!(
+            LightProbeGrid::try_new(cfg.clone(), Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).is_none()
+        );
+        assert!(LightProbeGrid::try_new(
+            cfg.clone(),
+            Vec3::new(f32::NAN, 2.0, 2.0),
+            Vec3::new(1.0, 1.0, 1.0)
+        )
+        .is_none());
         // A valid grid is accepted and has the right probe count.
-        let g = LightProbeGrid::try_new(cfg, Vec3::new(2.0, 3.0, 4.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let g = LightProbeGrid::try_new(cfg, Vec3::new(2.0, 3.0, 4.0), Vec3::new(1.0, 1.0, 1.0))
+            .unwrap();
         assert_eq!(g.probes.len(), 24);
 
-        let ok = LightProbeGrid::new(LightProbeConfig::default(), Vec3::new(2.0, 2.0, 2.0), Vec3::new(1.0, 1.0, 1.0));
+        let ok = LightProbeGrid::new(
+            LightProbeConfig::default(),
+            Vec3::new(2.0, 2.0, 2.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        );
         assert!(ok.get_probe(Vec3::new(f32::NAN, 0.0, 0.0)).is_none());
         assert!(ok.get_probe(Vec3::new(f32::INFINITY, 0.0, 0.0)).is_none());
     }
@@ -71,8 +85,14 @@ mod tests {
     #[test]
     fn safe_up_is_never_parallel_to_the_light() {
         for dir in [
-            Vec3::Y, Vec3::NEG_Y, Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z,
-            Vec3::new(1.0, 1.0, 0.0), Vec3::new(0.3, -0.9, 0.1),
+            Vec3::Y,
+            Vec3::NEG_Y,
+            Vec3::X,
+            Vec3::NEG_X,
+            Vec3::Z,
+            Vec3::NEG_Z,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(0.3, -0.9, 0.1),
         ] {
             let d = dir.normalize();
             let up = safe_up(d);
@@ -92,7 +112,11 @@ mod tests {
             let mut csm = CascadedShadowMap::new(CascadedShadowConfig::default(), dir);
             let view = Mat4::look_at_rh(Vec3::new(5.0, 5.0, 5.0), Vec3::ZERO, Vec3::Y);
             let proj = Mat4::perspective_rh_gl(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 500.0);
-            csm.update(view, proj, &CascadedShadowConfig::default().cascade_distances);
+            csm.update(
+                view,
+                proj,
+                &CascadedShadowConfig::default().cascade_distances,
+            );
 
             for i in 0..csm.config.cascade_count {
                 let m = csm.get_cascade_matrix(i);
@@ -111,12 +135,20 @@ mod tests {
         let proj = Mat4::perspective_rh_gl(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 500.0);
 
         let mut at_origin = CascadedShadowMap::new(cfg.clone(), Vec3::new(0.3, -1.0, 0.2));
-        at_origin.update(Mat4::look_at_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y), proj, &cfg.cascade_distances);
+        at_origin.update(
+            Mat4::look_at_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y),
+            proj,
+            &cfg.cascade_distances,
+        );
 
         // Move the camera far away and re-fit.
         let eye = Vec3::new(5000.0, 0.0, 5000.0);
         let mut moved = CascadedShadowMap::new(cfg.clone(), Vec3::new(0.3, -1.0, 0.2));
-        moved.update(Mat4::look_at_rh(eye, eye + Vec3::NEG_Z, Vec3::Y), proj, &cfg.cascade_distances);
+        moved.update(
+            Mat4::look_at_rh(eye, eye + Vec3::NEG_Z, Vec3::Y),
+            proj,
+            &cfg.cascade_distances,
+        );
 
         let a = at_origin.get_cascade_matrix(0);
         let b = moved.get_cascade_matrix(0);

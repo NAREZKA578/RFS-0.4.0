@@ -43,15 +43,27 @@ impl MaterialLibrary {
     }
 
     /// Add a PBR material to the library
-    pub fn add_pbr(&mut self, material: PbrMaterial) {
-        self.pbr_materials
-            .insert(material.base.name.clone(), material);
+    pub fn add_pbr(&mut self, material: PbrMaterial) -> &PbrMaterial {
+        let name = material.base.name.clone();
+        match self.pbr_materials.entry(name) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(material);
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(material),
+        }
     }
 
     /// Add a water material to the library
-    pub fn add_water(&mut self, material: WaterMaterial) {
-        self.water_materials
-            .insert(material.base.name.clone(), material);
+    pub fn add_water(&mut self, material: WaterMaterial) -> &WaterMaterial {
+        let name = material.base.name.clone();
+        match self.water_materials.entry(name) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(material);
+                entry.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(material),
+        }
     }
 
     /// Get a material by name
@@ -136,16 +148,12 @@ impl MaterialLibrary {
 
     /// Create a default PBR material
     pub fn create_default_pbr(&mut self, name: &str) -> &PbrMaterial {
-        let material = PbrMaterial::new(name);
-        self.add_pbr(material);
-        self.pbr_materials.get(name).unwrap()
+        self.add_pbr(PbrMaterial::new(name))
     }
 
     /// Create a default water material
     pub fn create_default_water(&mut self, name: &str) -> &WaterMaterial {
-        let material = WaterMaterial::new(name);
-        self.add_water(material);
-        self.water_materials.get(name).unwrap()
+        self.add_water(WaterMaterial::new(name))
     }
 
     /// Create common material presets

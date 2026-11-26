@@ -2,13 +2,15 @@
 use rfs_core::entity::EntityId;
 use rfs_core::math::{Bounds, Transform, Vec3f};
 use rfs_core::packet::ProjectileType;
-use rfs_sim::collision::{CollisionConfig, CollisionObject, CollisionShape, CollisionShapeType, CollisionSystem};
 use rfs_core::time::{Tick, FIXED_DT};
 use rfs_damage::damage::DamageSystem;
 use rfs_ship::loader::create_default_frigate;
 use rfs_ship::ship::{Ship, ShipConfig};
 use rfs_sim::ballistics::{BallisticsCalculator, BallisticsConfig};
-use rfs_sim::tick::{GameEvent, Projectile, TickSystem, segment_intersects_bounds};
+use rfs_sim::collision::{
+    CollisionConfig, CollisionObject, CollisionShape, CollisionShapeType, CollisionSystem,
+};
+use rfs_sim::tick::{segment_intersects_bounds, GameEvent, Projectile, TickSystem};
 use std::sync::Arc;
 
 fn thin_box() -> Bounds {
@@ -86,10 +88,11 @@ fn fast_shell_hits_and_is_spent_no_repeat_damage() {
     let mut sim = TickSystem::new();
     sim.add_ship(make_ship());
     // 400 m per tick straight through the hull: tunnels under point tests.
-    sim.fire_projectile(make_shell(-200.0, 12000.0))
-        .expect("the shell is fired into open water with room under the cap, so it \
+    sim.fire_projectile(make_shell(-200.0, 12000.0)).expect(
+        "the shell is fired into open water with room under the cap, so it \
                  must be accepted; a refusal here would mean the test was measuring \
-                 a refusal it never checked for");
+                 a refusal it never checked for",
+    );
 
     let r1 = sim.tick();
     // §5.1 staging: the hit is detected this tick, damage lands next tick.
@@ -101,7 +104,11 @@ fn fast_shell_hits_and_is_spent_no_repeat_damage() {
     );
 
     let r2 = sim.tick();
-    assert_eq!(count_hits(&r2.events), 1, "deferred damage arrives next tick");
+    assert_eq!(
+        count_hits(&r2.events),
+        1,
+        "deferred damage arrives next tick"
+    );
 
     let r3 = sim.tick();
     assert_eq!(
@@ -117,9 +124,10 @@ fn expired_projectile_despawns() {
     sim.add_ship(make_ship());
     let mut shell = make_shell(-200.0, 0.0);
     shell.max_lifetime = FIXED_DT * 0.5;
-    sim.fire_projectile(shell)
-        .expect("the shell must be accepted; the test below asserts on its \
-                 trajectory");
+    sim.fire_projectile(shell).expect(
+        "the shell must be accepted; the test below asserts on its \
+                 trajectory",
+    );
 
     sim.tick();
     assert!(sim.get_active_projectiles().is_empty());
@@ -181,8 +189,10 @@ fn shell_despawns_at_max_range() {
     // shell must still die by range long before the 12 s lifetime.
     let mut sim = TickSystem::new();
     sim.fire_projectile(make_free_shell(0.0, 500.0, 12000.0))
-        .expect("the shell must be accepted; the loop below counts ticks until it \
-                 despawns, and a refusal would make it despawn immediately");
+        .expect(
+            "the shell must be accepted; the loop below counts ticks until it \
+                 despawns, and a refusal would make it despawn immediately",
+        );
 
     let mut ticks_used = 0;
     for _ in 0..200 {
@@ -207,7 +217,11 @@ fn ballistic_arc_rejects_degenerate_inputs() {
     // №45: vertical shots return None, never inf/NaN.
     let calc = BallisticsCalculator::new(BallisticsConfig::default());
     assert!(calc
-        .solve_ballistic_arc(Vec3f::ZERO, Vec3f::new(0.0, 100.0, 0.0), ProjectileType::Cannonball)
+        .solve_ballistic_arc(
+            Vec3f::ZERO,
+            Vec3f::new(0.0, 100.0, 0.0),
+            ProjectileType::Cannonball
+        )
         .is_none());
 
     let pen = calc.calculate_penetration(
@@ -249,7 +263,12 @@ fn raycast_hits_box_parallel_to_face_plane() {
     // the old slab method produced 0*inf = NaN here and silently missed.
     let sys = raycast_box_system();
     let hit = sys
-        .raycast(Vec3f::new(1.0, 0.0, -5.0), Vec3f::new(0.0, 0.0, 1.0), 100.0, 1)
+        .raycast(
+            Vec3f::new(1.0, 0.0, -5.0),
+            Vec3f::new(0.0, 0.0, 1.0),
+            100.0,
+            1,
+        )
         .expect("ray parallel to a face must still hit the box");
     assert!((hit.distance - 4.0).abs() < 1e-3, "dist {}", hit.distance);
     assert!(hit.point.x.is_finite() && hit.point.y.is_finite() && hit.point.z.is_finite());
@@ -260,5 +279,12 @@ fn raycast_hits_box_parallel_to_face_plane() {
 fn raycast_parallel_to_face_outside_slab_misses() {
     // №46: ray parallel to the x-faces but outside the y-slab must miss.
     let sys = raycast_box_system();
-    assert!(sys.raycast(Vec3f::new(0.0, 5.0, -5.0), Vec3f::new(0.0, 0.0, 1.0), 100.0, 1).is_none());
+    assert!(sys
+        .raycast(
+            Vec3f::new(0.0, 5.0, -5.0),
+            Vec3f::new(0.0, 0.0, 1.0),
+            100.0,
+            1
+        )
+        .is_none());
 }

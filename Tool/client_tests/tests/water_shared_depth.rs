@@ -44,10 +44,10 @@ use rhi::types::{Extent2D, Features};
 use rhi::{Format, FramebufferAttachment, FramebufferDesc, RhiConfig, TextureUsage};
 
 const EXTENT: u32 = 64;
-const FORWARD_SHADER: &[u8] = include_bytes!("../assets/shaders/forward.spv");
-const SHADOW_SHADER: &[u8] = include_bytes!("../assets/shaders/shadow.spv");
-const CLUSTER_SHADER: &[u8] = include_bytes!("../assets/shaders/cluster.spv");
-const WATER_SHADER: &[u8] = include_bytes!("../assets/shaders/water.spv");
+const FORWARD_SHADER: &[u8] = include_bytes!("../../../assets/shaders/forward.spv");
+const SHADOW_SHADER: &[u8] = include_bytes!("../../../assets/shaders/shadow.spv");
+const CLUSTER_SHADER: &[u8] = include_bytes!("../../../assets/shaders/cluster.spv");
+const WATER_SHADER: &[u8] = include_bytes!("../../../assets/shaders/water.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {

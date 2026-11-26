@@ -964,16 +964,6 @@ impl Ship {
         });
     }
 
-    /// Bug №272: take the pending hit marker, clearing it.
-    ///
-    /// Called by the replication path once the mark has been put into a layer.
-    /// Consuming it is what makes this a one-shot publish rather than state
-    /// that would be re-sent forever: a client that already has the mark does
-    /// not need it again, and a client that misses it gets the next hit.
-    pub fn take_last_hit(&self) -> Option<HitMark> {
-        self.state.write().last_hit.take()
-    }
-
     /// Bug №272: read the pending hit without consuming it.
     pub fn last_hit(&self) -> Option<HitMark> {
         self.state.read().last_hit

@@ -720,6 +720,7 @@ dependencies = [
  "serde",
  "sha2",
  "smallvec",
+ "socket2",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

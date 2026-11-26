@@ -21,18 +21,59 @@ impl BufferDesc {
     /// Returns `true` when the description is valid and may be used to
     /// create a buffer.
     pub fn is_valid(&self) -> bool {
-        self.size > 0
-            && !self.usage.is_empty()
-            && !self.memory_flags.is_empty()
-            && match self.sharing_mode {
-                SharingMode::Exclusive => true,
-                SharingMode::Concurrent => !self.queue_family_indices.is_empty(),
+        self.validate().is_ok()
+    }
+
+    /// Cheap structural validation for buffer creation and command recording.
+    ///
+    /// Bug №229: callers previously only had `is_valid()` and creation paths
+    /// accepted some descriptions that would overflow alignment math or carry
+    /// contradictory sharing metadata.
+    pub fn validate(&self) -> crate::error::RhiResult<()> {
+        use crate::error::RhiError;
+
+        if self.size == 0 {
+            return Err(RhiError::ValidationError("buffer size must be > 0".into()));
+        }
+        if self.usage.is_empty() {
+            return Err(RhiError::ValidationError(
+                "buffer usage must not be empty".into(),
+            ));
+        }
+        if self.memory_flags.is_empty() {
+            return Err(RhiError::ValidationError(
+                "buffer memory flags must not be empty".into(),
+            ));
+        }
+        if matches!(self.sharing_mode, SharingMode::Concurrent)
+            && self.queue_family_indices.is_empty()
+        {
+            return Err(RhiError::ValidationError(
+                "concurrent buffer requires at least one queue family index".into(),
+            ));
+        }
+        if matches!(self.sharing_mode, SharingMode::Concurrent) {
+            let mut seen = std::collections::BTreeSet::new();
+            if !self.queue_family_indices.iter().all(|q| seen.insert(*q)) {
+                return Err(RhiError::ValidationError(
+                    "concurrent buffer queue family indices must be unique".into(),
+                ));
             }
+        }
+        let align = self.alignment().max(1);
+        if self.size > u64::MAX - (align - 1) {
+            return Err(RhiError::ValidationError(format!(
+                "buffer size {} overflows alignment padding (align {})",
+                self.size, align
+            )));
+        }
+        Ok(())
     }
 
     /// Returns `true` when the description allows host-side data mapping.
     pub fn is_host_mappable(&self) -> bool {
-        self.memory_flags.contains(MemoryPropertyFlags::HOST_VISIBLE)
+        self.memory_flags
+            .contains(MemoryPropertyFlags::HOST_VISIBLE)
     }
 
     /// Returns the minimum byte offset alignment this buffer's bindings need.
@@ -57,7 +98,8 @@ impl BufferDesc {
             UNIFORM_BUFFER_ALIGNMENT
         } else if self.usage.contains(BufferUsage::STORAGE) {
             STORAGE_BUFFER_ALIGNMENT
-        } else if self.usage.contains(BufferUsage::VERTEX) || self.usage.contains(BufferUsage::INDEX)
+        } else if self.usage.contains(BufferUsage::VERTEX)
+            || self.usage.contains(BufferUsage::INDEX)
         {
             // Vertex/index offsets only need natural alignment; Vulkan places
             // no requirement beyond the format's own component size.
@@ -69,7 +111,7 @@ impl BufferDesc {
 }
 
 /// Buffer resource
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Buffer {
     desc: BufferDesc,
     device_address: Option<u64>,
@@ -85,8 +127,19 @@ impl Buffer {
         }
     }
 
+    /// Bug №229: validated constructor for buffer creation paths.
+    pub fn try_new(desc: BufferDesc) -> crate::error::RhiResult<Self> {
+        desc.validate()?;
+        Ok(Self::new(desc))
+    }
+
     pub fn from_desc(desc: BufferDesc) -> Self {
         Self::new(desc)
+    }
+
+    /// Bug №229: validated `from_desc` for creation paths that can surface errors.
+    pub fn try_from_desc(desc: BufferDesc) -> crate::error::RhiResult<Self> {
+        Self::try_new(desc)
     }
 
     pub fn desc(&self) -> &BufferDesc {
@@ -124,13 +177,8 @@ impl Buffer {
     /// Returns `true` when the buffer can be read from or written to by
     /// transfer commands.
     pub fn supports_transfer(&self) -> bool {
-        self.desc
-            .usage
-            .contains(BufferUsage::TRANSFER_SRC)
-            || self
-                .desc
-                .usage
-                .contains(BufferUsage::TRANSFER_DST)
+        self.desc.usage.contains(BufferUsage::TRANSFER_SRC)
+            || self.desc.usage.contains(BufferUsage::TRANSFER_DST)
     }
 
     /// Returns `true` when the buffer memory is host-visible.
@@ -151,6 +199,10 @@ impl Buffer {
     /// Returns the native backend handle attached by the active backend, if any.
     pub(crate) fn backend(&self) -> Option<GpuResource> {
         self.backend
+    }
+
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
     }
 
     /// Returns `true` when this buffer is backed by native GPU memory.

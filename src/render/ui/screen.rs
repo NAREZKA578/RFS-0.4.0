@@ -455,7 +455,10 @@ impl MenuScreen {
                 Vec2::new(LOADING_MARGIN, bar_y),
                 Vec2::new(width, LOADING_BAR_HEIGHT),
             ),
-            LOADING_CANCEL => (top_right, Vec2::new(LOADING_CANCEL_WIDTH, LOADING_CANCEL_HEIGHT)),
+            LOADING_CANCEL => (
+                top_right,
+                Vec2::new(LOADING_CANCEL_WIDTH, LOADING_CANCEL_HEIGHT),
+            ),
             _ => (Vec2::ZERO, Vec2::new(1.0, 1.0)),
         }
     }
@@ -463,7 +466,10 @@ impl MenuScreen {
     fn item_at(&self, point: Vec2) -> Option<usize> {
         (0..self.item_count()).find(|&index| {
             let (at, size) = self.item_rect(index);
-            point.x >= at.x && point.x <= at.x + size.x && point.y >= at.y && point.y <= at.y + size.y
+            point.x >= at.x
+                && point.x <= at.x + size.x
+                && point.y >= at.y
+                && point.y <= at.y + size.y
         })
     }
 
@@ -499,7 +505,14 @@ impl MenuScreen {
     /// A loading screen label: text only, never selectable, sized, coloured
     /// and faced by its slot (logo and name carry the heading face, the
     /// muted status line the body face).
-    fn loading_label(&self, text: &str, index: usize, text_size: f32, color: Vec4, font: &str) -> MenuItem {
+    fn loading_label(
+        &self,
+        text: &str,
+        index: usize,
+        text_size: f32,
+        color: Vec4,
+        font: &str,
+    ) -> MenuItem {
         let (position, size) = self.loading_rect(index);
         MenuItem::new("loading", MenuItemType::Label)
             .with_text(text)
@@ -539,7 +552,11 @@ impl MenuScreen {
             .with_size(size)
             .with_text_size(LOADING_SUB_SIZE)
             .with_font(FONT_REGULAR)
-            .with_colors(LOADING_CANCEL_COLOR, LOADING_CANCEL_HOVER, LOADING_CANCEL_COLOR)
+            .with_colors(
+                LOADING_CANCEL_COLOR,
+                LOADING_CANCEL_HOVER,
+                LOADING_CANCEL_COLOR,
+            )
     }
 
     fn build_items(&self) -> Vec<MenuItem> {
@@ -557,7 +574,13 @@ impl MenuScreen {
                 self.button("Quit Game", 3),
             ],
             Screen::Connecting => vec![
-                self.loading_label("RFS", LOADING_LOGO, LOADING_LOGO_SIZE, LOADING_TEXT, FONT_HEADING),
+                self.loading_label(
+                    "RFS",
+                    LOADING_LOGO,
+                    LOADING_LOGO_SIZE,
+                    LOADING_TEXT,
+                    FONT_HEADING,
+                ),
                 self.loading_label(
                     &self.loading_name,
                     LOADING_NAME,
@@ -784,11 +807,26 @@ mod tests {
 
         // The two big lines carry the heading face; the small text the
         // body face. That is the typographic half of the Squad copy.
-        assert_eq!(loading.items[LOADING_LOGO].font.as_deref(), Some(FONT_HEADING));
-        assert_eq!(loading.items[LOADING_NAME].font.as_deref(), Some(FONT_HEADING));
-        assert_eq!(loading.items[LOADING_STATUS].font.as_deref(), Some(FONT_REGULAR));
-        assert_eq!(loading.items[LOADING_BAR].font.as_deref(), Some(FONT_REGULAR));
-        assert_eq!(loading.items[LOADING_CANCEL].font.as_deref(), Some(FONT_REGULAR));
+        assert_eq!(
+            loading.items[LOADING_LOGO].font.as_deref(),
+            Some(FONT_HEADING)
+        );
+        assert_eq!(
+            loading.items[LOADING_NAME].font.as_deref(),
+            Some(FONT_HEADING)
+        );
+        assert_eq!(
+            loading.items[LOADING_STATUS].font.as_deref(),
+            Some(FONT_REGULAR)
+        );
+        assert_eq!(
+            loading.items[LOADING_BAR].font.as_deref(),
+            Some(FONT_REGULAR)
+        );
+        assert_eq!(
+            loading.items[LOADING_CANCEL].font.as_deref(),
+            Some(FONT_REGULAR)
+        );
 
         // Every other screen keeps the placeholder: its item font stays
         // unset, so the renderer default (bitmap8) drives them and the
@@ -810,9 +848,13 @@ mod tests {
         assert!(menu.scrim.is_none(), "the background IS the takeover");
         assert!(menu.title.is_empty(), "the logo item plays that role");
         let background = match &commands[0] {
-            UiCommand::Rectangle { x, y, width, height, .. } => {
-                (*x, *y, *width, *height)
-            }
+            UiCommand::Rectangle {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => (*x, *y, *width, *height),
             other => panic!("the first command must be the background, got {other:?}"),
         };
         assert_eq!(background, (0.0, 0.0, 1280.0, 720.0));
@@ -828,11 +870,11 @@ mod tests {
 
         // The name is the big line, uppercased the way Squad sets map
         // names; the logo sits top-left, above the margin line.
-        assert_eq!(menu.items[LOADING_NAME].text, "127.0.0.1:7777".to_uppercase());
         assert_eq!(
-            menu.items[LOADING_NAME].text_size,
-            Some(LOADING_NAME_SIZE)
+            menu.items[LOADING_NAME].text,
+            "127.0.0.1:7777".to_uppercase()
         );
+        assert_eq!(menu.items[LOADING_NAME].text_size, Some(LOADING_NAME_SIZE));
         let logo_at = menu.items[LOADING_LOGO].position;
         assert_eq!(logo_at.x, LOADING_MARGIN);
         assert_eq!(menu.items[LOADING_LOGO].text_size, Some(LOADING_LOGO_SIZE));
@@ -950,7 +992,10 @@ mod tests {
         // with the reason, and Cancel goes to the main menu as usual.
         screen.open_connecting("Connection lost: timed out");
         assert_eq!(screen.screen(), Screen::Connecting);
-        assert!((screen.progress() - 0.0).abs() < 1e-6, "a fresh attempt restarts the bar");
+        assert!(
+            (screen.progress() - 0.0).abs() < 1e-6,
+            "a fresh attempt restarts the bar"
+        );
         assert_eq!(
             screen.handle(MenuInput::Back),
             Some(MenuCommand::CancelConnect)

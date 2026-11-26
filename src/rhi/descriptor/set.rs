@@ -36,6 +36,10 @@ impl DescriptorSet {
         self.backend
     }
 
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
+    }
+
     pub fn layout(&self) -> &DescriptorSetLayout {
         &self.layout
     }

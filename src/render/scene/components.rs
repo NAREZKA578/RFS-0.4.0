@@ -3,10 +3,7 @@
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
 use crate::render::lighting::Light;
-use crate::render::materials::{
-    Material, PbrMaterial,
-    WaterMaterial,
-};
+use crate::render::materials::{Material, PbrMaterial, WaterMaterial};
 use crate::render::meshes::Mesh;
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
@@ -235,6 +232,18 @@ impl LightComponent {
 
     pub fn get_light_mut(&mut self) -> &mut Light {
         &mut self.light
+    }
+}
+
+impl From<Light> for LightComponent {
+    fn from(light: Light) -> Self {
+        Self::new(light)
+    }
+}
+
+impl From<LightComponent> for Light {
+    fn from(component: LightComponent) -> Self {
+        component.light
     }
 }
 

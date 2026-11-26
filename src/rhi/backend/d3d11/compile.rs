@@ -92,7 +92,11 @@ mod tests {
         )
         .expect("the compile must succeed");
         assert!(code.len() > 16);
-        assert_eq!(&code[..4], b"DXBC", "the container must start with the DXBC magic");
+        assert_eq!(
+            &code[..4],
+            b"DXBC",
+            "the container must start with the DXBC magic"
+        );
     }
 
     #[test]

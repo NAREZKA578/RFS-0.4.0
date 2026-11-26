@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Texture and buffer formats
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum Format {
     // 8-bit
     R8_UNORM,
@@ -40,6 +39,7 @@ pub enum Format {
     RGBA8_SNORM,
     RGBA8_UINT,
     RGBA8_SINT,
+    RGBA8_SRGB,
     // BGR order, and sRGB.
     //
     // A window surface almost always offers `B8G8R8A8_SRGB` — it is what the
@@ -119,7 +119,6 @@ pub enum Format {
     // Special
     A8_UNORM,
 }
-
 
 impl Format {
     pub const fn is_depth(&self) -> bool {
@@ -263,7 +262,7 @@ pub struct Rect2D {
 }
 
 /// Viewport
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Viewport {
     pub x: f32,
     pub y: f32,
@@ -271,6 +270,30 @@ pub struct Viewport {
     pub height: f32,
     pub min_depth: f32,
     pub max_depth: f32,
+}
+
+impl PartialEq for Viewport {
+    fn eq(&self, other: &Self) -> bool {
+        self.x.to_bits() == other.x.to_bits()
+            && self.y.to_bits() == other.y.to_bits()
+            && self.width.to_bits() == other.width.to_bits()
+            && self.height.to_bits() == other.height.to_bits()
+            && self.min_depth.to_bits() == other.min_depth.to_bits()
+            && self.max_depth.to_bits() == other.max_depth.to_bits()
+    }
+}
+
+impl Eq for Viewport {}
+
+impl std::hash::Hash for Viewport {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.x.to_bits().hash(state);
+        self.y.to_bits().hash(state);
+        self.width.to_bits().hash(state);
+        self.height.to_bits().hash(state);
+        self.min_depth.to_bits().hash(state);
+        self.max_depth.to_bits().hash(state);
+    }
 }
 
 pub type Scissor = Rect2D;
@@ -298,11 +321,16 @@ impl ClearValue {
 }
 
 /// Primitive topology
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PrimitiveTopology {
     PointList,
     LineList,
     LineStrip,
+    /// Bug №230/#246: the default used to sit on `PointList` in the pipeline
+    /// copy of this type, which silently drew scenes as scattered points. The
+    /// meaningful default for renderers is triangles. This is the single
+    /// canonical definition (formerly duplicated in `pipeline::graphics`).
+    #[default]
     TriangleList,
     TriangleStrip,
     TriangleFan,
@@ -339,5 +367,4 @@ pub enum GraphicsApi {
     Vulkan,
     Direct3D12,
     Direct3D11,
-    OpenGL,
 }

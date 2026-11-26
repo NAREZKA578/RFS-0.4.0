@@ -26,6 +26,7 @@ use std::time::Duration;
 use glam::{Vec2, Vec3, Vec4};
 
 use crate::render::meshes::mesh::{Mesh, Vertex};
+use crate::render::scene::culling::Aabb;
 use crate::render::water::waves::{WaveMethod, WaveSystem};
 use crate::rhi::{Buffer, BufferUsage, Device, RhiResult};
 
@@ -214,8 +215,10 @@ impl Ocean {
     /// Recompute `vertices` for the current time and wave scale.
     ///
     /// The length is fixed by the grid, so this reuses the caller's allocation
-    /// rather than building a fresh vector every frame.
-    pub fn fill_vertices(&self, vertices: &mut [Vertex]) {
+    /// rather than building a fresh vector every frame. Returns the axis-aligned
+    /// bounding box of the generated vertices so callers can keep mesh bounds in
+    /// sync without a second pass over the vertex array.
+    pub fn fill_vertices(&self, vertices: &mut [Vertex]) -> Aabb {
         let stride = self.segments as usize + 1;
         debug_assert_eq!(
             vertices.len(),
@@ -226,33 +229,40 @@ impl Ocean {
         let half = self.size * 0.5;
         let step = self.size / self.segments as f32;
         let crest_extent = self.waves.max_height().max(1e-4);
+        let mut min = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
+        let mut max = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
 
+        let mut index = 0usize;
         for row in 0..=self.segments as usize {
             let z = self.center.y - half + row as f32 * step;
             for col in 0..=self.segments as usize {
                 let x = self.center.x - half + col as f32 * step;
                 let point = Vec3::new(x, 0.0, z);
-                let wave = self.waves.get_height(point);
-                let normal = self.waves.get_normal(point);
-                let offset = self.waves.get_horizontal_displacement(point);
+                let (wave, normal, offset) = self.waves.sample(point);
                 let crest = ((wave / crest_extent) * 0.5 + 0.5).clamp(0.0, 1.0);
                 let color = OCEAN_DEEP_COLOR.lerp(OCEAN_CREST_COLOR, crest);
+                let position = Vec3::new(x + offset.x, self.level + wave, z + offset.y);
 
-                vertices[row * stride + col] =
-                    Vertex::new(Vec3::new(x + offset.x, self.level + wave, z + offset.y))
-                        .with_normal(normal)
-                        // The water shader evaluates the wave field at the
-                        // *source* position. The displaced vertex no longer
-                        // maps one-to-one to the wave phase, and using its
-                        // world XZ would shift the normals, foam and ripples
-                        // relative to the crests they belong to.
-                        .with_tex_coord(Vec2::new(x, z))
-                        // Alpha is the normalised crest height. The water shader
-                        // uses it to place foam and the shallow-water tint without
-                        // needing to know the wave envelope.
-                        .with_color(Vec4::new(color.x, color.y, color.z, crest));
+                min = min.min(position);
+                max = max.max(position);
+
+                vertices[index] = Vertex::new(position)
+                    .with_normal(normal)
+                    // The water shader evaluates the wave field at the
+                    // *source* position. The displaced vertex no longer
+                    // maps one-to-one to the wave phase, and using its
+                    // world XZ would shift the normals, foam and ripples
+                    // relative to the crests they belong to.
+                    .with_tex_coord(Vec2::new(x, z))
+                    // Alpha is the normalised crest height. The water shader
+                    // uses it to place foam and the shallow-water tint without
+                    // needing to know the wave envelope.
+                    .with_color(Vec4::new(color.x, color.y, color.z, crest));
+                index += 1;
             }
         }
+
+        Aabb::new(min, max)
     }
 }
 
@@ -275,6 +285,7 @@ pub struct OceanMesh {
     mesh: Arc<Mesh>,
     vertex_buffer: Arc<Buffer>,
     vertices: Vec<Vertex>,
+    last_center: Vec2,
 }
 
 impl OceanMesh {
@@ -304,19 +315,39 @@ impl OceanMesh {
         mesh.create_index_buffer(device)?;
         mesh.vertex_buffer = Some(Arc::new(vertex_buffer.clone()));
 
+        let last_center = ocean.center;
         Ok(Self {
             ocean,
             mesh: Arc::new(mesh),
             vertex_buffer: Arc::new(vertex_buffer),
             vertices,
+            last_center,
         })
     }
 
     /// Advance the waves and push the new grid into the GPU buffer.
+    ///
+    /// The mesh's CPU vertices and bounding box are kept in sync every frame (#807):
+    /// Gerstner displacement moves vertices each frame, so stale bounds can cull a
+    /// visible ocean patch. Bounds are computed during the vertex fill, avoiding a
+    /// second pass over the grid.
+    ///
+    /// The two CPU-side vertex vectors (scratch and mesh) are ping-ponged instead of
+    /// copied, so each frame rewrites vertices in place and swaps handles rather than
+    /// cloning ~50k vertices into the mesh.
     pub fn update(&mut self, device: &Device, delta_time: Duration) -> RhiResult<()> {
+        let center_changed = self.ocean.center() != self.last_center;
+        if delta_time.is_zero() && !center_changed {
+            return Ok(());
+        }
         self.ocean.update(delta_time);
-        self.ocean.fill_vertices(&mut self.vertices);
-        device.upload_buffer(&self.vertex_buffer, &self.vertices)
+        let bounds = self.ocean.fill_vertices(&mut self.vertices);
+        self.last_center = self.ocean.center;
+        let mesh = Arc::make_mut(&mut self.mesh);
+        std::mem::swap(&mut mesh.vertices, &mut self.vertices);
+        mesh.bounding_box = bounds;
+        mesh.bounding_sphere_radius = (bounds.max - bounds.min).length() / 2.0;
+        device.upload_buffer(&self.vertex_buffer, &mesh.vertices)
     }
 
     pub fn ocean(&self) -> &Ocean {
@@ -359,7 +390,10 @@ mod tests {
         // The first cell of the first row: (0,0), (0,1), (1,0), (1,1).
         assert_eq!(&indices[..6], &[0, stride, 1, 1, stride, stride + 1]);
         // The second cell of the same row shifts by one column.
-        assert_eq!(&indices[6..12], &[1, stride + 1, 2, 2, stride + 1, stride + 2]);
+        assert_eq!(
+            &indices[6..12],
+            &[1, stride + 1, 2, 2, stride + 1, stride + 2]
+        );
         // The first cell of the second row starts at vertex `stride`, not at
         // `segments` — the one-off that produced skewed triangles.
         let second_row = 4 * 6;
@@ -489,7 +523,10 @@ mod tests {
             "the centre is not on the cell grid: {:?}",
             ocean.center()
         );
-        let expected = Vec2::new((400.0 / cell).round() * cell, (-320.0 / cell).round() * cell);
+        let expected = Vec2::new(
+            (400.0 / cell).round() * cell,
+            (-320.0 / cell).round() * cell,
+        );
         assert!(
             ocean.center().abs_diff_eq(expected, 1e-3),
             "{:?} vs {:?}",

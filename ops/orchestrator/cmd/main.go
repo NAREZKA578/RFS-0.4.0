@@ -153,7 +153,9 @@ func main() {
 		if len(args) > 1 {
 			name = args[1]
 		}
-		_ = stopProfile(sup, store, name)
+		if err := stopProfile(sup, store, name); err != nil {
+			fmt.Fprintf(os.Stderr, "warning stopping %q: %v\n", name, err)
+		}
 		info, err := startDetached(sup, store, name, opts)
 		if err != nil {
 			fatal(err)
@@ -166,7 +168,9 @@ func main() {
 			fatal(fmt.Errorf("listing profiles: %w", err))
 		}
 		for _, name := range profiles {
-			_ = stopProfile(sup, store, name)
+			if err := stopProfile(sup, store, name); err != nil {
+				fmt.Fprintf(os.Stderr, "warning stopping %q: %v\n", name, err)
+			}
 			info, err := startDetached(sup, store, name, opts)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "error restarting %q: %v\n", name, err)
@@ -447,14 +451,22 @@ func main() {
 			p.Config = value
 		case "control_port":
 			var port uint16
-			fmt.Sscanf(value, "%d", &port)
+			if _, err := fmt.Sscanf(value, "%d", &port); err != nil {
+				fmt.Fprintf(os.Stderr, "error: invalid control_port %q: %v\n", value, err)
+				os.Exit(2)
+			}
 			p.ControlPort = port
 		case "token_file":
 			p.TokenFile = value
 		case "auto_restart":
 			p.AutoRestart = value == "true" || value == "1"
 		case "max_restarts":
-			fmt.Sscanf(value, "%d", &p.MaxRestarts)
+			var n int
+			if _, err := fmt.Sscanf(value, "%d", &n); err != nil {
+				fmt.Fprintf(os.Stderr, "error: invalid max_restarts %q: %v\n", value, err)
+				os.Exit(2)
+			}
+			p.MaxRestarts = n
 		case "restart_delay":
 			d, err := time.ParseDuration(value)
 			if err != nil {
@@ -476,9 +488,11 @@ func main() {
 				p.Env = make(map[string]string)
 			}
 			parts := strings.SplitN(value, "=", 2)
-			if len(parts) == 2 {
-				p.Env[parts[0]] = parts[1]
+			if len(parts) != 2 || parts[0] == "" {
+				fmt.Fprintf(os.Stderr, "error: env value must be KEY=VALUE, got %q\n", value)
+				os.Exit(2)
 			}
+			p.Env[parts[0]] = parts[1]
 		case "tag":
 			p.Tags = append(p.Tags, value)
 		default:
@@ -576,9 +590,7 @@ func startProfile(sup *supervisor.Supervisor, store *supervisor.Store, name stri
 		p = supervisor.DefaultProfile(name, opts.serverBin)
 		p.Config = opts.configFile
 		p.AutoRestart = opts.autoRestart
-		if opts.maxRestarts > 0 {
-			p.MaxRestarts = opts.maxRestarts
-		}
+		p.MaxRestarts = opts.maxRestarts
 		if opts.restartDelay > 0 {
 			p.RestartDelay = opts.restartDelay
 		}
@@ -609,9 +621,7 @@ func startDetached(sup *supervisor.Supervisor, store *supervisor.Store, name str
 		p = supervisor.DefaultProfile(name, opts.serverBin)
 		p.Config = opts.configFile
 		p.AutoRestart = opts.autoRestart
-		if opts.maxRestarts > 0 {
-			p.MaxRestarts = opts.maxRestarts
-		}
+		p.MaxRestarts = opts.maxRestarts
 		if opts.restartDelay > 0 {
 			p.RestartDelay = opts.restartDelay
 		}
@@ -678,9 +688,7 @@ func runDashboard(sup *supervisor.Supervisor, store *supervisor.Store, opts opti
 		p := supervisor.DefaultProfile("default", opts.serverBin)
 		p.Config = opts.configFile
 		p.AutoRestart = opts.autoRestart
-		if opts.maxRestarts > 0 {
-			p.MaxRestarts = opts.maxRestarts
-		}
+		p.MaxRestarts = opts.maxRestarts
 		if opts.restartDelay > 0 {
 			p.RestartDelay = opts.restartDelay
 		}

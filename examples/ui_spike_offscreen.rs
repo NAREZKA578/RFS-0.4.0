@@ -55,13 +55,11 @@ const RETAINED_TEXT_Y: f32 = 160.0;
 /// confused with a partially-written black frame.
 const RECT_COLOR: [f32; 4] = [0.76, 0.95, 0.13, 1.0];
 
-/// Compiled from `assets/shaders/ui_geom.wgsl`; see `ui.rs` for why the path
+/// Compiled from the canonical UI shader source in `assets/shaders/`; see `ui.rs` for why the path
 /// reaches into the test harness.
-const UI_GEOM_SPV: &[u8] =
-    include_bytes!("../Tool/client_tests/assets/shaders/ui_geom.spv");
+const UI_GEOM_SPV: &[u8] = include_bytes!("../assets/shaders/ui_geom.spv");
 
-const UI_TEX_SPV: &[u8] =
-    include_bytes!("../Tool/client_tests/assets/shaders/ui_tex.spv");
+const UI_TEX_SPV: &[u8] = include_bytes!("../assets/shaders/ui_tex.spv");
 
 fn main() {
     match run() {
@@ -82,7 +80,10 @@ fn main() {
                 } else if text_pixels == 0 {
                     println!("RESULT: fail - no glyph pixels; the atlas was not sampled.");
                 } else {
-                    println!("RESULT: fail - {} pixels, expected at least {}", lit, expected);
+                    println!(
+                        "RESULT: fail - {} pixels, expected at least {}",
+                        lit, expected
+                    );
                 }
             } else if lit == expected {
                 println!("RESULT: pass — the UI rasterised exactly the rectangle.");
@@ -193,14 +194,8 @@ fn run() -> RhiResult<u32> {
             debug_label: false,
         },
     );
-    ui.initialize_offscreen(
-        format,
-        EXTENT,
-        EXTENT,
-        &geometry_spirv,
-        Some(UI_TEX_SPV),
-    )
-    .map_err(|e| RhiError::BackendError(format!("ui initialize: {e}")))?;
+    ui.initialize_offscreen(format, EXTENT, EXTENT, &geometry_spirv, Some(UI_TEX_SPV))
+        .map_err(|e| RhiError::BackendError(format!("ui initialize: {e}")))?;
 
     let render_pass = ui
         .render_pass()
@@ -240,10 +235,8 @@ fn run() -> RhiResult<u32> {
         // rather than through an immediate command. Two routes into one
         // pipeline, and only the pixels say both arrived.
         {
-            let mut element = rfs_client::rhi::ui::UiElement::new(
-                rfs_client::rhi::ui::UiElementType::Text,
-                1u64,
-            );
+            let mut element =
+                rfs_client::rhi::ui::UiElement::new(rfs_client::rhi::ui::UiElementType::Text, 1u64);
             element.position = (RETAINED_TEXT_X, RETAINED_TEXT_Y);
             element.size = (200.0, 16.0);
             element.style.font_size = 8.0;
@@ -336,28 +329,29 @@ fn run() -> RhiResult<u32> {
             );
             continue;
         }
-        if let rfs_client::rhi::command::commands::Command::BindIndexBuffer {
-            offset, ..
-        } = c
-        {
+        if let rfs_client::rhi::command::commands::Command::BindIndexBuffer { offset, .. } = c {
             println!("  [{i}] BindIndexBuffer offset={offset}");
             continue;
         }
         if let rfs_client::rhi::command::commands::Command::BindVertexBuffers {
-            first_binding, buffers,
+            first_binding,
+            buffers,
         } = c
         {
             println!("  [{i}] BindVertexBuffers first_binding={first_binding} buffers={buffers:?}");
             continue;
         }
         if let rfs_client::rhi::command::commands::Command::BindDescriptorSets {
-            first_set, sets, ..
+            first_set,
+            sets,
+            ..
         } = c
         {
             println!("  [{i}] BindDescriptorSets first_set={first_set} sets={sets:?}");
             continue;
         }
-        if let rfs_client::rhi::command::commands::Command::SetViewport(v) = c {            println!(
+        if let rfs_client::rhi::command::commands::Command::SetViewport(v) = c {
+            println!(
                 "  [{i}] SetViewport x={} y={} w={} h={} min_depth={} max_depth={}",
                 v.x, v.y, v.width, v.height, v.min_depth, v.max_depth
             );

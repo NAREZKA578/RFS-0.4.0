@@ -2,6 +2,8 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
+use std::hash::{Hash, Hasher};
+
 use crate::resource::sampler::Sampler;
 use crate::resource::GpuResource;
 use crate::types::*;
@@ -26,7 +28,7 @@ pub enum DescriptorType {
 }
 
 /// Descriptor binding
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DescriptorBinding {
     pub binding: u32,
     pub ty: DescriptorType,
@@ -36,7 +38,7 @@ pub struct DescriptorBinding {
 }
 
 /// Descriptor set layout description
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct DescriptorSetLayoutDesc {
     pub bindings: Vec<DescriptorBinding>,
 }
@@ -56,6 +58,20 @@ bitflags! {
 pub struct DescriptorSetLayout {
     desc: DescriptorSetLayoutDesc,
     pub(crate) backend: Option<GpuResource>,
+}
+
+impl PartialEq for DescriptorSetLayout {
+    fn eq(&self, other: &Self) -> bool {
+        self.desc == other.desc
+    }
+}
+
+impl Eq for DescriptorSetLayout {}
+
+impl Hash for DescriptorSetLayout {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.desc.hash(state);
+    }
 }
 
 impl DescriptorSetLayout {
@@ -78,6 +94,10 @@ impl DescriptorSetLayout {
 
     pub(crate) fn backend(&self) -> Option<GpuResource> {
         self.backend
+    }
+
+    pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
+        self.backend.as_mut()
     }
 
     pub fn desc(&self) -> &DescriptorSetLayoutDesc {

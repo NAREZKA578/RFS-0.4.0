@@ -15,14 +15,24 @@ fn a_slower_layer_cannot_rewind_the_client_world_clock() {
     let mut time = 0.0;
 
     // Layer 2 (players) publishes every tick and gets there first.
-    assert!(advance_world_clock(&mut tick, &mut time, 104, 104.0 * 0.0333));
+    assert!(advance_world_clock(
+        &mut tick,
+        &mut time,
+        104,
+        104.0 * 0.0333
+    ));
     assert_eq!(tick, Tick(104));
 
     // Layer 0 (ships) publishes every second tick and is now behind. Before
     // the fix this overwrote the clock back to 100, and the stress harness
     // counts every change of server_tick() as an observed tick — so the rewind
     // was booked as delivery that never happened.
-    assert!(!advance_world_clock(&mut tick, &mut time, 100, 100.0 * 0.0333));
+    assert!(!advance_world_clock(
+        &mut tick,
+        &mut time,
+        100,
+        100.0 * 0.0333
+    ));
     assert_eq!(tick, Tick(104), "an older layer must not rewind the clock");
     assert_eq!(
         time,
@@ -70,7 +80,11 @@ async fn the_server_publishes_the_simulation_tick_and_never_rewinds() {
     // A caller that reports an older tick — a retransmit, a second publisher,
     // anything out of order — must not rewind the world for every client.
     net.publish_tick(Tick(12));
-    assert_eq!(net.current_tick(), Tick(30), "an older tick must be ignored");
+    assert_eq!(
+        net.current_tick(),
+        Tick(30),
+        "an older tick must be ignored"
+    );
 
     // Repeating the current tick is harmless and does not restamp the time.
     let time_before = net.server_time();
@@ -81,10 +95,7 @@ async fn the_server_publishes_the_simulation_tick_and_never_rewinds() {
     // Forward progress still works after a rejected rewind.
     net.publish_tick(Tick(31));
     assert_eq!(net.current_tick(), Tick(31));
-    assert_eq!(
-        net.server_time(),
-        31.0 * TICK_DURATION.as_secs_f64()
-    );
+    assert_eq!(net.server_time(), 31.0 * TICK_DURATION.as_secs_f64());
 
     net.stop();
 }

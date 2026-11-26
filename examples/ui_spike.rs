@@ -87,12 +87,7 @@ fn run() -> RhiResult<()> {
     )?;
 
     let size = window.inner_size();
-    renderer.attach_presentation(
-        hinstance,
-        hwnd,
-        size.width.max(1),
-        size.height.max(1),
-    )?;
+    renderer.attach_presentation(hinstance, hwnd, size.width.max(1), size.height.max(1))?;
 
     let extent = renderer.presentation_extent();
     println!(

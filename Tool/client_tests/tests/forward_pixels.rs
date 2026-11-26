@@ -34,9 +34,9 @@ use rhi::types::{Extent2D, Features};
 use rhi::RhiConfig;
 
 const EXTENT: u32 = 128;
-const FORWARD_SHADER: &[u8] = include_bytes!("../assets/shaders/forward.spv");
-const SHADOW_SHADER: &[u8] = include_bytes!("../assets/shaders/shadow.spv");
-const CLUSTER_SHADER: &[u8] = include_bytes!("../assets/shaders/cluster.spv");
+const FORWARD_SHADER: &[u8] = include_bytes!("../../../assets/shaders/forward.spv");
+const SHADOW_SHADER: &[u8] = include_bytes!("../../../assets/shaders/shadow.spv");
+const CLUSTER_SHADER: &[u8] = include_bytes!("../../../assets/shaders/cluster.spv");
 
 fn open_device() -> Arc<rhi::Device> {
     let backend = rhi::backend::create_backend(&RhiConfig {
@@ -50,7 +50,10 @@ fn open_device() -> Arc<rhi::Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -87,14 +90,7 @@ fn render_with_light(device: &Arc<rhi::Device>, light_position: Vec3) -> f32 {
     {
         let state = cluster_state.lock().expect("state");
         let mut data = vec![0.0f32; LIGHT_STRIDE_FLOATS];
-        pack_light(
-            &mut data,
-            0,
-            light_position,
-            Vec3::ONE,
-            4.0,
-            50.0,
-        );
+        pack_light(&mut data, 0, light_position, Vec3::ONE, 4.0, 50.0);
         device
             .upload_buffer(&state.lights_buffer, &data)
             .expect("the light's upload must succeed");
@@ -206,8 +202,16 @@ fn render_with_light(device: &Arc<rhi::Device>, light_position: Vec3) -> f32 {
         .create_gpu_framebuffer(&rhi::FramebufferDesc {
             render_pass: forward_state.lock().expect("state").render_pass.clone(),
             attachments: vec![
-                rhi::FramebufferAttachment { texture_view: colour_view, layer: 0, mip_level: 0 },
-                rhi::FramebufferAttachment { texture_view: depth_view, layer: 0, mip_level: 0 },
+                rhi::FramebufferAttachment {
+                    texture_view: colour_view,
+                    layer: 0,
+                    mip_level: 0,
+                },
+                rhi::FramebufferAttachment {
+                    texture_view: depth_view,
+                    layer: 0,
+                    mip_level: 0,
+                },
             ],
             width: EXTENT,
             height: EXTENT,

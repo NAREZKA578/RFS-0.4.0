@@ -6,8 +6,8 @@ use super::buffer::CommandBuffer;
 use super::commands::Command;
 use crate::command::pass::render::{Framebuffer, RenderPass, RenderPassBeginInfo};
 use crate::descriptor::set::DescriptorSet;
-use crate::pipeline::GraphicsPipeline;
 use crate::error::{RhiError, RhiResult};
+use crate::pipeline::GraphicsPipeline;
 use crate::resource::{Buffer, TextureView};
 use crate::types::*;
 
@@ -62,10 +62,12 @@ impl CommandEncoder {
     /// backend could replay the frame. They are now moved into the buffer, and
     /// `submit_commands` on the active backend consumes them.
     pub fn finish(mut self) -> RhiResult<CommandBuffer> {
-        self.command_buffer.end()?;
+        // Bug №229: push before end so push_command's recording-state guard accepts them.
+        // Commands were already validated at record() time; push_command re-validates as defense-in-depth.
         for command in self.commands.drain(..) {
-            self.command_buffer.push_command(command);
+            let _ = self.command_buffer.push_command(command);
         }
+        self.command_buffer.end()?;
         Ok(self.command_buffer)
     }
 
@@ -75,12 +77,19 @@ impl CommandEncoder {
     /// `begin`/`end` pair were silently accumulated and submitted as part of
     /// the next recording. It now returns `false` and drops the command when
     /// the buffer is not recording.
+    ///
+    /// Bug №229: cheap bounds/parameter validation rejects obviously invalid
+    /// commands (scissor/viewport/draw overflow, invalid texture barriers).
     pub fn record(&mut self, command: Command) -> bool {
         if !self.command_buffer.is_recording() {
             eprintln!(
                 "[RHI] command dropped: the buffer is not recording (state={:?})",
                 self.command_buffer.state()
             );
+            return false;
+        }
+        if let Err(err) = command.validate() {
+            eprintln!("[RHI] command dropped: {err}");
             return false;
         }
         self.commands.push(command);

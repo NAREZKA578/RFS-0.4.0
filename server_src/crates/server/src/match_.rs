@@ -206,6 +206,52 @@ pub fn spawn_is_blocked(world: &WorldMap, point: Vec3f) -> Option<u64> {
         .map(|obstacle| obstacle.id)
 }
 
+/// Per-ship spawn placement adjustments detected at startup (bug №760).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnPlacementIssue {
+    pub ship_id: EntityId,
+    pub clamped: bool,
+    pub inside_obstacle: Option<u64>,
+}
+
+impl SpawnPlacementIssue {
+    pub fn has_issue(&self) -> bool {
+        self.clamped || self.inside_obstacle.is_some()
+    }
+}
+
+/// Aggregates spawn placement issues into one summary warning (bug №760).
+///
+/// Returns `None` when there are no issues. Individual per-ship details are
+/// included in the summary; callers should log them at `debug!` level.
+pub fn summarize_spawn_placement(issues: &[SpawnPlacementIssue]) -> Option<String> {
+    let active: Vec<&SpawnPlacementIssue> = issues.iter().filter(|i| i.has_issue()).collect();
+    if active.is_empty() {
+        return None;
+    }
+    let clamped = active.iter().filter(|i| i.clamped).count();
+    let inside = active
+        .iter()
+        .filter(|i| i.inside_obstacle.is_some())
+        .count();
+    let mut details = Vec::with_capacity(active.len());
+    for i in &active {
+        let mut reasons = Vec::new();
+        if i.clamped {
+            reasons.push("clamped".to_string());
+        }
+        if let Some(obs) = i.inside_obstacle {
+            reasons.push(format!("inside obstacle {obs}"));
+        }
+        details.push(format!("{}({})", i.ship_id.0, reasons.join(", ")));
+    }
+    Some(format!(
+        "spawn placement adjusted for {} ship(s): clamped={clamped}, inside_obstacle={inside}; ships=[{}]",
+        active.len(),
+        details.join(", ")
+    ))
+}
+
 static NEXT_PROJECTILE_ID: AtomicU64 = AtomicU64::new(PROJECTILE_ID_BASE);
 
 pub fn new_projectile_id() -> EntityId {
@@ -857,6 +903,50 @@ mod ship_classes_args {
 /// with no client attached, the acks and broadcasts fan out to nobody, which
 /// is a no-op second opinion rather than a test double that could drift from
 /// the production path.
+/// Bug �760: spawn placement aggregation must summarize per-ship issues in
+/// one line and keep the breakdown counts honest. The helper is pure, so the
+/// test does not need a world or network harness.
+#[cfg(test)]
+mod spawn_placement_tests {
+    use super::*;
+
+    #[test]
+    fn summarize_spawn_placement_aggregates_clamped_and_blocked() {
+        let issues = vec![
+            SpawnPlacementIssue {
+                ship_id: EntityId::new(10),
+                clamped: true,
+                inside_obstacle: None,
+            },
+            SpawnPlacementIssue {
+                ship_id: EntityId::new(20),
+                clamped: false,
+                inside_obstacle: Some(7),
+            },
+            SpawnPlacementIssue {
+                ship_id: EntityId::new(30),
+                clamped: true,
+                inside_obstacle: Some(9),
+            },
+            SpawnPlacementIssue {
+                ship_id: EntityId::new(40),
+                clamped: false,
+                inside_obstacle: None,
+            },
+        ];
+
+        let summary = summarize_spawn_placement(&issues).expect("issues present");
+        assert!(summary.contains("adjusted for 3 ship(s)"));
+        assert!(summary.contains("clamped=2"));
+        assert!(summary.contains("inside_obstacle=2"));
+        assert!(summary.contains("10(clamped)"));
+        assert!(summary.contains("20(inside obstacle 7)"));
+        assert!(summary.contains("30(clamped, inside obstacle 9)"));
+        assert!(!summary.contains("40("));
+        assert_eq!(summarize_spawn_placement(&[]), None);
+    }
+}
+
 #[cfg(test)]
 mod respawn_tests {
     use super::*;

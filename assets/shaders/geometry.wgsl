@@ -9,7 +9,7 @@
 // built from the render layer's `Vertex`:
 //   0 position  vec3   offset 0
 //   1 normal    vec3   offset 12
-//   2 tangent   vec4   offset 24
+//   2 tangent   vec4   offset 24  (provided by pipeline; unused by this shader)
 //   3 tex_coord vec2   offset 40
 //   4 color     vec4   offset 48
 // The offsets are implied by `from_formats`, which sums the format sizes in
@@ -30,7 +30,6 @@ var<uniform> uniforms: Uniforms;
 struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) tangent: vec4<f32>,
     @location(3) tex_coord: vec2<f32>,
     @location(4) color: vec4<f32>,
 }
@@ -40,6 +39,7 @@ struct VsOut {
     @location(0) normal: vec3<f32>,
     @location(1) tex_coord: vec2<f32>,
     @location(2) color: vec4<f32>,
+    @location(3) light_dir: vec3<f32>,
 }
 
 @vertex
@@ -49,6 +49,8 @@ fn vs_main(in: VsIn) -> VsOut {
     out.normal = in.normal;
     out.tex_coord = in.tex_coord;
     out.color = in.color;
+    // Bug #948: light direction is uniform-invariant; normalize once per vertex.
+    out.light_dir = normalize(uniforms.light_dir.xyz);
     return out;
 }
 
@@ -57,12 +59,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // A zero-length normal would make `normalize` produce NaN, which then
     // propagates into the colour and the whole triangle disappears. The mesh
     // primitives do set normals, but a mesh loaded from a file may not.
-    var n = normalize(in.normal);
-    if (dot(n, n) < 1e-12) {
-        n = vec3<f32>(0.0, 1.0, 0.0);
+    let n_raw = in.normal;
+    let n2 = dot(n_raw, n_raw);
+    var n = vec3<f32>(0.0, 1.0, 0.0);
+    if (n2 > 1e-12 && n2 == n2) {
+        n = n_raw * inverseSqrt(n2);
     }
 
-    let l = normalize(uniforms.light_dir.xyz);
+    let l = in.light_dir;
     // Half-Lambert: keeps the unlit side from going fully black, which reads
     // better for a debug pass than a hard terminator.
     let ndotl = dot(n, l) * 0.5 + 0.5;

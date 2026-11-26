@@ -92,46 +92,37 @@ impl TextureLibrary {
     }
 
     /// Create a white texture
-    pub fn create_white(&mut self, name: &str, size: u32) -> Arc<Texture> {
-        let device = self
-            .loader
-            .device
-            .as_ref()
-            .expect("No device available to create white texture");
-        self.add(
-            name,
+    pub fn create_white(&mut self, name: &str, size: u32) -> Option<Arc<Texture>> {
+        let Some(device) = self.loader.device.as_ref().cloned() else {
+            crate::error!("texture_library", "{name}: no device available");
+            return None;
+        };
+        let texture =
             self.loader
-                .create_solid_color(name, [255, 255, 255, 255], size, size, device)
-                .unwrap(),
-        )
+                .create_solid_color(name, [255, 255, 255, 255], size, size, &device)?;
+        Some(self.add(name, texture))
     }
 
     /// Create a black texture
-    pub fn create_black(&mut self, name: &str, size: u32) -> Arc<Texture> {
-        let device = self
+    pub fn create_black(&mut self, name: &str, size: u32) -> Option<Arc<Texture>> {
+        let Some(device) = self.loader.device.as_ref().cloned() else {
+            crate::error!("texture_library", "{name}: no device available");
+            return None;
+        };
+        let texture = self
             .loader
-            .device
-            .as_ref()
-            .expect("No device available to create black texture");
-        self.add(
-            name,
-            self.loader
-                .create_solid_color(name, [0, 0, 0, 255], size, size, device)
-                .unwrap(),
-        )
+            .create_solid_color(name, [0, 0, 0, 255], size, size, &device)?;
+        Some(self.add(name, texture))
     }
 
     /// Create a checkerboard texture
-    pub fn create_checkerboard(&mut self, name: &str, size: u32) -> Arc<Texture> {
-        let device = self
-            .loader
-            .device
-            .as_ref()
-            .expect("No device available to create checkerboard texture");
-        self.add(
-            name,
-            self.loader.create_checkerboard(name, size, device).unwrap(),
-        )
+    pub fn create_checkerboard(&mut self, name: &str, size: u32) -> Option<Arc<Texture>> {
+        let Some(device) = self.loader.device.as_ref().cloned() else {
+            crate::error!("texture_library", "{name}: no device available");
+            return None;
+        };
+        let texture = self.loader.create_checkerboard(name, size, &device)?;
+        Some(self.add(name, texture))
     }
 
     /// Create common textures
@@ -142,11 +133,9 @@ impl TextureLibrary {
             self.create_checkerboard("checkerboard", 256);
 
             // Create normal map (flat)
-            let device = self
-                .loader
-                .device
-                .as_ref()
-                .expect("No device available to create normal map");
+            let Some(device) = self.loader.device.as_ref().cloned() else {
+                return;
+            };
             let normal_data = vec![[128u8, 128u8, 255u8, 255u8]; 256 * 256].concat();
             let normal_tex = match Texture::new_2d(
                 "normal_flat",
@@ -154,7 +143,7 @@ impl TextureLibrary {
                 256,
                 256,
                 TextureUsage::Normal,
-                device,
+                &device,
             ) {
                 Ok(texture) => texture,
                 Err(e) => {
@@ -167,7 +156,7 @@ impl TextureLibrary {
             };
             // Do not publish a placeholder whose upload failed: an empty normal map is
             // worse than no normal map, because the sampler finds something.
-            if normal_tex.upload_data(&normal_data, device) {
+            if normal_tex.upload_data(&normal_data, &device) {
                 self.add("normal_flat", normal_tex);
             }
         }

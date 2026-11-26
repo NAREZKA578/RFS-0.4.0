@@ -41,16 +41,109 @@ impl WaterSurface {
         }
     }
 
+    /// Rebuild the surface mesh from current size/resolution/tessellation settings.
+    ///
+    /// #115: rebuild is explicit and deterministic; quality scales with tessellation and
+    /// resolution on both axes, and degenerate inputs fall back to a finite plane.
     pub fn create_mesh(&mut self) {
-        // Create a tessellated mesh for water
-        // This would create a mesh that can be tessellated based on the tessellation factor
+        self.rebuild_mesh();
+    }
 
-        // For now, create a simple plane
-        self.mesh = Some(Arc::new(Mesh::plane(
-            "water_surface",
-            self.size.x,
-            self.size.z,
-        )));
+    /// Rebuild the surface mesh from current settings.
+    pub fn rebuild_mesh(&mut self) {
+        let factor = if self.tessellation_factor.is_finite() {
+            self.tessellation_factor.clamp(0.25, 16.0)
+        } else {
+            1.0
+        };
+        let base_x = if self.resolution.x.is_finite() {
+            self.resolution.x.max(1.0)
+        } else {
+            1.0
+        };
+        let base_y = if self.resolution.y.is_finite() {
+            self.resolution.y.max(1.0)
+        } else {
+            1.0
+        };
+        let segments_x = ((base_x * factor).round() as usize).clamp(1, 512);
+        let segments_z = ((base_y * factor).round() as usize).clamp(1, 512);
+
+        let width = if self.size.x.is_finite() {
+            self.size.x
+        } else {
+            1.0
+        };
+        let depth = if self.size.z.is_finite() {
+            self.size.z
+        } else {
+            1.0
+        };
+
+        if segments_x == 1 && segments_z == 1 {
+            self.mesh = Some(Arc::new(Mesh::plane(
+                "water_surface",
+                width.max(1e-3),
+                depth.max(1e-3),
+            )));
+            return;
+        }
+
+        let half_w = width / 2.0;
+        let half_d = depth / 2.0;
+        let verts_x = segments_x + 1;
+        let verts_z = segments_z + 1;
+        let mut vertices = Vec::with_capacity(verts_x * verts_z);
+        let mut indices = Vec::with_capacity(segments_x * segments_z * 6);
+
+        for z in 0..=segments_z {
+            let tz = z as f32 / segments_z as f32;
+            let pz = -half_d + tz * depth;
+            for x in 0..=segments_x {
+                let tx = x as f32 / segments_x as f32;
+                let px = -half_w + tx * width;
+                vertices.push(
+                    crate::render::meshes::Vertex::new(Vec3::new(px, 0.0, pz))
+                        .with_normal(Vec3::Y)
+                        .with_tex_coord(Vec2::new(tx, tz)),
+                );
+            }
+        }
+
+        for z in 0..segments_z {
+            for x in 0..segments_x {
+                let i0 = (z * verts_x + x) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + verts_x as u32;
+                let i3 = i2 + 1;
+                // +Y winding, matching Mesh::plane fix (#186): 0,2,1,0,3,2
+                indices.push(i0);
+                indices.push(i2);
+                indices.push(i1);
+                indices.push(i1);
+                indices.push(i2);
+                indices.push(i3);
+            }
+        }
+
+        let mesh = crate::render::meshes::mesh::MeshBuilder::new("water_surface")
+            .with_vertices(vertices)
+            .with_indices(indices)
+            .build();
+        self.mesh = Some(Arc::new(mesh));
+    }
+
+    /// Rebuild mesh and upload GPU buffers when a device is available (#262).
+    pub fn rebuild_mesh_uploaded(
+        &mut self,
+        device: &crate::rhi::Device,
+    ) -> crate::rhi::RhiResult<()> {
+        self.rebuild_mesh();
+        if let Some(mesh) = self.mesh.as_mut() {
+            let mesh_mut = Arc::make_mut(mesh);
+            mesh_mut.create_buffers(device)?;
+        }
+        Ok(())
     }
 
     pub fn set_normal_map(&mut self, texture: Arc<Texture>) {
@@ -81,6 +174,7 @@ impl WaterSurface {
 
     pub fn set_tessellation_factor(&mut self, factor: f32) {
         self.tessellation_factor = factor;
+        self.create_mesh();
     }
 
     /// Get the model matrix for the water surface.

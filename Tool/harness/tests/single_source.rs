@@ -35,7 +35,10 @@ fn occupancy_is_single_sourced_no_double_occupation() {
         !ship.occupy_station(gun, EntityId::new(778)),
         "second player must be rejected"
     );
-    assert!(ship.vacate_station(gun).is_some(), "vacate returns occupant");
+    assert!(
+        ship.vacate_station(gun).is_some(),
+        "vacate returns occupant"
+    );
     assert!(
         ship.occupy_station(gun, EntityId::new(779)),
         "re-occupy after vacate"
@@ -88,7 +91,11 @@ fn bulkheads_and_connections_resolve_to_real_ship_compartments() {
             );
         }
         for bh in &cs.bulkhead_states {
-            assert_ne!(bh.entity_id, EntityId::nil(), "bulkhead id must be assigned");
+            assert_ne!(
+                bh.entity_id,
+                EntityId::nil(),
+                "bulkhead id must be assigned"
+            );
             assert_ne!(bh.connects_to, EntityId::nil(), "bulkhead must be linked");
             assert!(comp_ids.contains(&bh.connects_to));
         }

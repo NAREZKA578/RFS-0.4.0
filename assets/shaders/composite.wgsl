@@ -14,7 +14,6 @@
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) uv: vec2<f32>,
 };
 
 @vertex
@@ -30,8 +29,6 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
     var out: VsOut;
     out.clip = vec4<f32>(p, 0.0, 1.0);
-    // Clip space is y-up; a texture's row 0 is the top, so flip.
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
     return out;
 }
 
@@ -39,6 +36,8 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(source_texture));
-    return textureLoad(source_texture, vec2<i32>(in.uv * dims), 0);
+    let coords = vec2<i32>(floor(in.clip.xy));
+    let dims = vec2<i32>(textureDimensions(source_texture));
+    let clamped = clamp(coords, vec2<i32>(0), dims - vec2<i32>(1));
+    return textureLoad(source_texture, clamped, 0);
 }

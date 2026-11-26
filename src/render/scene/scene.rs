@@ -2,9 +2,7 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use super::components::{
-    CameraComponent, LightComponent, Renderable,
-};
+use super::components::{CameraComponent, LightComponent, Renderable};
 use super::entity::Entity;
 use crate::render::core::RenderContext;
 use crate::render::scene::culling::{Aabb, Frustum};

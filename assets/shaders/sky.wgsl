@@ -207,13 +207,16 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
         let slab = cloud_slab(cam, ray);
         let t_enter = max(slab.x, 0.0);
         let span = slab.y - t_enter;
-        if (span > 0.0) {
-            let step_size = span / f32(CLOUD_STEPS);
+        // Bug #954: skip distant cloud march when slab entry is too far away.
+        if (span > 0.0 && t_enter < 3000.0) {
+            // Bug #952: adaptive step count based on slab span.
+            let steps = clamp(i32(span / 120.0), 4, 16);
+            let step_size = span / f32(steps);
             let jitter = hash31(vec3<f32>(input.clip.xy, time * 60.0));
             var transmittance = 1.0;
             var scattered = vec3<f32>(0.0);
 
-            for (var i = 0; i < CLOUD_STEPS; i = i + 1) {
+            for (var i = 0; i < steps; i = i + 1) {
                 let t = t_enter + (f32(i) + jitter) * step_size;
                 let pos = cam + ray * t;
                 let density = cloud_density(pos, time) * horizon_fade;

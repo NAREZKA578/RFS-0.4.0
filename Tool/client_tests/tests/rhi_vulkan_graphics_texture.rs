@@ -19,8 +19,8 @@ use rhi::{
     AttachmentDescription, AttachmentReference, Backend, ColorBlendAttachment, ColorBlendState,
     ColorComponentFlags, ColorTargetDesc, FramebufferAttachment, FramebufferDesc,
     GraphicsPipelineDesc, InputAssemblyState, LoadOp, MultisampleState, PipelineBindPoint,
-    PipelineShaderStage, RasterizerState, RenderPassDesc, SampleCount, StoreOp,
-    SubpassDescription, TextureLayout, TextureUsage,
+    PipelineShaderStage, RasterizerState, RenderPassDesc, SampleCount, StoreOp, SubpassDescription,
+    TextureLayout, TextureUsage,
 };
 
 const SHADER: &str = r#"
@@ -171,11 +171,11 @@ fn vulkan_offscreen_textured_quad_roundtrip() {
         )
         .expect("the 2x2 sampled texture must be created");
     assert!(sampled.has_gpu_backing());
-    device
-        .upload_texture(&sampled, &texel_data)
-        .expect("the sampled texture's contents are what this test draws; a \
+    device.upload_texture(&sampled, &texel_data).expect(
+        "the sampled texture's contents are what this test draws; a \
                  discarded upload error would render the old contents and the \
-                 pixel assertions would be measuring nothing");
+                 pixel assertions would be measuring nothing",
+    );
 
     let sampled_view = device
         .create_texture_view(&sampled, sampled.create_default_view().desc())
@@ -183,11 +183,7 @@ fn vulkan_offscreen_textured_quad_roundtrip() {
     assert!(sampled_view.has_gpu_backing());
 
     let sampler = device
-        .create_sampler(
-            rhi::AddressMode::ClampToEdge,
-            rhi::FilterMode::Nearest,
-            0.0,
-        )
+        .create_sampler(rhi::AddressMode::ClampToEdge, rhi::FilterMode::Nearest, 0.0)
         .expect("the sampling descriptor's sampler must be created");
     assert!(sampler.has_gpu_backing());
 
@@ -303,10 +299,10 @@ fn vulkan_offscreen_textured_quad_roundtrip() {
             false,
         )
         .expect("the index buffer must be created");
-    device
-        .upload_buffer(&index_buffer, &index_bytes)
-        .expect("the index buffer must be uploaded before the indexed draw; \
-                 Vulkan would read stale indices rather than fail");
+    device.upload_buffer(&index_buffer, &index_bytes).expect(
+        "the index buffer must be uploaded before the indexed draw; \
+                 Vulkan would read stale indices rather than fail",
+    );
 
     device
         .draw_framebuffer_indexed(
@@ -317,6 +313,8 @@ fn vulkan_offscreen_textured_quad_roundtrip() {
             Some((&index_buffer, 0)),
             rhi::IndexType::U16,
             4,
+            1,
+            0,
             0,
             6,
             0,

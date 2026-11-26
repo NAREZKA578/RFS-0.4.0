@@ -1,6 +1,6 @@
-use rfs_core::math::{Vec3f, Bounds};
+use rfs_core::entity::{EntityType, SpatialEntity};
+use rfs_core::math::{Bounds, Vec3f};
 use rfs_core::spatial::*;
-use rfs_core::entity::{SpatialEntity, EntityType};
 
 #[derive(Clone, Debug)]
 struct MockEntity {
@@ -11,12 +11,18 @@ struct MockEntity {
 }
 
 impl SpatialEntity for MockEntity {
-    fn entity_id(&self) -> EntityId { self.id }
-    fn position(&self) -> Vec3f { self.pos }
+    fn entity_id(&self) -> EntityId {
+        self.id
+    }
+    fn position(&self) -> Vec3f {
+        self.pos
+    }
     fn bounds(&self) -> Bounds {
         Bounds::new(self.pos - self.half, self.pos + self.half)
     }
-    fn entity_type(&self) -> EntityType { self.etype }
+    fn entity_type(&self) -> EntityType {
+        self.etype
+    }
 }
 
 fn mock(id: u64, pos: Vec3f) -> MockEntity {
@@ -45,13 +51,27 @@ fn cell_coord_exact_multiple() {
 #[test]
 fn cell_coord_negative() {
     let c = CellCoord::from_position(Vec3f::new(-500.0, -1500.0, -2500.0));
-    assert_eq!(c, CellCoord { x: -1, y: -2, z: -3 });
+    assert_eq!(
+        c,
+        CellCoord {
+            x: -1,
+            y: -2,
+            z: -3
+        }
+    );
 }
 
 #[test]
 fn cell_coord_negative_exact() {
     let c = CellCoord::from_position(Vec3f::new(-1000.0, -2000.0, -3000.0));
-    assert_eq!(c, CellCoord { x: -1, y: -2, z: -3 });
+    assert_eq!(
+        c,
+        CellCoord {
+            x: -1,
+            y: -2,
+            z: -3
+        }
+    );
 }
 
 #[test]
@@ -298,7 +318,10 @@ fn query_bounds_overlap() {
     let mut grid = SpatialGrid::new();
     grid.insert(mock(1, Vec3f::new(100.0, 100.0, 100.0)));
 
-    let q = Bounds::new(Vec3f::new(90.0, 90.0, 90.0), Vec3f::new(110.0, 110.0, 110.0));
+    let q = Bounds::new(
+        Vec3f::new(90.0, 90.0, 90.0),
+        Vec3f::new(110.0, 110.0, 110.0),
+    );
     let results = grid.query_bounds(&q);
     assert_eq!(results.len(), 1);
 }
@@ -308,7 +331,10 @@ fn query_bounds_no_overlap() {
     let mut grid = SpatialGrid::new();
     grid.insert(mock(1, Vec3f::new(100.0, 100.0, 100.0)));
 
-    let q = Bounds::new(Vec3f::new(5000.0, 5000.0, 5000.0), Vec3f::new(5010.0, 5010.0, 5010.0));
+    let q = Bounds::new(
+        Vec3f::new(5000.0, 5000.0, 5000.0),
+        Vec3f::new(5010.0, 5010.0, 5010.0),
+    );
     let results = grid.query_bounds(&q);
     assert_eq!(results.len(), 0);
 }
@@ -355,9 +381,12 @@ fn interest_ship_within_radius() {
     let same = EntityId::new(1);
     let other = EntityId::new(2);
     assert!(calculate_interest_mask(
-        Vec3f::ZERO, same,
-        Vec3f::new(100.0, 0.0, 0.0), other,
-        InterestLayer::SHIP, &cfg,
+        Vec3f::ZERO,
+        same,
+        Vec3f::new(100.0, 0.0, 0.0),
+        other,
+        InterestLayer::SHIP,
+        &cfg,
     ));
 }
 
@@ -367,9 +396,12 @@ fn interest_ship_outside_radius() {
     let same = EntityId::new(1);
     let other = EntityId::new(2);
     assert!(!calculate_interest_mask(
-        Vec3f::ZERO, same,
-        Vec3f::new(10000.0, 0.0, 0.0), other,
-        InterestLayer::SHIP, &cfg,
+        Vec3f::ZERO,
+        same,
+        Vec3f::new(10000.0, 0.0, 0.0),
+        other,
+        InterestLayer::SHIP,
+        &cfg,
     ));
 }
 
@@ -378,9 +410,12 @@ fn interest_compartments_same_ship_within_radius() {
     let cfg = InterestConfig::default();
     let ship = EntityId::new(1);
     assert!(calculate_interest_mask(
-        Vec3f::ZERO, ship,
-        Vec3f::new(50.0, 0.0, 0.0), ship,
-        InterestLayer::COMPARTMENTS, &cfg,
+        Vec3f::ZERO,
+        ship,
+        Vec3f::new(50.0, 0.0, 0.0),
+        ship,
+        InterestLayer::COMPARTMENTS,
+        &cfg,
     ));
 }
 
@@ -390,9 +425,12 @@ fn interest_compartments_different_ship() {
     let ship_a = EntityId::new(1);
     let ship_b = EntityId::new(2);
     assert!(!calculate_interest_mask(
-        Vec3f::ZERO, ship_a,
-        Vec3f::new(50.0, 0.0, 0.0), ship_b,
-        InterestLayer::COMPARTMENTS, &cfg,
+        Vec3f::ZERO,
+        ship_a,
+        Vec3f::new(50.0, 0.0, 0.0),
+        ship_b,
+        InterestLayer::COMPARTMENTS,
+        &cfg,
     ));
 }
 
@@ -401,9 +439,12 @@ fn interest_player_same_ship_within_radius() {
     let cfg = InterestConfig::default();
     let ship = EntityId::new(1);
     assert!(calculate_interest_mask(
-        Vec3f::ZERO, ship,
-        Vec3f::new(50.0, 0.0, 0.0), ship,
-        InterestLayer::PLAYER, &cfg,
+        Vec3f::ZERO,
+        ship,
+        Vec3f::new(50.0, 0.0, 0.0),
+        ship,
+        InterestLayer::PLAYER,
+        &cfg,
     ));
 }
 
@@ -413,9 +454,12 @@ fn interest_player_different_ship() {
     let ship_a = EntityId::new(1);
     let ship_b = EntityId::new(2);
     assert!(!calculate_interest_mask(
-        Vec3f::ZERO, ship_a,
-        Vec3f::new(50.0, 0.0, 0.0), ship_b,
-        InterestLayer::PLAYER, &cfg,
+        Vec3f::ZERO,
+        ship_a,
+        Vec3f::new(50.0, 0.0, 0.0),
+        ship_b,
+        InterestLayer::PLAYER,
+        &cfg,
     ));
 }
 
@@ -425,8 +469,11 @@ fn interest_all_always_true() {
     let ship = EntityId::new(1);
     let other = EntityId::new(99);
     assert!(calculate_interest_mask(
-        Vec3f::ZERO, ship,
-        Vec3f::new(999999.0, 0.0, 0.0), other,
-        InterestLayer::ALL, &cfg,
+        Vec3f::ZERO,
+        ship,
+        Vec3f::new(999999.0, 0.0, 0.0),
+        other,
+        InterestLayer::ALL,
+        &cfg,
     ));
 }

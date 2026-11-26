@@ -401,6 +401,20 @@ impl<T: SpatialEntity + Clone> SpatialGrid<T> {
         result
     }
 
+    /// Bug #868: iterate all entities without cloning them into an intermediate
+    /// Vec. The caller gets `&T` and can convert in place (e.g. into snapshot
+    /// records), avoiding one full clone of every entity per tick.
+    pub fn for_each_entity(&self, mut f: impl FnMut(&T)) {
+        for entities in self.cells.values() {
+            for entity in entities.iter() {
+                f(entity);
+            }
+        }
+        for entity in self.spilled.iter() {
+            f(entity);
+        }
+    }
+
     pub fn cell_count(&self) -> usize {
         self.cells.len()
     }

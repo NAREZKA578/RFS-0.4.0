@@ -9,8 +9,7 @@ use glam::Vec3;
 use std::sync::Arc;
 
 /// Light probe type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LightProbeType {
     /// Spherical harmonic probe (for diffuse lighting)
     #[default]
@@ -20,7 +19,6 @@ pub enum LightProbeType {
     /// Combined probe (both SH and cube map)
     Combined,
 }
-
 
 /// Light probe
 pub struct LightProbe {
@@ -66,22 +64,24 @@ impl LightProbe {
         self
     }
 
-    /// Bake lighting into the probe
+    /// Bake lighting into the probe.
+    ///
+    /// Bug #129: placeholder only. This does not capture environment lighting,
+    /// project SH coefficients, or render a cube map; callers must not treat it
+    /// as production probe baking.
     pub fn bake(&mut self) {
         // In actual implementation, this would:
         // 1. Capture environment lighting at this position
         // 2. Project it onto spherical harmonics
         // 3. Or render a cube map
-
-        // For now, this is a placeholder
     }
 
-    /// Get lighting at a position
+    /// Get lighting at a position.
+    ///
+    /// Bug #129: placeholder only. This currently returns `Vec3::ONE` and does
+    /// not evaluate SH coefficients, cube maps, or probe volume blending.
+    /// Callers must not treat this as production lighting data.
     pub fn get_light(&self, _position: Vec3, _normal: Vec3) -> Vec3 {
-        // Calculate lighting based on position and normal
-        // This would use the SH coefficients or sample the cube map
-
-        // For now, return white
         Vec3::ONE
     }
 
@@ -143,8 +143,7 @@ impl Default for LightProbeConfig {
 }
 
 /// Light probe update frequency
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LightProbeUpdateFrequency {
     /// Update every frame
     EveryFrame,
@@ -157,14 +156,14 @@ pub enum LightProbeUpdateFrequency {
     Never,
 }
 
-
 /// Bug №183: an upper bound on the probe count. The grid allocates
 /// `grid_size.x * y * z` probes, so a large or nonsensical grid is an
 /// allocation bomb rather than an error.
 pub const MAX_PROBE_COUNT: usize = 1 << 20;
 
 /// Light probe grid (for large environments)
-pub struct LightProbeGrid {    pub config: LightProbeConfig,
+pub struct LightProbeGrid {
+    pub config: LightProbeConfig,
     pub probes: Vec<LightProbe>,
     pub grid_size: Vec3,
     pub cell_size: Vec3,
@@ -177,11 +176,7 @@ impl LightProbeGrid {
     /// on every call. Both are now rejected at construction, where the mistake
     /// is still attributable, instead of surfacing as a panic or a silent
     /// empty grid much later.
-    pub fn try_new(
-        config: LightProbeConfig,
-        grid_size: Vec3,
-        cell_size: Vec3,
-    ) -> Option<Self> {
+    pub fn try_new(config: LightProbeConfig, grid_size: Vec3, cell_size: Vec3) -> Option<Self> {
         if !(grid_size.x.is_finite()
             && grid_size.y.is_finite()
             && grid_size.z.is_finite()
@@ -236,8 +231,25 @@ impl LightProbeGrid {
     }
 
     pub fn new(config: LightProbeConfig, grid_size: Vec3, cell_size: Vec3) -> Self {
-        Self::try_new(config, grid_size, cell_size)
-            .expect("light probe grid needs a positive integer grid_size, a positive cell_size and a bounded probe count")
+        let sanitize = |v: Vec3, min: f32| {
+            Vec3::new(
+                if v.x.is_finite() { v.x.max(min) } else { min },
+                if v.y.is_finite() { v.y.max(min) } else { min },
+                if v.z.is_finite() { v.z.max(min) } else { min },
+            )
+        };
+        let mut gs = sanitize(grid_size, 1.0);
+        let cs = sanitize(cell_size, 0.001);
+        let mut total = gs.x as usize * gs.y as usize * gs.z as usize;
+        while total > MAX_PROBE_COUNT {
+            gs *= 0.5;
+            gs = gs.max(Vec3::ONE);
+            total = gs.x as usize * gs.y as usize * gs.z as usize;
+            if gs == Vec3::ONE {
+                break;
+            }
+        }
+        Self::new_unchecked(config, gs, cs)
     }
 
     /// Get the probe at a position.
@@ -283,7 +295,8 @@ impl LightProbeGrid {
         let y = coord(position.y, self.cell_size.y, self.grid_size.y)?;
         let z = coord(position.z, self.cell_size.z, self.grid_size.z)?;
 
-        let index = x + y * self.grid_size.x as usize + z * (self.grid_size.x * self.grid_size.y) as usize;
+        let index =
+            x + y * self.grid_size.x as usize + z * (self.grid_size.x * self.grid_size.y) as usize;
         self.probes.get(index)
     }
 

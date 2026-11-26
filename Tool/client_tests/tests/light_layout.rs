@@ -37,7 +37,7 @@ use rhi::{
 };
 
 const EXTENT: u32 = 16;
-const SHADER: &[u8] = include_bytes!("../assets/shaders/lightprobe.spv");
+const SHADER: &[u8] = include_bytes!("../../../assets/shaders/lightprobe.spv");
 
 fn open_device() -> Option<Device> {
     let backend = VulkanBackend::new(&RhiConfig {
@@ -90,7 +90,7 @@ fn a_light() -> [f32; 12] {
 fn every_shader_declares_the_same_light() {
     let canonical = rfs_client::render::lighting::light_buffer::LIGHT_STRUCT_WGSL;
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/shaders");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/shaders");
     let mut checked = 0usize;
     for entry in std::fs::read_dir(&dir).expect("the shaders' directory") {
         let path = entry.expect("a directory entry").path();
@@ -148,17 +148,16 @@ fn the_shader_reads_the_light_where_it_was_written() {
     // pass gets its lights from the clustering pass, and if that buffer is
     // not what the forward shader ends up reading, the numbers arrive wrong
     // with no message anywhere.
-    let (_cluster, cluster_state) =
-        rfs_client::render::passes::cluster::ClusterPass::create(
-            &device,
-            rfs_client::render::passes::cluster::ClusterConfig {
-                tiles_x: 4,
-                tiles_y: 4,
-                depth_slices: 8,
-            },
-            include_bytes!("../assets/shaders/cluster.spv"),
-        )
-        .expect("cluster pass");
+    let (_cluster, cluster_state) = rfs_client::render::passes::cluster::ClusterPass::create(
+        &device,
+        rfs_client::render::passes::cluster::ClusterConfig {
+            tiles_x: 4,
+            tiles_y: 4,
+            depth_slices: 8,
+        },
+        include_bytes!("../../../assets/shaders/cluster.spv"),
+    )
+    .expect("cluster pass");
     let lights = {
         let state = cluster_state.lock().expect("state");
         state.lights_buffer.clone()
@@ -244,7 +243,9 @@ fn the_shader_reads_the_light_where_it_was_written() {
             }],
         })
         .expect("the descriptor set layout must be created");
-    let set = device.create_descriptor_set(&layout).expect("descriptor set");
+    let set = device
+        .create_descriptor_set(&layout)
+        .expect("descriptor set");
     device
         .write_descriptors(
             &set,
@@ -317,6 +318,8 @@ fn the_shader_reads_the_light_where_it_was_written() {
             &[&set],
             None,
             3,
+            1,
+            0,
             0,
             &[ClearValue::color(0.0, 0.0, 0.0, 1.0)],
         )

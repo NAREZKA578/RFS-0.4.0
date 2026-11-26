@@ -116,11 +116,7 @@ impl DeviceCaps {
             "Indirect compute dispatch is not supported",
             indirect_compute
         );
-        check!(
-            "ray_tracing",
-            "Ray tracing is not supported",
-            ray_tracing
-        );
+        check!("ray_tracing", "Ray tracing is not supported", ray_tracing);
         check!("ray_query", "Ray queries are not supported", ray_query);
         check!(
             "variable_rate_shading",

@@ -165,14 +165,7 @@ mod tests {
     #[test]
     fn a_light_past_the_end_of_the_buffer_is_not_written() {
         let mut data = buffer_for(1);
-        assert!(!pack_light(
-            &mut data,
-            1,
-            Vec3::ZERO,
-            Vec3::ONE,
-            1.0,
-            1.0,
-        ));
+        assert!(!pack_light(&mut data, 1, Vec3::ZERO, Vec3::ONE, 1.0, 1.0,));
         assert!(data.iter().all(|value| *value == 0.0));
     }
 }

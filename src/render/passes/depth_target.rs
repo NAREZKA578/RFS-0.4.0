@@ -157,7 +157,10 @@ impl DepthTarget {
 
     /// Whether the depth has been written.
     pub fn is_written(&self) -> bool {
-        self.state.lock().map(|state| state.written).unwrap_or(false)
+        self.state
+            .lock()
+            .map(|state| state.written)
+            .unwrap_or(false)
     }
 
     /// The size the depth buffer is currently at.

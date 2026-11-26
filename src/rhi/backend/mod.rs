@@ -18,8 +18,6 @@ pub mod common;
 pub mod d3d11;
 #[cfg(all(target_os = "windows", feature = "d3d12"))]
 pub mod d3d12;
-#[cfg(feature = "opengl")]
-pub mod opengl;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 
@@ -43,12 +41,6 @@ pub fn create_backend(config: &RhiConfig) -> RhiResult<Box<dyn Backend>> {
             return Ok(Box::new(d3d11::D3D11Backend::new(config)?));
             #[cfg(not(all(target_os = "windows", feature = "d3d11")))]
             Err(RhiError::NoBackendForApi("Direct3D 11".into()))
-        }
-        GraphicsApi::OpenGL => {
-            #[cfg(feature = "opengl")]
-            return Ok(Box::new(opengl::OpenGLBackend::new(config)?));
-            #[cfg(not(feature = "opengl"))]
-            Err(RhiError::NoBackendForApi("OpenGL".into()))
         }
     }
 }

@@ -218,8 +218,8 @@ where
 #[cfg(test)]
 mod ring_tests {
     use super::*;
-    use tracing_subscriber::layer::SubscriberExt;
     use std::time::SystemTime;
+    use tracing_subscriber::layer::SubscriberExt;
 
     #[test]
     fn the_ring_holds_at_most_its_cap_and_serves_the_tail_chronologically() {
@@ -227,7 +227,11 @@ mod ring_tests {
         for i in 0..5 {
             ring.record(&Level::INFO, format!("line {i}"));
         }
-        assert_eq!(ring.len(), 3, "a 5-event record with cap 3 keeps the newest 3");
+        assert_eq!(
+            ring.len(),
+            3,
+            "a 5-event record with cap 3 keeps the newest 3"
+        );
         let tail = ring.snapshot_tail(10, None);
         let texts: Vec<&str> = tail.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, vec!["line 2", "line 3", "line 4"]);
@@ -293,7 +297,10 @@ mod ring_tests {
         let mut rx = ring.subscribe();
         ring.record(&Level::INFO, "ghost");
         assert!(ring.is_empty());
-        assert_eq!(rx.recv().await.expect("fanout survives an empty ring").text, "ghost");
+        assert_eq!(
+            rx.recv().await.expect("fanout survives an empty ring").text,
+            "ghost"
+        );
     }
 
     /// A lagged subscriber returns Lagged and keeps receiving afterwards —

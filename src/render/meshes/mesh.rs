@@ -76,8 +76,7 @@ impl Default for Vertex {
 }
 
 /// Index type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IndexType {
     U8,
     U16,
@@ -95,10 +94,8 @@ impl IndexType {
     }
 }
 
-
 /// Primitive type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PrimitiveType {
     Points,
     Lines,
@@ -108,7 +105,6 @@ pub enum PrimitiveType {
     TriangleStrip,
     TriangleFan,
 }
-
 
 /// Mesh flags
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -200,7 +196,7 @@ impl Mesh {
     }
 
     /// Update bounding box based on vertices
-    fn update_bounding_box(&mut self) {
+    pub fn update_bounding_box(&mut self) {
         if self.vertices.is_empty() {
             self.bounding_box = Aabb::new(Vec3::ZERO, Vec3::ZERO);
             self.bounding_sphere_radius = 0.0;
@@ -226,7 +222,10 @@ impl Mesh {
     /// data. The result looked like a live buffer — it reported the right size
     /// — while `has_gpu_backing()` was false and any `BindVertexBuffers` would
     /// have bound handle 0. Geometry therefore never reached the GPU at all.
-    pub fn create_vertex_buffer(&mut self, device: &crate::rhi::Device) -> crate::rhi::RhiResult<()> {
+    pub fn create_vertex_buffer(
+        &mut self,
+        device: &crate::rhi::Device,
+    ) -> crate::rhi::RhiResult<()> {
         if self.vertices.is_empty() {
             return Ok(());
         }
@@ -265,7 +264,10 @@ impl Mesh {
     /// vertices carrying `U16` indices was uploaded with wrapped indices: the
     /// buffer was the right size, the draw succeeded, and the geometry was
     /// wrong with nothing to report it.
-    pub fn create_index_buffer(&mut self, device: &crate::rhi::Device) -> crate::rhi::RhiResult<()> {
+    pub fn create_index_buffer(
+        &mut self,
+        device: &crate::rhi::Device,
+    ) -> crate::rhi::RhiResult<()> {
         if self.indices.is_empty() {
             return Ok(());
         }
@@ -368,8 +370,7 @@ impl Mesh {
     }
 
     /// Draw the mesh
-    pub fn draw(&self, _encoder: &mut crate::rhi::CommandEncoder) {
-    }
+    pub fn draw(&self, _encoder: &mut crate::rhi::CommandEncoder) {}
 }
 
 impl Default for Mesh {
@@ -412,6 +413,13 @@ impl MeshBuilder {
 
     pub fn build(self) -> Mesh {
         self.mesh
+    }
+
+    /// Build the mesh and create/upload GPU buffers when a device is available (#262).
+    pub fn build_uploaded(self, device: &crate::rhi::Device) -> crate::rhi::RhiResult<Mesh> {
+        let mut mesh = self.mesh;
+        mesh.create_buffers(device)?;
+        Ok(mesh)
     }
 }
 
@@ -809,11 +817,10 @@ mod bug_210_114 {
     #[test]
     fn cylinder_with_zero_segments_stays_finite() {
         let mesh = Mesh::cylinder("probe_cyl0", 1.0, 4.0, 0);
-        assert!(
-            mesh.vertices
-                .iter()
-                .all(|v| v.position.is_finite() && v.normal.is_finite())
-        );
+        assert!(mesh
+            .vertices
+            .iter()
+            .all(|v| v.position.is_finite() && v.normal.is_finite()));
         assert!(
             mesh.bounding_sphere_radius.is_finite(),
             "bounding radius must be finite"

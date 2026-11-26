@@ -36,7 +36,7 @@ use crate::rhi::{
     Framebuffer, FramebufferAttachment, FramebufferDesc, GraphicsPipeline, Offset2D, Rect2D,
 };
 
-/// The uniform block, matching `water.wgsl`:
+/// The uniform block, matching the canonical water shader source in `assets/shaders/`:
 /// `mat4 view_proj` + `mat4 model` + `time` + `wave_scale` + `wave_speed` +
 /// `wave_height` = 144 bytes.
 const UNIFORM_SIZE: u64 = 16 * 4 * 2 + 4 * 4;
@@ -44,90 +44,19 @@ const UNIFORM_SIZE: u64 = 16 * 4 * 2 + 4 * 4;
 /// The size of the generated normal map.
 const NORMAL_MAP_SIZE: u32 = 64;
 
-/// Water configuration.
-#[derive(Debug, Clone)]
-pub struct WaterConfig {
-    /// The wave method the shader implements.
-    pub wave_method: WaveMethod,
-    /// How fast the waves travel, and how far the wave pattern repeats.
-    pub wave_scale: f32,
-    pub wave_speed: f32,
-    /// How high the waves are.
-    pub wave_height: f32,
-    /// The quality of the reflection.
-    pub reflection_quality: ReflectionQuality,
-    /// Whether the refraction is mixed in at all.
-    pub refraction_enabled: bool,
-    /// Whether the foam is drawn.
-    pub foam_enabled: bool,
-    /// The tessellation factor.
-    pub tessellation_factor: f32,
-    /// The water's colour.
-    pub color: [f32; 4],
-    /// The depth of the water, for the refraction.
-    pub depth: f32,
-    /// How clear the water is.
-    pub clarity: f32,
-}
-
-impl Default for WaterConfig {
-    fn default() -> Self {
-        Self {
-            wave_method: WaveMethod::Gerstner,
-            wave_scale: 0.1,
-            wave_speed: 0.5,
-            wave_height: 0.2,
-            reflection_quality: ReflectionQuality::Medium,
-            refraction_enabled: true,
-            foam_enabled: true,
-            tessellation_factor: 8.0,
-            color: [0.0, 0.1, 0.3, 0.8],
-            depth: 100.0,
-            clarity: 0.7,
-        }
-    }
-}
+/// Canonical water config and reflection quality (#122).
+///
+/// The pass uses the shared `render::water` config type to avoid a parallel
+/// config/type system. Pass-specific reflection resolution is derived from the
+/// canonical `quality` + `reflection_enabled` fields via
+/// `WaterConfig::reflection_quality()`.
+pub use crate::render::water::{ReflectionQuality, WaterConfig};
 
 /// The wave method the shader implements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WaveMethod {
-    /// No waves: a flat water.
-    Flat,
-    /// Simple sine waves.
-    Simple,
-    /// Gerstner waves.
-    Gerstner,
-    /// FFT-based wave simulation.
-    FFT,
-}
-
-/// The quality of the reflection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReflectionQuality {
-    /// No reflections.
-    None,
-    /// Low quality (512x512).
-    Low,
-    /// Medium quality (1024x1024).
-    Medium,
-    /// High quality (2048x2048).
-    High,
-    /// Ultra quality (4096x4096 or ray traced).
-    Ultra,
-}
-
-impl ReflectionQuality {
-    /// The size of the reflection image, or zero when there is none.
-    pub fn resolution(self) -> u32 {
-        match self {
-            ReflectionQuality::None => 0,
-            ReflectionQuality::Low => 512,
-            ReflectionQuality::Medium => 1024,
-            ReflectionQuality::High => 2048,
-            ReflectionQuality::Ultra => 4096,
-        }
-    }
-}
+///
+/// Canonical definition lives in `render::water::waves::WaveMethod` (#122);
+/// this pass re-exports it to avoid a parallel type system.
+pub use crate::render::water::waves::WaveMethod;
 
 /// Everything the pass needs to record, shared with the caller.
 pub struct WaterPassState {
@@ -176,11 +105,23 @@ pub struct WaterPassState {
     /// image and the water's own depth, and the shared one holds the image
     /// the renderer acquired and the frame's shared depth. They are different
     /// pictures, and a framebuffer's attachments must all be the size of the
-    /// render area — so they cannot be the same framebuffer.
+    /// render area вЂ” so they cannot be the same framebuffer.
     pub shared_framebuffer: Option<Framebuffer>,
     /// The generation of the shared depth the shared framebuffer was built
     /// with.
     pub shared_framebuffer_depth_generation: Option<u64>,
+    /// Swapchain image index the shared framebuffer was built for (#981).
+    shared_framebuffer_image: Option<u32>,
+    /// Swapchain generation the shared framebuffer was built for (#981).
+    shared_framebuffer_swapchain_generation: Option<u64>,
+    /// Drawable extent the shared framebuffer was built for (#981).
+    shared_framebuffer_extent: Option<(u32, u32)>,
+    /// Optional graph resource names for offscreen composition targets.
+    offscreen_color_target: Option<String>,
+    offscreen_depth_target: Option<String>,
+    offscreen_color_view: Option<crate::rhi::TextureView>,
+    offscreen_depth_view: Option<crate::rhi::TextureView>,
+    offscreen_extent: Option<(u32, u32)>,
 }
 
 /// Shared handle to the pass state.
@@ -191,6 +132,8 @@ pub struct WaterPass {
     base: BaseRenderPass,
     config: WaterConfig,
     state: Option<SharedState>,
+    /// Scratch command buffer reused across frames to avoid per-frame allocations (#813).
+    scratch_commands: Vec<Command>,
 }
 
 impl WaterPass {
@@ -203,10 +146,17 @@ impl WaterPass {
         //
         // The dependency names the pass that writes the depth, because the
         // graph orders by that name. The resource name is not in the graph's
-        // catalogue, so nothing is created for it — the ordering is the point.
+        // catalogue, so nothing is created for it вЂ” the ordering is the point.
         base.add_dependency(
             "forward",
             "shared_depth",
+            crate::render::graph::types::ResourceUsage::Sampled,
+        );
+        // Reflection input produced upstream (e.g. mirror pass). Optional at runtime;
+        // execute auto-wires from graph resources when present (#808).
+        base.add_dependency(
+            "mirror",
+            "reflection",
             crate::render::graph::types::ResourceUsage::Sampled,
         );
         base.add_output("water");
@@ -214,6 +164,7 @@ impl WaterPass {
             base,
             config,
             state: None,
+            scratch_commands: Vec::new(),
         }
     }
 
@@ -225,6 +176,11 @@ impl WaterPass {
             "shared_depth",
             crate::render::graph::types::ResourceUsage::Sampled,
         );
+        base.add_dependency(
+            "mirror",
+            "reflection",
+            crate::render::graph::types::ResourceUsage::Sampled,
+        );
         base.add_output("water");
         let config = state.config.clone();
         let shared: SharedState = Arc::new(Mutex::new(state));
@@ -232,6 +188,7 @@ impl WaterPass {
             base,
             config,
             state: Some(shared.clone()),
+            scratch_commands: Vec::new(),
         };
         (pass, shared)
     }
@@ -243,8 +200,8 @@ impl WaterPass {
 
     /// Build a water pass with real GPU objects.
     ///
-    /// `items` are the scene's water surfaces — the same meshes the geometry
-    /// pass draws, cloned — because the water is geometry.
+    /// `items` are the scene's water surfaces вЂ” the same meshes the geometry
+    /// pass draws, cloned вЂ” because the water is geometry.
     pub fn create(
         device: &crate::rhi::Device,
         items: Vec<GeometryItem>,
@@ -255,14 +212,13 @@ impl WaterPass {
         use crate::rhi::error::RhiError;
         use crate::rhi::pipeline::graphics::PrimitiveTopology;
         use crate::rhi::{
-            ColorBlendAttachment, ColorBlendState, ColorComponentFlags,
-            DepthStencilState, GraphicsPipelineDesc, InputAssemblyState, MultisampleState,
-            PipelineShaderStage, RasterizerState, ShaderFormat, ShaderModuleDesc,
+            ColorBlendAttachment, ColorBlendState, ColorComponentFlags, DepthStencilState,
+            GraphicsPipelineDesc, InputAssemblyState, MultisampleState, PipelineShaderStage,
+            RasterizerState, ShaderFormat, ShaderModuleDesc,
         };
 
-        let resolution = config.reflection_quality.resolution().max(256);
-        let mut config = config;
-        config.reflection_quality = ReflectionQuality::Low;
+        let resolution = config.reflection_quality().resolution().max(256);
+        let config = config;
 
         // The image the water is drawn into, and the depth it is tested
         // against.
@@ -443,41 +399,43 @@ impl WaterPass {
             .map_err(|e| RhiError::BackendError(format!("the water framebuffer: {e}")))?;
 
         // The descriptor layout: the uniform and the three textures.
-        let descriptor_layout = device.create_descriptor_set_layout(
-            &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
-                bindings: vec![
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 0,
-                        ty: crate::rhi::DescriptorType::UniformBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::VERTEX | crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 1,
-                        ty: crate::rhi::DescriptorType::SampledTexture,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 2,
-                        ty: crate::rhi::DescriptorType::SampledTexture,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 3,
-                        ty: crate::rhi::DescriptorType::SampledTexture,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::FRAGMENT,
-                        immutable_samplers: None,
-                    },
-                ],
-            },
-        )
-        .map_err(|e| RhiError::BackendError(format!("the water descriptor layout: {e}")))?;
+        let descriptor_layout = device
+            .create_descriptor_set_layout(
+                &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
+                    bindings: vec![
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 0,
+                            ty: crate::rhi::DescriptorType::UniformBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::VERTEX
+                                | crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 1,
+                            ty: crate::rhi::DescriptorType::SampledTexture,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 2,
+                            ty: crate::rhi::DescriptorType::SampledTexture,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 3,
+                            ty: crate::rhi::DescriptorType::SampledTexture,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::FRAGMENT,
+                            immutable_samplers: None,
+                        },
+                    ],
+                },
+            )
+            .map_err(|e| RhiError::BackendError(format!("the water descriptor layout: {e}")))?;
 
         let mut uniform_buffers = Vec::with_capacity(items.len());
         let mut descriptor_sets = Vec::with_capacity(items.len());
@@ -537,10 +495,12 @@ impl WaterPass {
                 attachments: vec![ColorBlendAttachment {
                     blend_enable: true,
                     src_color_blend_factor: crate::rhi::pipeline::graphics::BlendFactor::SrcAlpha,
-                    dst_color_blend_factor: crate::rhi::pipeline::graphics::BlendFactor::OneMinusSrcAlpha,
+                    dst_color_blend_factor:
+                        crate::rhi::pipeline::graphics::BlendFactor::OneMinusSrcAlpha,
                     color_blend_op: crate::rhi::pipeline::graphics::BlendOp::Add,
                     src_alpha_blend_factor: crate::rhi::pipeline::graphics::BlendFactor::One,
-                    dst_alpha_blend_factor: crate::rhi::pipeline::graphics::BlendFactor::OneMinusSrcAlpha,
+                    dst_alpha_blend_factor:
+                        crate::rhi::pipeline::graphics::BlendFactor::OneMinusSrcAlpha,
                     alpha_blend_op: crate::rhi::pipeline::graphics::BlendOp::Add,
                     color_write_mask: ColorComponentFlags::R
                         | ColorComponentFlags::G
@@ -552,7 +512,8 @@ impl WaterPass {
             ..Default::default()
         };
         desc.depth_stencil_state = Some(DepthStencilState::less_equal());
-        let pipeline = device.create_gpu_graphics_pipeline(&desc, &render_pass, &[&descriptor_layout])?;
+        let pipeline =
+            device.create_gpu_graphics_pipeline(&desc, &render_pass, &[&descriptor_layout])?;
         if !pipeline.has_gpu_backing() {
             return Err(RhiError::BackendError(
                 "the water graphics pipeline was not created on the device".into(),
@@ -596,6 +557,14 @@ impl WaterPass {
             framebuffer_pinned: false,
             shared_framebuffer: None,
             shared_framebuffer_depth_generation: None,
+            shared_framebuffer_image: None,
+            shared_framebuffer_swapchain_generation: None,
+            shared_framebuffer_extent: None,
+            offscreen_color_target: None,
+            offscreen_depth_target: None,
+            offscreen_color_view: None,
+            offscreen_depth_view: None,
+            offscreen_extent: None,
         }))
     }
 
@@ -603,12 +572,37 @@ impl WaterPass {
     ///
     /// The water is then tested against the **opaque** geometry's depth, which
     /// is the whole point: a water surface behind a wall must not be drawn
-    /// over the wall. A depth of its own is a depth of nothing — the pass
+    /// over the wall. A depth of its own is a depth of nothing вЂ” the pass
     /// would clear it to the far plane, and the water would be in front of
     /// everything.
     pub fn set_depth_target(state: &SharedState, depth: DepthTarget) {
         if let Ok(mut state) = state.lock() {
             state.depth_target = Some(depth);
+        }
+    }
+
+    /// Configure offscreen graph-resource targets for shared-depth composition.
+    pub fn set_offscreen_targets(
+        state: &SharedState,
+        color_target: Option<String>,
+        depth_target: Option<String>,
+    ) {
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        let changed = state.offscreen_color_target != color_target
+            || state.offscreen_depth_target != depth_target;
+        state.offscreen_color_target = color_target;
+        state.offscreen_depth_target = depth_target;
+        if changed {
+            state.shared_framebuffer = None;
+            state.shared_framebuffer_depth_generation = None;
+            state.shared_framebuffer_image = None;
+            state.shared_framebuffer_swapchain_generation = None;
+            state.shared_framebuffer_extent = None;
+            state.offscreen_color_view = None;
+            state.offscreen_depth_view = None;
+            state.offscreen_extent = None;
         }
     }
 
@@ -730,7 +724,11 @@ fn create_normal_map(
             crate::rhi::TextureUsage::SAMPLED | crate::rhi::TextureUsage::TRANSFER_DST,
             1,
         )
-        .map_err(|e| crate::rhi::error::RhiError::BackendError(format!("the water's normal map texture: {e}")))?;
+        .map_err(|e| {
+            crate::rhi::error::RhiError::BackendError(format!(
+                "the water's normal map texture: {e}"
+            ))
+        })?;
     device.upload_texture(&texture, &pixels).map_err(|e| {
         crate::rhi::error::RhiError::BackendError(format!("the water's normal map: {e}"))
     })?;
@@ -756,8 +754,8 @@ fn create_normal_map(
 
 /// The framebuffer the water is drawn into in the shared-depth mode.
 ///
-/// The water is drawn into the image the renderer acquired — the same image
-/// the opaque pass drew into — and against the frame's shared depth. The
+/// The water is drawn into the image the renderer acquired вЂ” the same image
+/// the opaque pass drew into вЂ” and against the frame's shared depth. The
 /// water's own image is a different size (it is the reflection's size), and a
 /// framebuffer's attachments must all be the size of the render area, so the
 /// two cannot be one framebuffer.
@@ -773,10 +771,73 @@ fn resolve_shared_target(
     state: &mut WaterPassState,
     context: &RenderContext,
     device: &crate::rhi::Device,
+    resources: &HashMap<String, GraphResource>,
 ) -> Option<Framebuffer> {
     if state.framebuffer_pinned {
         return state.framebuffer.clone();
     }
+    let render_pass = state.shared_render_pass.clone()?;
+
+    if let Some(color_name) = state.offscreen_color_target.clone() {
+        let color_res = resources.get(&color_name)?;
+        let color_view = color_res.view.clone()?;
+        let width = color_res.width;
+        let height = color_res.height;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let depth_view = if let Some(depth_name) = state.offscreen_depth_target.as_ref() {
+            let depth_res = resources.get(depth_name)?;
+            if depth_res.width != width || depth_res.height != height {
+                return None;
+            }
+            depth_res.view.clone()?
+        } else {
+            let target = state.depth_target.clone()?;
+            target.view(device, width, height)?
+        };
+        let same = state.offscreen_extent == Some((width, height))
+            && state.offscreen_color_view.as_ref() == Some(&color_view)
+            && state.offscreen_depth_view.as_ref() == Some(&depth_view);
+        if same {
+            if let Some(fb) = state.shared_framebuffer.clone() {
+                return Some(fb);
+            }
+        }
+        let framebuffer = match device.create_gpu_framebuffer(&FramebufferDesc {
+            render_pass,
+            attachments: vec![
+                FramebufferAttachment {
+                    texture_view: color_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
+                FramebufferAttachment {
+                    texture_view: depth_view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                },
+            ],
+            width,
+            height,
+            layers: 1,
+        }) {
+            Ok(framebuffer) => framebuffer,
+            Err(e) => {
+                crate::error!(
+                    "water",
+                    "the offscreen framebuffer could not be created: {e}"
+                );
+                return None;
+            }
+        };
+        state.shared_framebuffer = Some(framebuffer.clone());
+        state.offscreen_extent = Some((width, height));
+        state.offscreen_color_view = Some(color_view);
+        state.offscreen_depth_view = Some(depth_view);
+        return Some(framebuffer);
+    }
+
     let target = state.depth_target.clone()?;
     let index = context.swapchain_image_index;
     let view = context
@@ -790,17 +851,24 @@ fn resolve_shared_target(
     let Some(depth_view) = target.view(device, width, height) else {
         return None;
     };
-    // The framebuffer is rebuilt when the depth was: the old one holds the
-    // old depth's view.
     let depth_generation = target.generation();
-    if state.shared_framebuffer_depth_generation != Some(depth_generation) {
-        state.shared_framebuffer = None;
-        state.shared_framebuffer_depth_generation = Some(depth_generation);
+    let swapchain_generation = context.swapchain_generation;
+    let extent = (width, height);
+    let cache_valid = state.shared_framebuffer.is_some()
+        && state.shared_framebuffer_depth_generation == Some(depth_generation)
+        && state.shared_framebuffer_image == Some(index)
+        && state.shared_framebuffer_swapchain_generation == Some(swapchain_generation)
+        && state.shared_framebuffer_extent == Some(extent);
+    if cache_valid {
+        return state.shared_framebuffer.clone();
     }
-    if let Some(framebuffer) = state.shared_framebuffer.clone() {
-        return Some(framebuffer);
-    }
-    let render_pass = state.shared_render_pass.clone()?;
+    // Bug #981: invalidate on any key change (image index, extent, swapchain
+    // generation, or shared depth generation) to avoid stale framebuffer reuse.
+    state.shared_framebuffer = None;
+    state.shared_framebuffer_depth_generation = Some(depth_generation);
+    state.shared_framebuffer_image = Some(index);
+    state.shared_framebuffer_swapchain_generation = Some(swapchain_generation);
+    state.shared_framebuffer_extent = Some(extent);
     let framebuffer = match device.create_gpu_framebuffer(&FramebufferDesc {
         render_pass,
         attachments: vec![
@@ -858,7 +926,7 @@ impl RenderPass for WaterPass {
         encoder: &mut CommandEncoder,
         context: &mut RenderContext,
         _scene: &mut Scene,
-        _resources: &HashMap<String, GraphResource>,
+        resources: &HashMap<String, GraphResource>,
     ) -> PassOutcome {
         if !self.base.is_enabled() {
             return PassOutcome::skipped("disabled");
@@ -873,12 +941,85 @@ impl RenderPass for WaterPass {
             return PassOutcome::skipped("no water surface to draw");
         }
         let device = context.device().clone();
-        // Without a reflection the shader has nothing to mix, and a surface
-        // that samples an unbound texture shows whatever the driver left there.
+        // Bug #808: wire real inputs from render-graph resources when the caller
+        // has not set them explicitly. This makes execute not a stub when inputs
+        // are present in the graph.
         if state.reflection_view.is_none() {
-            return PassOutcome::skipped(
-                "no reflection: the scene has to be rendered from the mirrored camera first",
-            );
+            if let Some(view) = resources
+                .get("reflection")
+                .or_else(|| resources.get("mirror_reflection"))
+                .and_then(|r| r.view.clone())
+            {
+                state.reflection_view = Some(view);
+            }
+        }
+        if state.refraction_view.is_none() {
+            if let Some(view) = resources
+                .get("refraction")
+                .or_else(|| resources.get("scene_color"))
+                .or_else(|| resources.get("color"))
+                .and_then(|r| r.view.clone())
+            {
+                state.refraction_view = Some(view);
+            }
+        }
+        let reflections_enabled = state.config.reflection_quality() != ReflectionQuality::None;
+        // Bug #808: reflection/refraction inputs may be missing in production.
+        // Prefer the real reflection when enabled; otherwise degrade to any
+        // available color input so the shader receives valid textures and
+        // mix(refraction, reflection, fresnel) stays defined. This is a small
+        // runtime wiring/feature-gate improvement; full production reflection/
+        // refraction render targets remain residual.
+        let effective_reflection = if reflections_enabled {
+            state
+                .reflection_view
+                .clone()
+                .or_else(|| state.refraction_view.clone())
+        } else {
+            state
+                .refraction_view
+                .clone()
+                .or_else(|| state.reflection_view.clone())
+        };
+        let effective_refraction = state
+            .refraction_view
+            .clone()
+            .or_else(|| effective_reflection.clone());
+        // If we wired new texture inputs, update descriptor bindings.
+        if effective_reflection.is_some() || effective_refraction.is_some() {
+            let reflection = effective_reflection
+                .clone()
+                .or_else(|| effective_refraction.clone());
+            let refraction = effective_refraction.clone().or_else(|| reflection.clone());
+            let normal_map = state.normal_map_view.clone();
+            for set in state.descriptor_sets.iter() {
+                for (binding, texture) in [
+                    (1u32, reflection.clone()),
+                    (2, refraction.clone()),
+                    (3, normal_map.clone()),
+                ] {
+                    let Some(texture) = texture else {
+                        continue;
+                    };
+                    let _ = device.write_descriptors(
+                        set,
+                        &[DescriptorWrite {
+                            dst_set: set.clone(),
+                            dst_binding: binding,
+                            dst_array_element: 0,
+                            descriptors: vec![DescriptorInfo::Texture(texture, None)],
+                        }],
+                    );
+                }
+            }
+        }
+        // Without any color input the shader has nothing valid to sample.
+        if effective_reflection.is_none() && effective_refraction.is_none() {
+            return PassOutcome::skipped(if reflections_enabled {
+                "no reflection/refraction input: reflection enabled but no color source to sample"
+            } else {
+                "no reflection/refraction input: reflections disabled and no color source to sample"
+            });
         }
         // The shared-depth mode: the water is drawn over the picture the
         // opaque pass produced, and tested against the opaque geometry's depth.
@@ -891,12 +1032,13 @@ impl RenderPass for WaterPass {
         // The target.
         //
         // In the shared mode the water is drawn into the image the renderer
-        // acquired — the same image the opaque pass drew into, and the same
+        // acquired вЂ” the same image the opaque pass drew into, and the same
         // depth. The water's own image is a different size (it is the
         // reflection's size), and a framebuffer's attachments must all be the
         // size of the render area, so the two cannot share one framebuffer.
         let (framebuffer, render_pass, pipeline, width, height) = if shared {
-            let Some(framebuffer) = resolve_shared_target(&mut state, context, device.as_ref())
+            let Some(framebuffer) =
+                resolve_shared_target(&mut state, context, device.as_ref(), resources)
             else {
                 return PassOutcome::skipped("no target for the acquired image");
             };
@@ -933,7 +1075,8 @@ impl RenderPass for WaterPass {
             return PassOutcome::skipped("the target has no size");
         }
 
-        let mut commands: Vec<Command> = Vec::with_capacity(8 + state.items.len() * 4);
+        self.scratch_commands.clear();
+        self.scratch_commands.reserve(8 + state.items.len() * 4);
         if shared {
             // The barrier between the opaque pass and this one.
             //
@@ -941,27 +1084,29 @@ impl RenderPass for WaterPass {
             // pass wrote the depth and the colour, and without this the water
             // pass would read them without being guaranteed to see them. A
             // render pass's own dependencies do not cover the gap between two
-            // render passes — the second pass's "external" subpass
+            // render passes вЂ” the second pass's "external" subpass
             // dependencies would, and this render pass declares none.
             //
             // So the barrier is **before** the render pass starts: inside a
             // render pass instance a barrier needs a self-dependency, and the
             // render pass has none.
-            commands.push(Command::PipelineBarrier {
-                src_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
-                    | crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS,
-                dst_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
-                    | crate::rhi::PipelineStage::FRAGMENT_SHADER
-                    | crate::rhi::PipelineStage::EARLY_FRAGMENT_TESTS,
-                memory_barriers: vec![crate::rhi::sync::barrier::MemoryBarrier {
-                    src_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    dst_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_READ
-                        | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
-                }],
-                buffer_barriers: vec![],
-                texture_barriers: vec![],
-            });
+            self.scratch_commands.push(Command::PipelineBarrier(
+                crate::rhi::sync::barrier::PipelineBarrier {
+                    src_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
+                        | crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS,
+                    dst_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
+                        | crate::rhi::PipelineStage::FRAGMENT_SHADER
+                        | crate::rhi::PipelineStage::EARLY_FRAGMENT_TESTS,
+                    memory_barriers: vec![crate::rhi::sync::barrier::MemoryBarrier {
+                        src_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                        dst_access: crate::rhi::AccessFlags::COLOR_ATTACHMENT_READ
+                            | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+                    }],
+                    buffer_barriers: vec![],
+                    texture_barriers: vec![],
+                },
+            ));
         }
         let clear_values = if shared {
             // The load operations ignore the clear values, and a render pass
@@ -973,7 +1118,7 @@ impl RenderPass for WaterPass {
                 crate::rhi::ClearValue::depth_stencil(1.0, 0),
             ]
         };
-        commands.push(Command::BeginRenderPass(
+        self.scratch_commands.push(Command::BeginRenderPass(
             crate::rhi::command::pass::render::RenderPassBeginInfo {
                 render_pass,
                 framebuffer,
@@ -984,34 +1129,36 @@ impl RenderPass for WaterPass {
                 clear_values,
             },
         ));
-        commands.push(Command::SetViewport(crate::rhi::Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: width as f32,
-            height: height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }));
-        commands.push(Command::SetScissor(Rect2D {
+        self.scratch_commands
+            .push(Command::SetViewport(crate::rhi::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }));
+        self.scratch_commands.push(Command::SetScissor(Rect2D {
             offset: Offset2D { x: 0, y: 0 },
             extent: crate::rhi::Extent2D { width, height },
         }));
-        commands.push(Command::BindGraphicsPipeline(pipeline.clone()));
+        self.scratch_commands
+            .push(Command::BindGraphicsPipeline(pipeline.clone()));
 
         for (index, item) in state.items.iter().enumerate() {
             let Some(descriptor_set) = state.descriptor_sets.get(index) else {
                 continue;
             };
-            commands.push(Command::BindDescriptorSets {
+            self.scratch_commands.push(Command::BindDescriptorSets {
                 pipeline: pipeline.clone(),
                 first_set: 0,
                 sets: vec![descriptor_set.clone()],
             });
-            commands.push(Command::BindVertexBuffers {
+            self.scratch_commands.push(Command::BindVertexBuffers {
                 first_binding: 0,
                 buffers: vec![((*item.vertex_buffer).clone(), 0)],
             });
-            commands.push(Command::BindIndexBuffer {
+            self.scratch_commands.push(Command::BindIndexBuffer {
                 buffer: (*item.index_buffer).clone(),
                 offset: 0,
                 index_type: match item.index_type {
@@ -1023,7 +1170,7 @@ impl RenderPass for WaterPass {
                     }
                 },
             });
-            commands.push(Command::DrawIndexed {
+            self.scratch_commands.push(Command::DrawIndexed {
                 index_count: item.index_count,
                 instance_count: 1,
                 first_index: 0,
@@ -1032,10 +1179,13 @@ impl RenderPass for WaterPass {
             });
         }
 
-        commands.push(Command::EndRenderPass);
-        for command in commands {
+        self.scratch_commands.push(Command::EndRenderPass);
+        for command in self.scratch_commands.drain(..) {
             if !encoder.record(command) {
-                crate::error!("water", "a command was rejected: the encoder is not recording");
+                crate::error!(
+                    "water",
+                    "a command was rejected: the encoder is not recording"
+                );
                 return PassOutcome::skipped("the encoder rejected a command");
             }
         }

@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 
 use crate::render::core::RenderContext;
 use crate::render::graph::node::{PassDependency, PassOutcome, RenderPass};
@@ -59,7 +59,7 @@ pub const MAX_LIGHTS_PER_CLUSTER: u32 = 32;
 pub use crate::render::lighting::light_buffer::LIGHT_STRIDE_BYTES as LIGHT_STRIDE;
 
 /// How the screen is divided.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClusterConfig {
     /// The tiles across the screen.
     pub tiles_x: u32,
@@ -107,6 +107,16 @@ pub struct ClusterPassState {
     pub config: ClusterConfig,
     /// How many lights are in the buffer.
     pub light_count: u32,
+    /// Bug #802: last uploaded uniform payload for dirty tracking.
+    uniform_staging: [f32; 40],
+    uniform_uploaded: bool,
+    /// Bug #802/#813: reusable packed-lights staging buffer (1024 lights).
+    lights_staging: Vec<f32>,
+    lights_uploaded: bool,
+    /// True when the last successful light upload came from scene sync.
+    scene_lights_synced: bool,
+    /// Bug #813: reusable per-frame command buffer.
+    command_scratch: Vec<Command>,
 }
 
 /// Shared handle to the pass state.
@@ -125,10 +135,7 @@ impl ClusterPass {
         // The clusters are read by the forward pass, so the forward pass has to
         // come after this one.
         base.add_output("clusters");
-        Self {
-            base,
-            state: None,
-        }
+        Self { base, state: None }
     }
 
     /// Build a pass around a new shared state and return both.
@@ -171,50 +178,51 @@ impl ClusterPass {
                 BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC,
                 false,
             )
-            .map_err(|e| {
-                RhiError::BackendError(format!("the cluster indices buffer: {e}"))
-            })?;
+            .map_err(|e| RhiError::BackendError(format!("the cluster indices buffer: {e}")))?;
         let cluster_counts_buffer = device
-            .create_buffer(counts_size, BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC, false)
-            .map_err(|e| {
-                RhiError::BackendError(format!("the cluster counts buffer: {e}"))
-            })?;
+            .create_buffer(
+                counts_size,
+                BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC,
+                false,
+            )
+            .map_err(|e| RhiError::BackendError(format!("the cluster counts buffer: {e}")))?;
 
-        let descriptor_layout = device.create_descriptor_set_layout(
-            &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
-                bindings: vec![
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 0,
-                        ty: crate::rhi::DescriptorType::UniformBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::COMPUTE,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 1,
-                        ty: crate::rhi::DescriptorType::StorageBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::COMPUTE,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 2,
-                        ty: crate::rhi::DescriptorType::StorageBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::COMPUTE,
-                        immutable_samplers: None,
-                    },
-                    crate::rhi::descriptor::layout::DescriptorBinding {
-                        binding: 3,
-                        ty: crate::rhi::DescriptorType::StorageBuffer,
-                        count: 1,
-                        stages: crate::rhi::ShaderStage::COMPUTE,
-                        immutable_samplers: None,
-                    },
-                ],
-            },
-        )
-        .map_err(|e| RhiError::BackendError(format!("the cluster descriptor layout: {e}")))?;
+        let descriptor_layout = device
+            .create_descriptor_set_layout(
+                &crate::rhi::descriptor::layout::DescriptorSetLayoutDesc {
+                    bindings: vec![
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 0,
+                            ty: crate::rhi::DescriptorType::UniformBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::COMPUTE,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 1,
+                            ty: crate::rhi::DescriptorType::StorageBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::COMPUTE,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 2,
+                            ty: crate::rhi::DescriptorType::StorageBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::COMPUTE,
+                            immutable_samplers: None,
+                        },
+                        crate::rhi::descriptor::layout::DescriptorBinding {
+                            binding: 3,
+                            ty: crate::rhi::DescriptorType::StorageBuffer,
+                            count: 1,
+                            stages: crate::rhi::ShaderStage::COMPUTE,
+                            immutable_samplers: None,
+                        },
+                    ],
+                },
+            )
+            .map_err(|e| RhiError::BackendError(format!("the cluster descriptor layout: {e}")))?;
         let descriptor_set = device.create_descriptor_set(&descriptor_layout)?;
         device.write_descriptors(
             &descriptor_set,
@@ -312,6 +320,12 @@ impl ClusterPass {
             cluster_counts_buffer,
             config,
             light_count: 0,
+            uniform_staging: [0.0; 40],
+            uniform_uploaded: false,
+            lights_staging: crate::render::lighting::light_buffer::buffer_for(1024),
+            lights_uploaded: false,
+            scene_lights_synced: false,
+            command_scratch: Vec::new(),
         }))
     }
 
@@ -324,6 +338,50 @@ impl ClusterPass {
             state.cluster_indices_buffer.clone(),
             state.cluster_counts_buffer.clone(),
         ))
+    }
+
+    fn publish_cluster_resource(
+        resource: &mut GraphResource,
+        buffer: &crate::rhi::Buffer,
+        name: &str,
+    ) {
+        resource.name = name.to_string();
+        resource.resource_type = crate::render::graph::resource::ResourceType::Buffer;
+        resource.usage = crate::render::graph::types::ResourceUsage::STORAGE;
+        resource.size = buffer.size();
+        resource.buffer = Some(buffer.clone());
+        resource.texture = None;
+        resource.view = None;
+    }
+
+    /// Publish pass-owned cluster buffers into graph resources for consumer discovery.
+    ///
+    /// Bug #802: the cluster pass computes indices/lights but production consumers
+    /// had no graph-resource wiring. Publishing stable buffer handles allows
+    /// auto-wiring in consumers without changing buffer ownership.
+    fn publish_cluster_resources(
+        state: &ClusterPassState,
+        resources: &mut HashMap<String, GraphResource>,
+    ) {
+        let entries = [
+            ("clusters", &state.cluster_indices_buffer),
+            ("cluster_indices", &state.cluster_indices_buffer),
+            ("cluster_lights", &state.lights_buffer),
+            ("cluster_counts", &state.cluster_counts_buffer),
+        ];
+        for (name, buffer) in entries {
+            if let Some(resource) = resources.get_mut(name) {
+                Self::publish_cluster_resource(resource, buffer, name);
+            } else {
+                let mut resource = GraphResource::new_buffer(
+                    name.to_string(),
+                    buffer.size(),
+                    crate::render::graph::types::ResourceUsage::STORAGE,
+                );
+                resource.buffer = Some(buffer.clone());
+                resources.insert(name.to_string(), resource);
+            }
+        }
     }
 
     /// The camera matrices and how many lights there are.
@@ -341,6 +399,9 @@ impl ClusterPass {
         let Ok(mut state) = state.lock() else {
             return false;
         };
+        // Bug №802: the lights buffer has fixed capacity (1024). Clamp the count
+        // so the shader never indexes past the uploaded/stored light data.
+        let light_count = light_count.min(1024);
         state.light_count = light_count;
         let view_projection = projection * view;
         let mut data = [0f32; 40];
@@ -359,9 +420,283 @@ impl ClusterPass {
         data[37] = near;
         data[38] = far;
         data[39] = light_count as f32;
-        device
-            .upload_buffer(&state.uniform_buffer, &data)
-            .is_ok()
+        // Bug #802: dirty tracking - skip GPU upload when uniforms unchanged.
+        if state.uniform_uploaded && state.uniform_staging == data {
+            return true;
+        }
+        let ok = device.upload_buffer(&state.uniform_buffer, &data).is_ok();
+        if ok {
+            state.uniform_staging = data;
+            state.uniform_uploaded = true;
+        }
+        ok
+    }
+
+    /// Upload packed light data into the cluster lights SSBO.
+    ///
+    /// Bug №802 residual wiring: the buffer existed but was never written.
+    /// Data is packed with the canonical WGSL layout from `light_buffer::pack_light`.
+    /// Count is clamped to 1024 to match buffer capacity.
+    pub fn update_lights(
+        state: &SharedState,
+        device: &crate::rhi::Device,
+        lights: &[(Vec3, Vec3, f32, f32)], // (position, color, intensity, radius)
+    ) -> bool {
+        let Ok(mut state) = state.lock() else {
+            return false;
+        };
+        let count = lights.len().min(1024);
+        let count_u32 = count as u32;
+        state.scene_lights_synced = false;
+
+        // Bug #802/#813: dirty tracking - compare against staging before uploading.
+        // The shader bounds by light_count, but we keep the full buffer canonical.
+        let mut changed = !state.lights_uploaded || state.light_count != count_u32;
+        if !changed {
+            for (i, (position, color, intensity, radius)) in lights.iter().take(count).enumerate() {
+                let (position, color, intensity, radius) =
+                    Self::sanitize_light(*position, *color, *intensity, *radius);
+                let base = i * crate::render::lighting::light_buffer::LIGHT_STRIDE_FLOATS;
+                let s = &state.lights_staging
+                    [base..base + crate::render::lighting::light_buffer::LIGHT_STRIDE_FLOATS];
+                if s[crate::render::lighting::light_buffer::offsets::POSITION] != position.x
+                    || s[crate::render::lighting::light_buffer::offsets::POSITION + 1] != position.y
+                    || s[crate::render::lighting::light_buffer::offsets::POSITION + 2] != position.z
+                    || s[crate::render::lighting::light_buffer::offsets::COLOR] != color.x
+                    || s[crate::render::lighting::light_buffer::offsets::COLOR + 1] != color.y
+                    || s[crate::render::lighting::light_buffer::offsets::COLOR + 2] != color.z
+                    || s[crate::render::lighting::light_buffer::offsets::INTENSITY] != intensity
+                    || s[crate::render::lighting::light_buffer::offsets::RADIUS] != radius
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        state.light_count = count_u32;
+        // Bug #802: keep the uniform's light_count in sync with the uploaded lights.
+        // The shader reads light_count from uniforms; a stale value can skip lights
+        // or read past the effective light set.
+        let mut uniform_ok = true;
+        if state.uniform_uploaded && state.uniform_staging[39] != count_u32 as f32 {
+            state.uniform_staging[39] = count_u32 as f32;
+            uniform_ok = device
+                .upload_buffer(&state.uniform_buffer, &state.uniform_staging)
+                .is_ok();
+        }
+
+        if !changed {
+            return uniform_ok;
+        }
+
+        state.lights_staging.fill(0.0);
+        for (i, (position, color, intensity, radius)) in lights.iter().take(count).enumerate() {
+            let (position, color, intensity, radius) =
+                Self::sanitize_light(*position, *color, *intensity, *radius);
+            let _ = crate::render::lighting::light_buffer::pack_light(
+                &mut state.lights_staging,
+                i,
+                position,
+                color,
+                intensity,
+                radius,
+            );
+        }
+        let lights_ok = device
+            .upload_buffer(&state.lights_buffer, &state.lights_staging)
+            .is_ok();
+        if lights_ok {
+            state.lights_uploaded = true;
+        }
+        uniform_ok && lights_ok
+    }
+
+    fn sanitize_light(
+        position: Vec3,
+        color: Vec3,
+        intensity: f32,
+        radius: f32,
+    ) -> (Vec3, Vec3, f32, f32) {
+        let finite3 = |v: Vec3| {
+            Vec3::new(
+                if v.x.is_finite() { v.x } else { 0.0 },
+                if v.y.is_finite() { v.y } else { 0.0 },
+                if v.z.is_finite() { v.z } else { 0.0 },
+            )
+        };
+        let position = finite3(position);
+        let color = finite3(color).max(Vec3::ZERO);
+        let intensity = if intensity.is_finite() && intensity >= 0.0 {
+            intensity
+        } else {
+            0.0
+        };
+        let radius = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            0.1
+        };
+        (position, color, intensity, radius)
+    }
+
+    /// Collect lights from the scene in the format ClusterPass expects.
+    ///
+    /// Bug #802: production path can call this when scene lights are available.
+    /// Position comes from entity transform when present, otherwise falls back to
+    /// the light's own position. Non-finite/invalid values are sanitized so GPU
+    /// uploads and cluster culling never see NaN/Inf.
+    pub fn lights_from_scene(scene: &Scene) -> Vec<(Vec3, Vec3, f32, f32)> {
+        let mut out = Vec::new();
+        for entity in scene.entities() {
+            let Some(light_component) = entity.light() else {
+                continue;
+            };
+            let light = light_component.get_light();
+            if !light.enabled {
+                continue;
+            }
+            let position = entity
+                .transform()
+                .map(|t| t.position())
+                .unwrap_or_else(|| light.position());
+            let radius = if light.radius.is_finite() && light.radius > 0.0 {
+                light.radius
+            } else {
+                light.range().max(0.1)
+            };
+            out.push(Self::sanitize_light(
+                position,
+                light.color,
+                light.intensity,
+                radius,
+            ));
+            if out.len() >= 1024 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Upload lights from scene into the cluster lights SSBO.
+    ///
+    /// Bug #802: call path for production/main loop when scene is available.
+    pub fn update_lights_from_scene(
+        state: &SharedState,
+        device: &crate::rhi::Device,
+        scene: &Scene,
+    ) -> bool {
+        let Ok(mut state) = state.lock() else {
+            return false;
+        };
+        // Bug #802/#813: dirty tracking without extra allocations; pack directly on change.
+        let mut count = 0u32;
+        let mut changed = !state.lights_uploaded;
+        for entity in scene.entities() {
+            let Some(light_component) = entity.light() else {
+                continue;
+            };
+            let light = light_component.get_light();
+            if !light.enabled {
+                continue;
+            }
+            let position = entity
+                .transform()
+                .map(|t| t.position())
+                .unwrap_or_else(|| light.position());
+            let radius = if light.radius.is_finite() && light.radius > 0.0 {
+                light.radius
+            } else {
+                light.range().max(0.1)
+            };
+            let (position, color, intensity, radius) =
+                Self::sanitize_light(position, light.color, light.intensity, radius);
+            if !changed {
+                let base =
+                    count as usize * crate::render::lighting::light_buffer::LIGHT_STRIDE_FLOATS;
+                let s = &state.lights_staging
+                    [base..base + crate::render::lighting::light_buffer::LIGHT_STRIDE_FLOATS];
+                if s[crate::render::lighting::light_buffer::offsets::POSITION] != position.x
+                    || s[crate::render::lighting::light_buffer::offsets::POSITION + 1] != position.y
+                    || s[crate::render::lighting::light_buffer::offsets::POSITION + 2] != position.z
+                    || s[crate::render::lighting::light_buffer::offsets::COLOR] != color.x
+                    || s[crate::render::lighting::light_buffer::offsets::COLOR + 1] != color.y
+                    || s[crate::render::lighting::light_buffer::offsets::COLOR + 2] != color.z
+                    || s[crate::render::lighting::light_buffer::offsets::INTENSITY] != intensity
+                    || s[crate::render::lighting::light_buffer::offsets::RADIUS] != radius
+                {
+                    changed = true;
+                }
+            }
+            count += 1;
+            if count >= 1024 {
+                break;
+            }
+        }
+        if !changed && state.light_count != count {
+            changed = true;
+        }
+        state.light_count = count;
+        state.scene_lights_synced = true;
+        // Bug #802: keep the uniform's light_count in sync with the uploaded lights.
+        // The shader reads light_count from uniforms; execute() syncs lights from
+        // scene but does not rebuild uniforms, so the count can go stale.
+        let mut uniform_ok = true;
+        if state.uniform_uploaded && state.uniform_staging[39] != count as f32 {
+            state.uniform_staging[39] = count as f32;
+            uniform_ok = device
+                .upload_buffer(&state.uniform_buffer, &state.uniform_staging)
+                .is_ok();
+        }
+        if !changed {
+            return uniform_ok;
+        }
+
+        // Repack staging on change.
+        let mut pack_index = 0usize;
+        for entity in scene.entities() {
+            let Some(light_component) = entity.light() else {
+                continue;
+            };
+            let light = light_component.get_light();
+            if !light.enabled {
+                continue;
+            }
+            let position = entity
+                .transform()
+                .map(|t| t.position())
+                .unwrap_or_else(|| light.position());
+            let radius = if light.radius.is_finite() && light.radius > 0.0 {
+                light.radius
+            } else {
+                light.range().max(0.1)
+            };
+            let (position, color, intensity, radius) =
+                Self::sanitize_light(position, light.color, light.intensity, radius);
+            let _ = crate::render::lighting::light_buffer::pack_light(
+                &mut state.lights_staging,
+                pack_index,
+                position,
+                color,
+                intensity,
+                radius,
+            );
+            pack_index += 1;
+            if pack_index >= 1024 {
+                break;
+            }
+        }
+        let tail_start = pack_index * crate::render::lighting::light_buffer::LIGHT_STRIDE_FLOATS;
+        if tail_start < state.lights_staging.len() {
+            state.lights_staging[tail_start..].fill(0.0);
+        }
+        let ok = device
+            .upload_buffer(&state.lights_buffer, &state.lights_staging)
+            .is_ok();
+        if ok {
+            state.lights_uploaded = true;
+        }
+        uniform_ok && ok
     }
 }
 
@@ -380,27 +715,92 @@ impl RenderPass for ClusterPass {
 
     fn initialize(
         &mut self,
-        _device: &crate::rhi::Device,
+        device: &crate::rhi::Device,
         _context: &RenderContext,
-        _resources: &mut HashMap<String, GraphResource>,
+        resources: &mut HashMap<String, GraphResource>,
     ) {
         // Everything the pass needs was built with the device in `create`.
+        // Bug #802: publish cluster buffers into graph resources so declared
+        // dependencies/consumers can discover producer-owned handles. This is a
+        // wiring improvement; active production geometry presentation still may
+        // not consume clusters end-to-end.
+        if let Some(state_handle) = self.state.as_ref() {
+            if let Ok(state) = state_handle.lock() {
+                Self::publish_cluster_resources(&state, resources);
+                // Bug #1014: publish cluster config so forward auto-wire can
+                // keep grid config in sync (not just buffers).
+                let config_words = [
+                    state.config.tiles_x,
+                    state.config.tiles_y,
+                    state.config.depth_slices,
+                    0u32,
+                ];
+                let mut bytes = Vec::with_capacity(16);
+                for w in config_words {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                let config_buffer = device
+                    .create_buffer(16, BufferUsage::STORAGE | BufferUsage::UNIFORM, true)
+                    .ok();
+                if let Some(buf) = config_buffer {
+                    let _ = device.upload_buffer(&buf, &bytes);
+                    let name = "cluster_config";
+                    let mut resource = GraphResource::new_buffer(
+                        name.to_string(),
+                        buf.size(),
+                        crate::render::graph::types::ResourceUsage::STORAGE,
+                    );
+                    resource.buffer = Some(buf);
+                    resource.width = state.config.tiles_x;
+                    resource.height = state.config.tiles_y;
+                    resource.depth = state.config.depth_slices;
+                    resources.insert(name.to_string(), resource);
+                } else {
+                    // Fallback: publish config in resource dimensions even without buffer.
+                    let name = "cluster_config";
+                    let mut resource = GraphResource::new_buffer(
+                        name.to_string(),
+                        16,
+                        crate::render::graph::types::ResourceUsage::STORAGE,
+                    );
+                    resource.width = state.config.tiles_x;
+                    resource.height = state.config.tiles_y;
+                    resource.depth = state.config.depth_slices;
+                    resources.insert(name.to_string(), resource);
+                }
+            }
+        }
     }
 
     fn execute(
         &mut self,
         encoder: &mut CommandEncoder,
-        _context: &mut RenderContext,
-        _scene: &mut Scene,
+        context: &mut RenderContext,
+        scene: &mut Scene,
         _resources: &HashMap<String, GraphResource>,
     ) -> PassOutcome {
         if !self.base.is_enabled() {
             return PassOutcome::skipped("disabled");
         }
-        let Some(state) = self.state.as_ref() else {
+        let Some(state_handle) = self.state.as_ref() else {
             return PassOutcome::skipped("the pass has no state");
         };
-        let Ok(state) = state.lock() else {
+        // Bug #802: production wiring - pull lights/camera inputs from scene context.
+        // Sync from scene when scene provides lights. Avoid overwriting manually
+        // uploaded lights (tests/direct API) when scene has no light entities.
+        let has_scene_lights = scene
+            .entities()
+            .iter()
+            .any(|e| e.light().map(|l| l.get_light().enabled).unwrap_or(false));
+        let scene_lights_synced = state_handle
+            .lock()
+            .map(|s| s.scene_lights_synced)
+            .unwrap_or(false);
+        let device = context.device().clone();
+        if has_scene_lights || scene_lights_synced {
+            let _ = Self::update_lights_from_scene(state_handle, device.as_ref(), scene);
+        }
+        let Ok(mut state) = state_handle.lock() else {
             return PassOutcome::skipped("the state lock is poisoned");
         };
         if state.light_count == 0 {
@@ -412,7 +812,9 @@ impl RenderPass for ClusterPass {
         let pipeline = state.pipeline.clone();
         let groups = state.config.cluster_count().div_ceil(64);
 
-        let mut commands: Vec<Command> = Vec::with_capacity(6);
+        let mut commands = std::mem::take(&mut state.command_scratch);
+        commands.clear();
+        commands.reserve(3);
         commands.push(Command::BindComputePipeline(pipeline.clone()));
         commands.push(Command::BindComputeDescriptorSets {
             pipeline,
@@ -425,11 +827,19 @@ impl RenderPass for ClusterPass {
             z: 1,
         });
 
-        for command in commands {
-            if !encoder.record(command) {
-                crate::error!("cluster", "a command was rejected: the encoder is not recording");
-                return PassOutcome::skipped("the encoder rejected a command");
+        let mut record_failed = false;
+        for command in commands.drain(..) {
+            if !record_failed && !encoder.record(command) {
+                crate::error!(
+                    "cluster",
+                    "a command was rejected: the encoder is not recording"
+                );
+                record_failed = true;
             }
+        }
+        state.command_scratch = commands;
+        if record_failed {
+            return PassOutcome::skipped("the encoder rejected a command");
         }
         PassOutcome::recorded()
     }
@@ -440,5 +850,75 @@ impl RenderPass for ClusterPass {
 
     fn set_enabled(&mut self, enabled: bool) {
         self.base.set_enabled(enabled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::lighting::light::{Light, LightType};
+    use crate::render::scene::components::{LightComponent, Transform};
+    use crate::render::scene::Entity;
+
+    #[test]
+    fn lights_from_scene_clamps_to_capacity_and_skips_disabled() {
+        let mut scene = Scene::new("cluster-cap");
+        for i in 0..1100 {
+            let mut e = Entity::new(&format!("l{i}"));
+            let mut light = Light::new("p", LightType::Point);
+            light.enabled = i != 5;
+            light.color = Vec3::new(1.0, 0.0, 0.0);
+            light.intensity = 2.0;
+            light.radius = 3.0;
+            e.add_component(Transform::with_position(Vec3::new(i as f32, 0.0, 0.0)));
+            e.add_component(LightComponent::new(light));
+            scene.add_entity(e);
+        }
+
+        let lights = ClusterPass::lights_from_scene(&scene);
+        assert_eq!(
+            lights.len(),
+            1024,
+            "Bug #802: cluster lights must be clamped to buffer capacity"
+        );
+        // i==5 was disabled, so first light is i==0, sixth collected is i==6
+        assert_eq!(lights[5].0.x, 6.0);
+        assert_eq!(lights[0].2, 2.0);
+        assert_eq!(lights[0].3, 3.0);
+    }
+
+    #[test]
+    fn lights_from_scene_uses_transform_position_and_sanitizes_radius() {
+        let mut scene = Scene::new("cluster-pos");
+        let mut e = Entity::new("l");
+        let mut light = Light::new("p", LightType::Point);
+        light.radius = f32::NAN;
+        light.intensity = 1.0;
+        light.color = Vec3::ONE;
+        e.add_component(Transform::with_position(Vec3::new(7.0, 8.0, 9.0)));
+        e.add_component(LightComponent::new(light));
+        scene.add_entity(e);
+
+        let lights = ClusterPass::lights_from_scene(&scene);
+        assert_eq!(lights.len(), 1);
+        assert_eq!(lights[0].0, Vec3::new(7.0, 8.0, 9.0));
+        assert!(
+            lights[0].3.is_finite() && lights[0].3 > 0.0,
+            "Bug #802: radius must be sanitized"
+        );
+    }
+
+    #[test]
+    fn sanitize_light_replaces_non_finite_values() {
+        let (p, c, i, r) = ClusterPass::sanitize_light(
+            Vec3::new(f32::NAN, 1.0, f32::INFINITY),
+            Vec3::new(-1.0, f32::NAN, 2.0),
+            f32::NAN,
+            -5.0,
+        );
+        assert_eq!(p, Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(c, Vec3::new(0.0, 0.0, 2.0));
+        assert_eq!(i, 0.0);
+        assert_eq!(r, 0.1);
     }
 }

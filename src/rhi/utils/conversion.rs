@@ -20,11 +20,12 @@ pub trait FormatConversion {
     /// negotiated format could not be described back to the RHI.
     fn from_vulkan(vk_format: u32) -> Option<Format> {
         use Format::*;
-        const CANDIDATES: [Format; 10] = [
+        const CANDIDATES: [Format; 11] = [
             B8G8R8A8_SRGB,
             B8G8R8A8_UNORM,
             RGBA8_UNORM,
             RGBA8_SNORM,
+            RGBA8_SRGB,
             RGBA16_UNORM,
             RGBA16_SFLOAT,
             D32_SFLOAT,
@@ -32,9 +33,7 @@ pub trait FormatConversion {
             D16_UNORM,
             D24_UNORM,
         ];
-        CANDIDATES
-            .into_iter()
-            .find(|f| f.to_vulkan() == vk_format)
+        CANDIDATES.into_iter().find(|f| f.to_vulkan() == vk_format)
     }
 }
 
@@ -79,6 +78,7 @@ impl FormatConversion for Format {
             RGBA8_SNORM => 38,
             RGBA8_UINT => 41,
             RGBA8_SINT => 42,
+            RGBA8_SRGB => 43,
             // BGR order, sRGB and linear. These are the formats a window
             // surface actually offers; without them `from_vulkan` could not
             // describe back whatever a swapchain negotiated, and the render
@@ -218,8 +218,9 @@ impl FormatConversion for Format {
             RGBA8_SNORM => 31,
             RGBA8_UINT => 30,
             RGBA8_SINT => 32,
-            B8G8R8A8_UNORM => 87,  // DXGI_FORMAT_B8G8R8A8_UNORM
-            B8G8R8A8_SRGB => 91,   // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            RGBA8_SRGB => 29,     // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            B8G8R8A8_UNORM => 87, // DXGI_FORMAT_B8G8R8A8_UNORM
+            B8G8R8A8_SRGB => 91,  // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
             RGBA16_UNORM => 11,
             RGBA16_SFLOAT => 10,
             RGBA32_UINT => 3,
@@ -260,7 +261,7 @@ impl FormatConversion for Format {
         }
     }
 
-    /// OpenGL sized/internal format enumerants.
+    /// OpenGL sized/internal format enumerants (kept as utility conversions).
     ///
     /// Bug №178: D32_SFLOAT was mapped to 0x88F2, which is not a GL depth
     /// format at all. The correct enumerant is GL_DEPTH_COMPONENT32F = 0x8CAC.
@@ -270,40 +271,41 @@ impl FormatConversion for Format {
             R8_UNORM => 0x8229, // GL_R8
             R8_UINT => 0x8232,
             R8_SINT => 0x8231,
-            RG8_UNORM => 0x822B, // GL_RG8
-            R16_UNORM => 0x822A, // GL_R16
-            R16_SFLOAT => 0x822F, // GL_R16F
-            R32_SFLOAT => 0x822E, // GL_R32F
-            RG16_UNORM => 0x822C, // GL_RG16
-            RG16_SFLOAT => 0x8230, // GL_RG16F
-            RGBA8_UNORM => 0x8058, // GL_RGBA8
+            RG8_UNORM => 0x822B,      // GL_RG8
+            R16_UNORM => 0x822A,      // GL_R16
+            R16_SFLOAT => 0x822F,     // GL_R16F
+            R32_SFLOAT => 0x822E,     // GL_R32F
+            RG16_UNORM => 0x822C,     // GL_RG16
+            RG16_SFLOAT => 0x8230,    // GL_RG16F
+            RGBA8_UNORM => 0x8058,    // GL_RGBA8
+            RGBA8_SRGB => 0x8C43,     // GL_SRGB8_ALPHA8
             B8G8R8A8_UNORM => 0x8058, // GL_RGBA8 (GL has no BGRA internal
-                                      // format; the component order is the
-                                      // upload's GL_BGRA type's business)
-            B8G8R8A8_SRGB => 0x8C41,  // GL_SRGB8_ALPHA8
-            RGBA16_UNORM => 0x805B, // GL_RGBA16
-            RGBA16_SFLOAT => 0x881A, // GL_RGBA16F
-            RGBA32_SFLOAT => 0x8814, // GL_RGBA32F
-            B10G11R11_UFLOAT => 0x8C3A, // GL_R11F_G11F_B10F
-            E5B9G9R9_UFLOAT => 0x8C3D, // GL_RGB9_E5
-            D16_UNORM => 0x81A5, // GL_DEPTH_COMPONENT16
-            D24_UNORM => 0x81A6, // GL_DEPTH_COMPONENT24
-            D32_SFLOAT => 0x8CAC, // GL_DEPTH_COMPONENT32F
-            D24_UNORM_S8_UINT => 0x88F0, // GL_DEPTH24_STENCIL8
+            // format; the component order is the
+            // upload's GL_BGRA type's business)
+            B8G8R8A8_SRGB => 0x8C41,      // GL_SRGB8_ALPHA8
+            RGBA16_UNORM => 0x805B,       // GL_RGBA16
+            RGBA16_SFLOAT => 0x881A,      // GL_RGBA16F
+            RGBA32_SFLOAT => 0x8814,      // GL_RGBA32F
+            B10G11R11_UFLOAT => 0x8C3A,   // GL_R11F_G11F_B10F
+            E5B9G9R9_UFLOAT => 0x8C3D,    // GL_RGB9_E5
+            D16_UNORM => 0x81A5,          // GL_DEPTH_COMPONENT16
+            D24_UNORM => 0x81A6,          // GL_DEPTH_COMPONENT24
+            D32_SFLOAT => 0x8CAC,         // GL_DEPTH_COMPONENT32F
+            D24_UNORM_S8_UINT => 0x88F0,  // GL_DEPTH24_STENCIL8
             D32_SFLOAT_S8_UINT => 0x8CAD, // GL_DEPTH32F_STENCIL8
-            S8_UINT => 0x8D48, // GL_STENCIL_INDEX8 (sized; 0x8D24 is nothing)
+            S8_UINT => 0x8D48,            // GL_STENCIL_INDEX8 (sized; 0x8D24 is nothing)
             // ETC2/EAC KHR series (glext.h). Bug №178: these had no entry and
             // reported 0 = UNDEFINED.
-            EAC_R11_UNORM => 0x9270, // GL_COMPRESSED_R11_EAC
-            EAC_R11_SNORM => 0x9271, // GL_COMPRESSED_SIGNED_R11_EAC
-            EAC_R11G11_UNORM => 0x9272, // GL_COMPRESSED_RG11_EAC
-            EAC_R11G11_SNORM => 0x9273, // GL_COMPRESSED_SIGNED_RG11_EAC
-            ETC2_R8G8B8_UNORM => 0x9274, // GL_COMPRESSED_RGB8_ETC2
-            ETC2_R8G8B8_SRGB => 0x9275, // GL_COMPRESSED_SRGB8_ETC2
+            EAC_R11_UNORM => 0x9270,       // GL_COMPRESSED_R11_EAC
+            EAC_R11_SNORM => 0x9271,       // GL_COMPRESSED_SIGNED_R11_EAC
+            EAC_R11G11_UNORM => 0x9272,    // GL_COMPRESSED_RG11_EAC
+            EAC_R11G11_SNORM => 0x9273,    // GL_COMPRESSED_SIGNED_RG11_EAC
+            ETC2_R8G8B8_UNORM => 0x9274,   // GL_COMPRESSED_RGB8_ETC2
+            ETC2_R8G8B8_SRGB => 0x9275,    // GL_COMPRESSED_SRGB8_ETC2
             ETC2_R8G8B8A1_UNORM => 0x9276, // GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2
-            ETC2_R8G8B8A1_SRGB => 0x9277, // GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2
+            ETC2_R8G8B8A1_SRGB => 0x9277,  // GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2
             ETC2_R8G8B8A8_UNORM => 0x9278, // GL_COMPRESSED_RGBA8_ETC2_EAC
-            ETC2_R8G8B8A8_SRGB => 0x9279, // GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
+            ETC2_R8G8B8A8_SRGB => 0x9279,  // GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
             // ASTC KHR series: RGBA layouts at 0x93B0…, SRGB_ALPHA at 0x93D1…,
             // one enumerant per layout.
             ASTC_4x4_UNORM => 0x93B0,
@@ -382,7 +384,7 @@ mod bug_178 {
         assert_eq!(Format::D24_UNORM.to_dxgi(), 44); // R24G8_TYPELESS
         assert_eq!(Format::D24_UNORM_S8_UINT.to_dxgi(), 45);
         assert_eq!(Format::D32_SFLOAT.to_dxgi(), 40); // D32_FLOAT
-        // There is no stencil-only DXGI format; absence stays explicit.
+                                                      // There is no stencil-only DXGI format; absence stays explicit.
         assert_eq!(Format::S8_UINT.to_dxgi(), 0);
         // D3D has one BC1 layout, so BC1_RGBA shares BC1's codes.
         assert_eq!(Format::BC1_RGB_UNORM.to_dxgi(), 71);

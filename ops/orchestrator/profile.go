@@ -7,6 +7,7 @@ package supervisor
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,9 +38,22 @@ func NewStore(dir string) (*Store, error) {
 	return &Store{dir: dir}, nil
 }
 
+func validateProfileName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	if strings.ContainsAny(name, `/\`) || filepath.Base(name) != name {
+		return fmt.Errorf("invalid profile name %q", name)
+	}
+	return nil
+}
+
 // path returns the file path for a profile name.
-func (s *Store) path(name string) string {
-	return filepath.Join(s.dir, name+".json")
+func (s *Store) path(name string) (string, error) {
+	if err := validateProfileName(name); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dir, name+".json"), nil
 }
 
 // Save writes a profile to disk.
@@ -52,13 +66,45 @@ func (s *Store) Save(p Profile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path(p.Name), data, 0o644)
+
+	target, err := s.path(p.Name)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.dir, "."+filepath.Base(target)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // Load reads a profile by name.
 func (s *Store) Load(name string) (Profile, error) {
 	var p Profile
-	data, err := os.ReadFile(s.path(name))
+	path, err := s.path(name)
+	if err != nil {
+		return p, err
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return p, err
 	}
@@ -88,11 +134,19 @@ func (s *Store) List() ([]string, error) {
 
 // Delete removes a profile by name.
 func (s *Store) Delete(name string) error {
-	return os.Remove(s.path(name))
+	path, err := s.path(name)
+	if err != nil {
+		return err
+	}
+	return os.Remove(path)
 }
 
 // Exists returns true if a profile with the given name exists.
 func (s *Store) Exists(name string) bool {
-	_, err := os.Stat(s.path(name))
+	path, err := s.path(name)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(path)
 	return err == nil
 }

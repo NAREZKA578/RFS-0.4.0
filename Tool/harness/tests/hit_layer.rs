@@ -68,7 +68,10 @@ fn snapshot_of(tick: u64, ship: Option<ShipEntity>) -> Snapshot {
 fn a_hit_becomes_part_of_the_ship_layer_entity() {
     let mark = hit_at(5);
     let entity = EntitySnapshot::from(&ship_with_hit(Some(mark)));
-    let data = entity.ship_data.as_ref().expect("layer 0 carries ship_data");
+    let data = entity
+        .ship_data
+        .as_ref()
+        .expect("layer 0 carries ship_data");
     let carried = data.last_hit.expect("the hit must be in the ship layer");
     assert_eq!(carried, mark);
     assert_eq!(carried.compartment, Some(EntityId::new(77)));

@@ -37,5 +37,6 @@ Model/
 # `server_src` and its `assets/` copy included.
 control_token.json
 control_actions.jsonl
+control_bans.json
 server_config.local.json
 

@@ -84,16 +84,14 @@ impl Backend for VulkanBackend {
             desc,
             &extensions,
         )?;
-        let resource = Box::new(
-            device::VulkanLogicalDeviceResource::new(
-                logical.device,
-                &self.reports[index].memory_properties,
-                logical.queues[0].family_index,
-                handle,
-                desc.features.sampler_anisotropy,
-                self.destroyable.clone(),
-            )?,
-        );
+        let resource = Box::new(device::VulkanLogicalDeviceResource::new(
+            logical.device,
+            &self.reports[index].memory_properties,
+            logical.queues[0].family_index,
+            handle,
+            desc.features.sampler_anisotropy,
+            self.destroyable.clone(),
+        )?);
         Ok(Device::from_parts(
             self.reports[index].clone(),
             logical.queues,

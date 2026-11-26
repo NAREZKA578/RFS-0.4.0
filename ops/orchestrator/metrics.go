@@ -46,8 +46,14 @@ func readLinuxProcMetrics(pid int) (float64, float64) {
 	if err != nil {
 		return memMB, 0
 	}
-	utime, _ := strconv.ParseInt(fields[11], 10, 64)
-	stime, _ := strconv.ParseInt(fields[12], 10, 64)
+	utime, err := strconv.ParseInt(fields[11], 10, 64)
+	if err != nil {
+		return memMB, 0
+	}
+	stime, err := strconv.ParseInt(fields[12], 10, 64)
+	if err != nil {
+		return memMB, 0
+	}
 	totalTime := utime + stime
 
 	bootTime := readLinuxBootTime()

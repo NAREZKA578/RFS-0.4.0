@@ -27,9 +27,7 @@ impl TextureLoader {
 
     /// Load a texture from a file
     pub fn load(&self, path: &Path) -> Option<Texture> {
-        self.device.as_ref()?;
-
-        let device = self.device.as_ref().unwrap();
+        let device = self.device.as_ref()?;
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -46,24 +44,37 @@ impl TextureLoader {
 
     /// Load an image file
     fn load_image(&self, path: &Path, device: &Arc<crate::rhi::Device>) -> Option<Texture> {
-        // In actual implementation, this would:
-        // 1. Read the image file
-        // 2. Decode it to RGBA8 data
-        // 3. Create a texture
-        // 4. Upload the data
-
-        // For now, create a placeholder texture
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unnamed")
             .to_string();
 
+        let img = match image::open(path) {
+            Ok(img) => img.to_rgba8(),
+            Err(e) => {
+                crate::error!(
+                    "texture_loader",
+                    "{name}: failed to load/decode image '{}': {e}",
+                    path.display()
+                );
+                return None;
+            }
+        };
+        let (width, height) = img.dimensions();
+        if width == 0 || height == 0 {
+            crate::error!(
+                "texture_loader",
+                "{name}: decoded image has zero dimensions"
+            );
+            return None;
+        }
+
         let texture = match Texture::new_2d(
             &name,
             TextureFormat::RGBA8,
-            256,
-            256,
+            width,
+            height,
             TextureUsage::Diffuse,
             device,
         ) {
@@ -71,15 +82,16 @@ impl TextureLoader {
             Err(e) => {
                 crate::error!(
                     "texture_loader",
-                    "{name}: the device refused to create the placeholder texture: {e}"
+                    "{name}: the device refused to create the texture: {e}"
                 );
                 return None;
             }
         };
 
-        // Upload some placeholder data (white texture)
-        let data = vec![255u8; 256 * 256 * 4];
-        if !texture.upload_data(&data, device) { return None; }
+        if !texture.upload_data(img.as_raw(), device) {
+            crate::error!("texture_loader", "{name}: failed to upload texture data");
+            return None;
+        }
 
         Some(texture)
     }
@@ -118,7 +130,9 @@ impl TextureLoader {
 
         // Upload placeholder data
         let data = vec![255u8; 256 * 256 * 4 * 6];
-        if !texture.upload_data(&data, device) { return None; }
+        if !texture.upload_data(&data, device) {
+            return None;
+        }
 
         Some(texture)
     }
@@ -151,22 +165,17 @@ impl TextureLoader {
         format: TextureFormat,
         device: &Arc<crate::rhi::Device>,
     ) -> Option<Texture> {
-        let texture = match Texture::new_render_target(
-            "render_target",
-            width,
-            height,
-            format,
-            device,
-        ) {
-            Ok(texture) => texture,
-            Err(e) => {
-                crate::error!(
-                    "texture_loader",
-                    "render_target: the device refused to create the render target: {e}"
-                );
-                return None;
-            }
-        };
+        let texture =
+            match Texture::new_render_target("render_target", width, height, format, device) {
+                Ok(texture) => texture,
+                Err(e) => {
+                    crate::error!(
+                        "texture_loader",
+                        "render_target: the device refused to create the render target: {e}"
+                    );
+                    return None;
+                }
+            };
         Some(texture)
     }
 
@@ -198,7 +207,9 @@ impl TextureLoader {
         };
 
         let data: Vec<u8> = (0..width * height).flat_map(|_| color.to_vec()).collect();
-        if !texture.upload_data(&data, device) { return None; }
+        if !texture.upload_data(&data, device) {
+            return None;
+        }
 
         Some(texture)
     }
@@ -240,7 +251,9 @@ impl TextureLoader {
             }
         }
 
-        if !texture.upload_data(&data, device) { return None; }
+        if !texture.upload_data(&data, device) {
+            return None;
+        }
 
         Some(texture)
     }

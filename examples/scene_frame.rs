@@ -18,9 +18,9 @@
 
 use std::time::Duration;
 
+use rfs_client::{Renderer, Scene};
 use rhi::GraphicsApi;
 use rhi::RhiConfig;
-use rfs_client::{Renderer, Scene};
 use winit::raw_window_handle::HasWindowHandle;
 
 fn main() {
@@ -55,50 +55,55 @@ fn run() -> rhi::RhiResult<()> {
         }
     };
 
-    let config = RhiConfig { api: GraphicsApi::Vulkan, ..Default::default() };
+    let config = RhiConfig {
+        api: GraphicsApi::Vulkan,
+        ..Default::default()
+    };
     let mut renderer = Renderer::new(std::ptr::null_mut(), config)?;
 
     let size = window.inner_size();
     renderer.attach_presentation(hinstance, hwnd, size.width, size.height)?;
-    println!("presentation attached: has_presentation={}", renderer.has_presentation());
+    println!(
+        "presentation attached: has_presentation={}",
+        renderer.has_presentation()
+    );
 
     let mut scene = Scene::new("scene");
     renderer.initialize(&mut scene);
 
+    event_loop
+        .run(move |event, control_flow| {
+            control_flow.set_control_flow(winit::event_loop::ControlFlow::Wait);
 
-    event_loop.run(move |event, control_flow| {
-        control_flow.set_control_flow(winit::event_loop::ControlFlow::Wait);
-
-        match event {
-            winit::event::Event::WindowEvent { event, .. } => match event {
-                winit::event::WindowEvent::CloseRequested => control_flow.exit(),
-                winit::event::WindowEvent::KeyboardInput { event, .. }
-                    if event.logical_key
-                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
-                {
-                    control_flow.exit()
-                }
-                winit::event::WindowEvent::Resized(size) => {
-                    if let Err(e) =
-                        renderer.attach_presentation(hinstance, hwnd, size.width, size.height)
+            match event {
+                winit::event::Event::WindowEvent { event, .. } => match event {
+                    winit::event::WindowEvent::CloseRequested => control_flow.exit(),
+                    winit::event::WindowEvent::KeyboardInput { event, .. }
+                        if event.logical_key
+                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
                     {
-                        eprintln!("resize presentation failed: {e}");
-                        control_flow.exit();
+                        control_flow.exit()
                     }
+                    winit::event::WindowEvent::Resized(size) => {
+                        if let Err(e) =
+                            renderer.attach_presentation(hinstance, hwnd, size.width, size.height)
+                        {
+                            eprintln!("resize presentation failed: {e}");
+                            control_flow.exit();
+                        }
+                    }
+                    _ => {}
+                },
+                winit::event::Event::AboutToWait => {
+                    renderer.render_frame(&mut scene);
+                    // `ControlFlow::Wait` parks the thread; without yielding the
+                    // loop never reaches `AboutToWait` again.
+                    std::thread::sleep(Duration::from_millis(16));
                 }
                 _ => {}
-            },
-            winit::event::Event::AboutToWait => {
-                renderer.render_frame(&mut scene);
-                // `ControlFlow::Wait` parks the thread; without yielding the
-                // loop never reaches `AboutToWait` again.
-                std::thread::sleep(Duration::from_millis(16));
             }
-            _ => {}
-        }
-    })
-    .map_err(|e| rhi::RhiError::BackendError(format!("event loop: {e}")))?;
+        })
+        .map_err(|e| rhi::RhiError::BackendError(format!("event loop: {e}")))?;
 
     Ok(())
 }
-

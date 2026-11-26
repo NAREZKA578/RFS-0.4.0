@@ -4,9 +4,7 @@ use rfs_core::math::{Bounds, Vec3f};
 use rfs_core::time::FIXED_DT;
 use rfs_damage::damage::{CompartmentHit, DamageSystem, DamageTarget};
 use rfs_damage::graph::{BulkheadEdge, CompartmentNode, DamageGraph};
-use rfs_damage::propagation::{
-    PropagationConfig, PropagationEventType, PropagationSystem,
-};
+use rfs_damage::propagation::{PropagationConfig, PropagationEventType, PropagationSystem};
 use std::cell::RefCell;
 
 struct TestTarget {
@@ -83,7 +81,12 @@ fn test_graph_creation() {
     graph.add_compartment(comp1);
     graph.add_compartment(comp2);
 
-    let bulkhead = BulkheadEdge::new(EntityId::new(100), EntityId::new(1), EntityId::new(2), 500.0);
+    let bulkhead = BulkheadEdge::new(
+        EntityId::new(100),
+        EntityId::new(1),
+        EntityId::new(2),
+        500.0,
+    );
     graph.add_bulkhead(bulkhead);
 
     assert_eq!(graph.compartment_count(), 2);
@@ -103,12 +106,20 @@ fn test_water_flow() {
     graph.add_compartment(comp1);
     graph.add_compartment(comp2);
 
-    let bulkhead = BulkheadEdge::new(EntityId::new(100), EntityId::new(1), EntityId::new(2), 500.0);
+    let bulkhead = BulkheadEdge::new(
+        EntityId::new(100),
+        EntityId::new(1),
+        EntityId::new(2),
+        500.0,
+    );
     graph.add_bulkhead(bulkhead);
 
     graph.unseal_bulkhead(EntityId::new(100));
 
-    assert!(graph.get_bulkhead(EntityId::new(100)).unwrap().is_passable());
+    assert!(graph
+        .get_bulkhead(EntityId::new(100))
+        .unwrap()
+        .is_passable());
 }
 
 #[test]
@@ -125,7 +136,12 @@ fn test_water_propagation() {
     graph.add_compartment(comp1);
     graph.add_compartment(comp2);
 
-    let bulkhead = BulkheadEdge::new(EntityId::new(100), EntityId::new(1), EntityId::new(2), 500.0);
+    let bulkhead = BulkheadEdge::new(
+        EntityId::new(100),
+        EntityId::new(1),
+        EntityId::new(2),
+        500.0,
+    );
     graph.add_bulkhead(bulkhead);
     graph.unseal_bulkhead(EntityId::new(100));
 
@@ -152,7 +168,12 @@ fn test_fire_spread() {
     graph.add_compartment(comp1);
     graph.add_compartment(comp2);
 
-    let bulkhead = BulkheadEdge::new(EntityId::new(100), EntityId::new(1), EntityId::new(2), 500.0);
+    let bulkhead = BulkheadEdge::new(
+        EntityId::new(100),
+        EntityId::new(1),
+        EntityId::new(2),
+        500.0,
+    );
     graph.add_bulkhead(bulkhead);
     graph.unseal_bulkhead(EntityId::new(100));
 

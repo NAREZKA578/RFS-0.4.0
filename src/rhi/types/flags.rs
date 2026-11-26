@@ -85,6 +85,13 @@ bitflags! {
             | (1 << 10)
             | (1 << 11)
             | (1 << 12);
+        /// All ray-tracing pipeline stages.
+        const ALL_RAY_TRACING = (1 << 3)
+            | (1 << 4)
+            | (1 << 5)
+            | (1 << 6)
+            | (1 << 7)
+            | (1 << 13);
     }
 }
 
@@ -146,7 +153,7 @@ bitflags! {
 }
 
 bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
     pub struct MemoryHeapFlags: u32 {
         const DEVICE_LOCAL = 1 << 0;
     }

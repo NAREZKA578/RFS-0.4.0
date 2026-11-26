@@ -108,8 +108,8 @@ impl CameraController {
     }
 
     /// Get the camera
-    pub fn camera(&self) -> &Box<dyn Camera> {
-        &self.camera
+    pub fn camera(&self) -> &dyn Camera {
+        &*self.camera
     }
 
     /// Get mutable camera
@@ -254,6 +254,13 @@ impl CameraController {
             let center_y = (camera.bottom + camera.top) / 2.0;
             camera.bottom = center_y - new_height / 2.0;
             camera.top = center_y + new_height / 2.0;
+            // Keep the projection-bounds viewport in sync (#107).
+            camera.viewport = (
+                camera.left,
+                camera.bottom,
+                camera.right - camera.left,
+                camera.top - camera.bottom,
+            );
         }
     }
 
@@ -308,7 +315,8 @@ impl CameraController {
     }
 
     fn update_orbital(&mut self, _delta_time: Duration) {
-        let forward = Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
+        let forward =
+            Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
         let position = self.orbital_target - forward * self.orbital_distance;
         self.camera.set_position(position);
         let rotation = Quat::from_rotation_arc(Vec3::Z, forward);

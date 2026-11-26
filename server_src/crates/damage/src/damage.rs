@@ -116,13 +116,6 @@ impl DamageSystem {
         }
     }
 
-    pub fn with_config(config: DamageConfig) -> Self {
-        Self {
-            config,
-            graph: Mutex::new(DamageGraph::new()),
-        }
-    }
-
     pub fn config(&self) -> &DamageConfig {
         &self.config
     }

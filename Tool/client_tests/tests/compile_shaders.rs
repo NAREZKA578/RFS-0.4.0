@@ -26,13 +26,9 @@ pub fn wgsl_to_spirv(source: &str) -> Vec<u8> {
         naga::valid::Capabilities::all(),
     );
     let info = validator.validate(&module).expect("WGSL validation");
-    let words = naga::back::spv::write_vec(
-        &module,
-        &info,
-        &naga::back::spv::Options::default(),
-        None,
-    )
-    .expect("SPIR-V emit");
+    let words =
+        naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+            .expect("SPIR-V emit");
 
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for word in words {
@@ -42,7 +38,12 @@ pub fn wgsl_to_spirv(source: &str) -> Vec<u8> {
 }
 
 fn asset_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("shaders")
+    // Canonical shader location per AGENTS.md: repo-root assets/shaders/.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("assets")
+        .join("shaders")
 }
 
 /// Every `.wgsl` next to a committed `.spv`, kept in step with each other.
@@ -70,14 +71,20 @@ fn compile_shaders() {
         let source = std::fs::read_to_string(&src).expect("read WGSL");
         let bytes = wgsl_to_spirv(&source);
         std::fs::write(&spv, &bytes).expect("write SPIR-V");
-        println!("{} -> {} ({} bytes)", src.display(), spv.display(), bytes.len());
+        println!(
+            "{} -> {} ({} bytes)",
+            src.display(),
+            spv.display(),
+            bytes.len()
+        );
     }
 }
 
 /// Runs in a normal `cargo test` pass. Fails if a committed `.spv` is missing,
 /// which is the case a fresh checkout or a forgotten regeneration hits.
 #[test]
-fn committed_spirv_is_present_and_well_formed() {    for (src, spv) in shader_pairs() {
+fn committed_spirv_is_present_and_well_formed() {
+    for (src, spv) in shader_pairs() {
         let bytes = std::fs::read(&spv).unwrap_or_else(|e| {
             panic!(
                 "{} has no compiled .spv ({e}).\nRun: cargo test -p client_tests \
@@ -90,7 +97,12 @@ fn committed_spirv_is_present_and_well_formed() {    for (src, spv) in shader_pa
         // schema — followed by instructions. There is *no* length field: the
         // module simply ends with the file. So the checks that are meaningful
         // are the magic, a known version, and whole-word size.
-        assert!(bytes.len() % 4 == 0, "{}: not word aligned ({} bytes)", spv.display(), bytes.len());
+        assert!(
+            bytes.len() % 4 == 0,
+            "{}: not word aligned ({} bytes)",
+            spv.display(),
+            bytes.len()
+        );
         assert!(
             bytes.len() >= 20,
             "{}: shorter than the 5-word header ({} bytes)",
@@ -98,8 +110,21 @@ fn committed_spirv_is_present_and_well_formed() {    for (src, spv) in shader_pa
             bytes.len()
         );
 
-        let word = |i: usize| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
-        assert_eq!(word(0), 0x0723_0203, "{}: bad SPIR-V magic {:#x}", spv.display(), word(0));
+        let word = |i: usize| {
+            u32::from_le_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ])
+        };
+        assert_eq!(
+            word(0),
+            0x0723_0203,
+            "{}: bad SPIR-V magic {:#x}",
+            spv.display(),
+            word(0)
+        );
 
         // Major version 1 is the only one that exists; 0.x was the pre-release
         // numbering and is not valid input.

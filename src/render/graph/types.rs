@@ -48,6 +48,8 @@ impl ResourceUsage {
     pub const SAMPLED: Self = Self(1 << 3);
     /// Read and written as storage.
     pub const STORAGE: Self = Self(1 << 4);
+    /// Usable as a transfer/copy source (readback, blit/copy source).
+    pub const TRANSFER_SRC: Self = Self(1 << 5);
 
     /// Alias kept for the original spelling, so `ResourceUsage::Sampled` in
     /// existing code keeps working.
@@ -61,10 +63,12 @@ impl ResourceUsage {
     pub const Sampled: Self = Self::SAMPLED;
     #[allow(non_upper_case_globals)]
     pub const Storage: Self = Self::STORAGE;
+    #[allow(non_upper_case_globals)]
+    pub const TransferSrc: Self = Self::TRANSFER_SRC;
 
     /// Every usage this type can express. Used by tests that check a value is
     /// built only from known bits.
-    pub const ALL: Self = Self(0b1_1111);
+    pub const ALL: Self = Self(0b11_1111);
 
     /// The raw bits, for backends that want a numeric mask.
     pub const fn bits(self) -> u8 {
@@ -169,7 +173,9 @@ impl fmt::Display for ResourceUsage {
                 u if u == Self::COLOR_ATTACHMENT => "COLOR_ATTACHMENT",
                 u if u == Self::DEPTH_STENCIL => "DEPTH_STENCIL",
                 u if u == Self::SAMPLED => "SAMPLED",
-                _ => "STORAGE",
+                u if u == Self::STORAGE => "STORAGE",
+                u if u == Self::TRANSFER_SRC => "TRANSFER_SRC",
+                _ => "UNKNOWN",
             };
             if !first {
                 f.write_str("|")?;
@@ -204,9 +210,8 @@ mod tests {
 
     #[test]
     fn three_usages_all_survive() {
-        let usage = ResourceUsage::RENDER_TARGET
-            | ResourceUsage::DEPTH_STENCIL
-            | ResourceUsage::STORAGE;
+        let usage =
+            ResourceUsage::RENDER_TARGET | ResourceUsage::DEPTH_STENCIL | ResourceUsage::STORAGE;
         assert_eq!(usage.iter().count(), 3);
         assert!(usage.contains(ResourceUsage::RENDER_TARGET));
         assert!(usage.contains(ResourceUsage::DEPTH_STENCIL));
@@ -233,9 +238,7 @@ mod tests {
     fn contains_accepts_a_set_and_tests_the_intersection() {
         let usage = ResourceUsage::COLOR_ATTACHMENT | ResourceUsage::SAMPLED;
         assert!(usage.contains(ResourceUsage::SAMPLED | ResourceUsage::COLOR_ATTACHMENT));
-        assert!(!usage.contains(
-            ResourceUsage::SAMPLED | ResourceUsage::DEPTH_STENCIL
-        ));
+        assert!(!usage.contains(ResourceUsage::SAMPLED | ResourceUsage::DEPTH_STENCIL));
     }
 
     #[test]
@@ -253,9 +256,8 @@ mod tests {
 
     #[test]
     fn iteration_is_stable_and_covers_each_bit_once() {
-        let usage = ResourceUsage::STORAGE
-            | ResourceUsage::SAMPLED
-            | ResourceUsage::COLOR_ATTACHMENT;
+        let usage =
+            ResourceUsage::STORAGE | ResourceUsage::SAMPLED | ResourceUsage::COLOR_ATTACHMENT;
         let first: Vec<_> = usage.iter().collect();
         let second: Vec<_> = usage.iter().collect();
         assert_eq!(first, second, "iteration must not depend on prior state");

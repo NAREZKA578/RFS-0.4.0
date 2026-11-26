@@ -26,7 +26,9 @@ use rfs_client::rhi::command::commands::Command;
 use rfs_client::rhi::command::{
     CommandBuffer, CommandBufferDesc, CommandEncoder, CommandPool, CommandPoolDesc,
 };
-use rfs_client::rhi::ui::{UiCommand, UiElement, UiElementData, UiElementType, UiInputEvent, UiRenderer, UiRendererConfig};
+use rfs_client::rhi::ui::{
+    UiCommand, UiElement, UiElementData, UiElementType, UiInputEvent, UiRenderer, UiRendererConfig,
+};
 use rfs_client::rhi::{
     ClearValue, Device, DeviceDesc, Features, Format, Framebuffer, FramebufferAttachment,
     FramebufferDesc, LoadOp, RhiConfig, Texture, TextureLayout, TextureUsage, TextureView,
@@ -46,12 +48,12 @@ const RECT_H: f32 = 90.0;
 /// a partial write.
 const RECT_COLOR: [f32; 4] = [0.76, 0.95, 0.13, 1.0];
 
-const GEOMETRY_SPIRV: &[u8] = include_bytes!("../assets/shaders/ui_geom.spv");
-const TEXTURE_SPIRV: &[u8] = include_bytes!("../assets/shaders/ui_tex.spv");
+const GEOMETRY_SPIRV: &[u8] = include_bytes!("../../../assets/shaders/ui_geom.spv");
+const TEXTURE_SPIRV: &[u8] = include_bytes!("../../../assets/shaders/ui_tex.spv");
 /// Full-colour image shader: samples the texture's RGBA and multiplies it by the
 /// vertex colour. `TEXTURE_SPIRV` is the glyph coverage shader and only reads the
 /// red channel, so it cannot show an image's colour.
-const IMAGE_SPIRV: &[u8] = include_bytes!("../assets/shaders/ui.spv");
+const IMAGE_SPIRV: &[u8] = include_bytes!("../../../assets/shaders/ui.spv");
 
 fn open_device() -> Arc<Device> {
     // Validation on, not `RhiConfig::default()`. The default is
@@ -73,7 +75,10 @@ fn open_device() -> Arc<Device> {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     )
@@ -125,7 +130,9 @@ fn build_target() -> UiTarget {
     ui.initialize_offscreen(format, EXTENT, EXTENT, GEOMETRY_SPIRV, Some(TEXTURE_SPIRV))
         .expect("ui initialize");
 
-    let render_pass = ui.render_pass().expect("the UI must expose its render pass");
+    let render_pass = ui
+        .render_pass()
+        .expect("the UI must expose its render pass");
     let framebuffer = device
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass,
@@ -150,7 +157,13 @@ fn build_target() -> UiTarget {
     }])
     .expect("submit commands");
 
-    UiTarget { device, ui, texture, view, framebuffer }
+    UiTarget {
+        device,
+        ui,
+        texture,
+        view,
+        framebuffer,
+    }
 }
 
 /// Records one UI frame and returns the recorded commands.
@@ -312,7 +325,8 @@ fn the_ui_rasterises_exactly_its_rectangle() {
 
     let validation_after = rhi::validation_error_count();
     assert_eq!(
-        validation_after, validation_before,
+        validation_after,
+        validation_before,
         "the validator reported {} error(s) for a submission that produced the right \
          pixels — correct output does not mean correct API use",
         validation_after - validation_before
@@ -374,7 +388,11 @@ fn the_ui_rasterises_exactly_its_rectangle() {
                     corner_radius: 0.0,
                 }])
                 .expect("queue UI commands");
-            let view = if image == 0 { &target.view } else { &second_view };
+            let view = if image == 0 {
+                &target.view
+            } else {
+                &second_view
+            };
             assert!(
                 target
                     .ui
@@ -563,9 +581,7 @@ fn a_registered_image_is_actually_sampled_and_drawn() {
     device.submit_recorded(encoder.commands()).expect("submit");
     device.wait_idle().expect("wait idle");
 
-    let bytes = device
-        .download_texture(&target, 0, 0)
-        .expect("readback");
+    let bytes = device.download_texture(&target, 0, 0).expect("readback");
     assert_eq!(
         bytes.len(),
         (EXTENT * EXTENT * 4) as usize,
@@ -650,7 +666,13 @@ fn build_empty_target() -> UiTarget {
             layers: 1,
         })
         .expect("framebuffer");
-    UiTarget { device, ui, texture, view, framebuffer }
+    UiTarget {
+        device,
+        ui,
+        texture,
+        view,
+        framebuffer,
+    }
 }
 
 /// Hovering an element flips the flag the renderer paints from.

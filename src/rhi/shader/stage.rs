@@ -2,7 +2,7 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use crate::types::ShaderStage;
+pub use crate::types::ShaderStage;
 
 /// Shader stage names
 pub const VERTEX_SHADER: ShaderStage = ShaderStage::VERTEX;
@@ -28,8 +28,14 @@ mod bug_126 {
     #[test]
     fn named_stage_consts_match_the_new_bits() {
         assert_eq!(GEOMETRY_SHADER, ShaderStage::GEOMETRY);
-        assert_eq!(TESSELLATION_CONTROL_SHADER, ShaderStage::TESSELLATION_CONTROL);
-        assert_eq!(TESSELLATION_EVALUATION_SHADER, ShaderStage::TESSELLATION_EVALUATION);
+        assert_eq!(
+            TESSELLATION_CONTROL_SHADER,
+            ShaderStage::TESSELLATION_CONTROL
+        );
+        assert_eq!(
+            TESSELLATION_EVALUATION_SHADER,
+            ShaderStage::TESSELLATION_EVALUATION
+        );
         assert_eq!(MESH_SHADER, ShaderStage::MESH);
         assert_eq!(TASK_SHADER, ShaderStage::TASK);
         assert_eq!(CALLABLE_SHADER, ShaderStage::CALLABLE);

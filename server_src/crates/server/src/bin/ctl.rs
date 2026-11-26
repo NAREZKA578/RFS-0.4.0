@@ -123,7 +123,9 @@ fn resolve_connection(args: &[String]) -> Result<Connection> {
                     .parent()
                     .map(|dir| dir.join(rfs_server::control::token::DEFAULT_TOKEN_FILE_NAME))
                     .unwrap_or_else(|| {
-                        std::path::PathBuf::from(rfs_server::control::token::DEFAULT_TOKEN_FILE_NAME)
+                        std::path::PathBuf::from(
+                            rfs_server::control::token::DEFAULT_TOKEN_FILE_NAME,
+                        )
                     }),
             }
         }
@@ -132,15 +134,29 @@ fn resolve_connection(args: &[String]) -> Result<Connection> {
         .with_context(|| format!("reading the control token from {}", token_path.display()))?;
     let token_file: TokenFile = serde_json::from_str(&token_text)
         .with_context(|| format!("parsing {}", token_path.display()))?;
-    Ok(Connection { port, token: token_file.token })
+    Ok(Connection {
+        port,
+        token: token_file.token,
+    })
 }
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Outbound {
-    Hello { hello: HelloBody },
-    Command { id: u64, cmd: String, #[serde(skip_serializing_if = "Option::is_none")] args: Option<Value> },
-    Watch { id: u64, cmd: String, args: Value },
+    Hello {
+        hello: HelloBody,
+    },
+    Command {
+        id: u64,
+        cmd: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        args: Option<Value>,
+    },
+    Watch {
+        id: u64,
+        cmd: String,
+        args: Value,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -177,7 +193,11 @@ fn print_answer(command: &str, answer: &Inbound) {
     if let Some(data) = &answer.data {
         match command {
             "status" => {
-                let num = |key: &str| data.get(key).map(pretty_number).unwrap_or_else(|| "-".to_string());
+                let num = |key: &str| {
+                    data.get(key)
+                        .map(pretty_number)
+                        .unwrap_or_else(|| "-".to_string())
+                };
                 println!(
                     "state={} match_state={} match={} addr={} tick={} tick_rate={} players={} ships={} uptime={}s connections={}",
                     data.get("state").and_then(Value::as_str).unwrap_or("-"),
@@ -193,7 +213,11 @@ fn print_answer(command: &str, answer: &Inbound) {
                 );
             }
             "perf" => {
-                let num = |key: &str| data.get(key).map(pretty_number).unwrap_or_else(|| "-".to_string());
+                let num = |key: &str| {
+                    data.get(key)
+                        .map(pretty_number)
+                        .unwrap_or_else(|| "-".to_string())
+                };
                 println!(
                     "perf tick={} sim_sync_avg_ms={} sim_sync_max_ms={} loop_avg_ms={} loop_max_ms={} budget_ms={} skipped={} window_rounds={} window_packets={} rounds_per_tick={} packets_per_round={} ws_mb={}",
                     num("ticks_ran"),
@@ -211,7 +235,11 @@ fn print_answer(command: &str, answer: &Inbound) {
                 );
             }
             "net" => {
-                let num = |key: &str| data.get(key).map(pretty_number).unwrap_or_else(|| "-".to_string());
+                let num = |key: &str| {
+                    data.get(key)
+                        .map(pretty_number)
+                        .unwrap_or_else(|| "-".to_string())
+                };
                 println!(
                     "net sent_bps={} received_bps={} sent_packets={} received_packets={} rounds={} first_fulls={} dropped_events={} dropped_outbox={} session_rejects={} pending_challenges={}",
                     num("sent_bps"),
@@ -227,16 +255,25 @@ fn print_answer(command: &str, answer: &Inbound) {
                 );
             }
             "players" => {
-                println!("players count={}", data.get("count").and_then(Value::as_u64).unwrap_or(0));
+                println!(
+                    "players count={}",
+                    data.get("count").and_then(Value::as_u64).unwrap_or(0)
+                );
                 if let Some(list) = data.get("players").and_then(Value::as_array) {
                     for player in list {
                         println!(
                             "  player id={} name={} addr={} ship={} ping={}ms age={}s",
-                            player.get("connection_id").and_then(Value::as_u64).unwrap_or(0),
+                            player
+                                .get("connection_id")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
                             player.get("name").and_then(Value::as_str).unwrap_or("-"),
                             player.get("addr").and_then(Value::as_str).unwrap_or("-"),
                             player.get("ship_id").and_then(Value::as_u64).unwrap_or(0),
-                            player.get("ping_ms").map(pretty_number).unwrap_or_else(|| "-".to_string()),
+                            player
+                                .get("ping_ms")
+                                .map(pretty_number)
+                                .unwrap_or_else(|| "-".to_string()),
                             player.get("age_s").and_then(Value::as_u64).unwrap_or(0),
                         );
                     }
@@ -260,7 +297,9 @@ fn print_answer(command: &str, answer: &Inbound) {
             "say" => {
                 println!(
                     "say queued bytes={}",
-                    data.get("bytes").map(pretty_number).unwrap_or_else(|| "-".to_string())
+                    data.get("bytes")
+                        .map(pretty_number)
+                        .unwrap_or_else(|| "-".to_string())
                 );
             }
             "kick" | "stop" => {
@@ -275,12 +314,18 @@ fn print_answer(command: &str, answer: &Inbound) {
             "reload" => {
                 println!(
                     "reload applied={} restart_required={} rejected={}",
-                    data.get("applied").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                    data.get("applied")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0),
                     data.get("restart_required")
                         .and_then(Value::as_array)
                         .map(|a| a.len())
                         .unwrap_or(0),
-                    data.get("rejected").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0),
+                    data.get("rejected")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0),
                 );
                 let fields = |key: &str| {
                     data.get(key)
@@ -319,8 +364,14 @@ fn print_answer(command: &str, answer: &Inbound) {
                         println!(
                             "  {} banned_by={} at {}: {}",
                             entry.get("target").and_then(Value::as_str).unwrap_or("-"),
-                            entry.get("banned_by").and_then(Value::as_str).unwrap_or("-"),
-                            entry.get("banned_at").and_then(Value::as_str).unwrap_or("-"),
+                            entry
+                                .get("banned_by")
+                                .and_then(Value::as_str)
+                                .unwrap_or("-"),
+                            entry
+                                .get("banned_at")
+                                .and_then(Value::as_str)
+                                .unwrap_or("-"),
                             entry.get("reason").and_then(Value::as_str).unwrap_or(""),
                         );
                     }
@@ -352,7 +403,10 @@ fn print_answer(command: &str, answer: &Inbound) {
             _ => println!("{}", serde_json::to_string(data).unwrap_or_default()),
         }
     } else {
-        println!("{}", serde_json::to_string(&data_or_error(answer)).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string(&data_or_error(answer)).unwrap_or_default()
+        );
     }
 }
 
@@ -383,8 +437,16 @@ async fn one_round(
     id: u64,
 ) -> Result<Inbound> {
     let outgoing = match command {
-        "watch" => Outbound::Watch { id, cmd: "watch".into(), args: json!({}) },
-        _ => Outbound::Command { id, cmd: command.to_string(), args },
+        "watch" => Outbound::Watch {
+            id,
+            cmd: "watch".into(),
+            args: json!({}),
+        },
+        _ => Outbound::Command {
+            id,
+            cmd: command.to_string(),
+            args,
+        },
     };
     let line = serde_json::to_string(&outgoing).context("serializing the command")?;
     writer
@@ -439,9 +501,12 @@ fn build_command_args(command: &str, positional: &[String]) -> Result<Option<Val
             if positional.is_empty() {
                 bail!("kick needs the connection id first — {}", usage());
             }
-            let player: u32 = positional[0]
-                .parse()
-                .map_err(|_| anyhow::anyhow!("kick's first positional must be the connection id (a number) — {}", usage()))?;
+            let player: u32 = positional[0].parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "kick's first positional must be the connection id (a number) — {}",
+                    usage()
+                )
+            })?;
             let reason = positional[1..].join(" ");
             Ok(Some(json!({ "player": player, "reason": reason })))
         }
@@ -449,7 +514,10 @@ fn build_command_args(command: &str, positional: &[String]) -> Result<Option<Val
             None => Ok(None),
             Some(raw) => {
                 let delay_s: u64 = raw.parse().map_err(|_| {
-                    anyhow::anyhow!("stop's positional must be the delay in seconds (a number) — {}", usage())
+                    anyhow::anyhow!(
+                        "stop's positional must be the delay in seconds (a number) — {}",
+                        usage()
+                    )
                 })?;
                 Ok(Some(json!({ "delay_s": delay_s })))
             }
@@ -458,7 +526,10 @@ fn build_command_args(command: &str, positional: &[String]) -> Result<Option<Val
             None => Ok(None),
             Some(raw) => {
                 let tail: u64 = raw.parse().map_err(|_| {
-                    anyhow::anyhow!("audit's positional must be the tail length (a number) — {}", usage())
+                    anyhow::anyhow!(
+                        "audit's positional must be the tail length (a number) — {}",
+                        usage()
+                    )
                 })?;
                 Ok(Some(json!({ "tail": tail })))
             }
@@ -482,7 +553,10 @@ fn build_command_args(command: &str, positional: &[String]) -> Result<Option<Val
             None => Ok(None),
             Some(raw) => {
                 let tail: u64 = raw.parse().map_err(|_| {
-                    anyhow::anyhow!("banlist's positional must be the tail length (a number) — {}", usage())
+                    anyhow::anyhow!(
+                        "banlist's positional must be the tail length (a number) — {}",
+                        usage()
+                    )
                 })?;
                 Ok(Some(json!({ "tail": tail })))
             }
@@ -532,19 +606,31 @@ async fn main() -> Result<()> {
     let command = command.0.as_str();
     // The stage-2 writes say what they are about on the same line; the
     // reads stay flag-driven (stage 1 shaped them that way).
-    if !matches!(command, "status" | "perf" | "net" | "players" | "config" | "log" | "watch" | "banlist") {
+    if !matches!(
+        command,
+        "status" | "perf" | "net" | "players" | "config" | "log" | "watch" | "banlist"
+    ) {
         if arg_value(&args, "--interval").is_some() {
-            bail!("`{command}` says something once; --interval is for the polling reads — {}", usage());
+            bail!(
+                "`{command}` says something once; --interval is for the polling reads — {}",
+                usage()
+            );
         }
         if has_flag(&args, "--follow") {
-            bail!("`{command}` says something once; --follow is for the log feed — {}", usage());
+            bail!(
+                "`{command}` says something once; --follow is for the log feed — {}",
+                usage()
+            );
         }
         let positional = positional_after_command(&args, command_index);
         let command_args = build_command_args(command, &positional)?;
         let connection = resolve_connection(&args)?;
         let answer = ask_once(&connection, command, command_args).await?;
         if let Some(error) = &answer.error {
-            let code = error.get("code").and_then(Value::as_str).unwrap_or("internal");
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("internal");
             let text = error.get("text").and_then(Value::as_str).unwrap_or("");
             bail!("{code}: {text}");
         }
@@ -556,7 +642,10 @@ async fn main() -> Result<()> {
         // plain single-shot: connect, ask, print, go
         let answer = ask_once(&connection, command, None).await?;
         if let Some(error) = &answer.error {
-            let code = error.get("code").and_then(Value::as_str).unwrap_or("internal");
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("internal");
             let text = error.get("text").and_then(Value::as_str).unwrap_or("");
             bail!("{code}: {text}");
         }
@@ -574,11 +663,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn ask_once(
-    connection: &Connection,
-    command: &str,
-    args: Option<Value>,
-) -> Result<Inbound> {
+async fn ask_once(connection: &Connection, command: &str, args: Option<Value>) -> Result<Inbound> {
     let stream = TcpStream::connect(("127.0.0.1", connection.port))
         .await
         .with_context(|| format!("connecting to 127.0.0.1:{}", connection.port))?;
@@ -596,7 +681,10 @@ async fn hello(
     token: &str,
 ) -> Result<u32> {
     let greeting = serde_json::to_string(&Outbound::Hello {
-        hello: HelloBody { token: token.to_string(), proto: 1 },
+        hello: HelloBody {
+            token: token.to_string(),
+            proto: 1,
+        },
     })
     .context("serializing the hello")?;
     writer
@@ -604,18 +692,25 @@ async fn hello(
         .await
         .context("writing the hello")?;
     let mut incoming = String::new();
-    reader.read_line(&mut incoming).await.context("reading the hello ack")?;
+    reader
+        .read_line(&mut incoming)
+        .await
+        .context("reading the hello ack")?;
     let ack: Inbound =
         serde_json::from_str(incoming.trim_end()).context("parsing the hello ack")?;
     if let Some(error) = &ack.error {
-        let code = error.get("code").and_then(Value::as_str).unwrap_or("internal");
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("internal");
         let text = error.get("text").and_then(Value::as_str).unwrap_or("");
         bail!("{code}: {text}");
     }
     if ack.hello.as_deref() != Some("ok") {
         bail!("the door did not answer the hello with ok");
     }
-    ack.control_proto.context("the ack carries no control_proto")
+    ack.control_proto
+        .context("the ack carries no control_proto")
 }
 
 async fn poll_repeatedly(connection: &Connection, command: &str, ms: u64) -> Result<()> {
@@ -629,7 +724,10 @@ async fn poll_repeatedly(connection: &Connection, command: &str, ms: u64) -> Res
     loop {
         let answer = one_round(&mut reader, &mut writer, command, None, id).await?;
         if let Some(error) = &answer.error {
-            let code = error.get("code").and_then(Value::as_str).unwrap_or("internal");
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("internal");
             let text = error.get("text").and_then(Value::as_str).unwrap_or("");
             eprintln!("{code}: {text}");
         } else {
@@ -649,7 +747,10 @@ async fn follow_log(connection: &Connection) -> Result<()> {
     hello(&mut reader, &mut writer, &connection.token).await?;
     let snapshot = ask_following(&mut reader, &mut writer, 1).await?;
     if let Some(error) = &snapshot.error {
-        let code = error.get("code").and_then(Value::as_str).unwrap_or("internal");
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("internal");
         let text = error.get("text").and_then(Value::as_str).unwrap_or("");
         bail!("{code}: {text}");
     }
@@ -676,15 +777,24 @@ async fn follow_log(connection: &Connection) -> Result<()> {
         .await
         .context("writing watch")?;
     let mut incoming = String::new();
-    reader.read_line(&mut incoming).await.context("reading the watch ack")?;
+    reader
+        .read_line(&mut incoming)
+        .await
+        .context("reading the watch ack")?;
     let ack: Inbound =
         serde_json::from_str(incoming.trim_end()).context("parsing the watch ack")?;
     if ack.ok != Some(true) {
-        bail!("watch was refused: {}", serde_json::to_string(&ack.error).unwrap_or_default());
+        bail!(
+            "watch was refused: {}",
+            serde_json::to_string(&ack.error).unwrap_or_default()
+        );
     }
     loop {
         incoming.clear();
-        let read = reader.read_line(&mut incoming).await.context("reading an event")?;
+        let read = reader
+            .read_line(&mut incoming)
+            .await
+            .context("reading an event")?;
         if read == 0 {
             bail!("the door closed the feed");
         }

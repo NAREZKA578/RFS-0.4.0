@@ -11,6 +11,14 @@ mod common;
 use std::sync::Arc;
 
 use glam::Vec3;
+use rfs_client::render::graph::node::RenderPassNode;
+use rfs_client::render::meshes::Mesh;
+use rfs_client::render::meshes::Vertex;
+use rfs_client::render::passes::geometry::{
+    build_uniforms, vertex_input_state, GeometryItem, GeometryPass, GeometryPassState, SharedState,
+};
+use rfs_client::render::scene::Scene;
+use rfs_client::render::RenderContext;
 use rhi::backend::create_backend;
 use rhi::command::commands::Command;
 use rhi::core::device::DeviceDesc;
@@ -22,18 +30,9 @@ use rhi::{
     PipelineShaderStage, RasterizerState, RenderPassDesc, SampleCount, ShaderFormat,
     ShaderModuleDesc, ShaderStage, StoreOp, SubpassDescription, TextureLayout, TextureUsage,
 };
-use rfs_client::render::graph::node::RenderPassNode;
-use rfs_client::render::meshes::Mesh;
-use rfs_client::render::passes::geometry::{
-    build_uniforms, vertex_input_state, GeometryItem, GeometryPass, GeometryPassState, SharedState,
-};
-use rfs_client::render::scene::Scene;
-use rfs_client::render::meshes::Vertex;
-use rfs_client::render::RenderContext;
 
 const EXTENT: u32 = 128;
-const GEOMETRY_SHADER: &[u8] =
-    include_bytes!("../assets/shaders/geometry.spv");
+const GEOMETRY_SHADER: &[u8] = include_bytes!("../../../assets/shaders/geometry.spv");
 
 fn all_channels() -> ColorComponentFlags {
     ColorComponentFlags::R
@@ -79,17 +78,21 @@ fn the_scene_produces_the_items_to_draw() {
 
     // Two entities, a long way apart, with their own transforms.
     let mut entity_a = rfs_client::render::scene::Entity::new("hull");
-    entity_a.add_component(rfs_client::render::scene::Transform::with_position(Vec3::new(
-        -10.0, 0.0, 0.0,
+    entity_a.add_component(rfs_client::render::scene::Transform::with_position(
+        Vec3::new(-10.0, 0.0, 0.0),
+    ));
+    entity_a.add_component(rfs_client::render::scene::MeshComponent::new(Arc::new(
+        mesh_a,
     )));
-    entity_a.add_component(rfs_client::render::scene::MeshComponent::new(Arc::new(mesh_a)));
     scene.add_entity(entity_a);
 
     let mut entity_b = rfs_client::render::scene::Entity::new("tower");
-    entity_b.add_component(rfs_client::render::scene::Transform::with_position(Vec3::new(
-        10.0, 0.0, 0.0,
+    entity_b.add_component(rfs_client::render::scene::Transform::with_position(
+        Vec3::new(10.0, 0.0, 0.0),
+    ));
+    entity_b.add_component(rfs_client::render::scene::MeshComponent::new(Arc::new(
+        mesh_b,
     )));
-    entity_b.add_component(rfs_client::render::scene::MeshComponent::new(Arc::new(mesh_b)));
     scene.add_entity(entity_b);
 
     // And one that cannot be drawn: a mesh whose GPU buffers were never made.
@@ -118,11 +121,19 @@ fn the_scene_produces_the_items_to_draw() {
     let expected_a = Vec3::new(-10.0, 0.0, 0.0);
     let expected_b = Vec3::new(10.0, 0.0, 0.0);
     assert!(
-        built.items[0].model.w_axis.truncate().abs_diff_eq(expected_a, 1e-4),
+        built.items[0]
+            .model
+            .w_axis
+            .truncate()
+            .abs_diff_eq(expected_a, 1e-4),
         "the first item's model matrix does not carry its entity's position"
     );
     assert!(
-        built.items[1].model.w_axis.truncate().abs_diff_eq(expected_b, 1e-4),
+        built.items[1]
+            .model
+            .w_axis
+            .truncate()
+            .abs_diff_eq(expected_b, 1e-4),
         "the second item's model matrix does not carry its entity's position"
     );
     assert_ne!(
@@ -171,15 +182,23 @@ fn the_items_model_matrix_follows_the_scene() {
     mesh.create_buffers(&device).expect("mesh buffers");
 
     let mut entity = rfs_client::render::scene::Entity::new("hull");
-    entity.add_component(rfs_client::render::scene::Transform::with_position(Vec3::ZERO));
-    entity.add_component(rfs_client::render::scene::MeshComponent::new(Arc::new(mesh)));
+    entity.add_component(rfs_client::render::scene::Transform::with_position(
+        Vec3::ZERO,
+    ));
+    entity.add_component(rfs_client::render::scene::MeshComponent::new(Arc::new(
+        mesh,
+    )));
     let entity_id = scene.add_entity(entity);
 
     let built = GeometryPass::items_for_scene(&scene);
     assert_eq!(built.items.len(), 1);
     assert_eq!(built.items[0].entity_id, Some(entity_id));
     assert!(
-        built.items[0].model.w_axis.truncate().abs_diff_eq(Vec3::ZERO, 1e-4),
+        built.items[0]
+            .model
+            .w_axis
+            .truncate()
+            .abs_diff_eq(Vec3::ZERO, 1e-4),
         "the item starts at the origin"
     );
 
@@ -212,7 +231,11 @@ fn the_items_model_matrix_follows_the_scene() {
     assert_eq!(GeometryPass::update_models(&shared, &scene), 1);
     let state = shared.lock().expect("state lock");
     assert!(
-        state.items[0].model.w_axis.truncate().abs_diff_eq(moved, 1e-4),
+        state.items[0]
+            .model
+            .w_axis
+            .truncate()
+            .abs_diff_eq(moved, 1e-4),
         "the item's model matrix must follow the entity's transform"
     );
 }
@@ -283,7 +306,10 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
         backend
             .create_device(
                 &devices[0],
-                &DeviceDesc { features: Features::default(), ..Default::default() },
+                &DeviceDesc {
+                    features: Features::default(),
+                    ..Default::default()
+                },
             )
             .expect("create device"),
     );
@@ -331,7 +357,11 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
     let framebuffer = device
         .create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
-            attachments: vec![FramebufferAttachment { texture_view: view, layer: 0, mip_level: 0 }],
+            attachments: vec![FramebufferAttachment {
+                texture_view: view,
+                layer: 0,
+                mip_level: 0,
+            }],
             width: EXTENT,
             height: EXTENT,
             layers: 1,
@@ -340,10 +370,10 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
 
     // The cube, uploaded for real.
     let mut mesh = Mesh::cube("cube", 1.0);
-    mesh
-        .create_buffers(&device)
-        .expect("creating the cube's GPU buffers must succeed; the next line \
-                 unwraps a vertex buffer that only exists if it did");
+    mesh.create_buffers(&device).expect(
+        "creating the cube's GPU buffers must succeed; the next line \
+                 unwraps a vertex buffer that only exists if it did",
+    );
     let vertex_buffer = mesh.vertex_buffer().cloned().expect("vertex buffer");
     let index_buffer = mesh.index_buffer().cloned().expect("index buffer");
     assert!(vertex_buffer.has_gpu_backing() && index_buffer.has_gpu_backing());
@@ -363,7 +393,10 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
             name: Some("geometry".into()),
         })
         .expect("the geometry module must be created");
-    assert!(module.has_gpu_backing(), "the geometry shader must load on the GPU");
+    assert!(
+        module.has_gpu_backing(),
+        "the geometry shader must load on the GPU"
+    );
 
     let mut desc = GraphicsPipelineDesc {
         shader_stages: vec![
@@ -445,6 +478,15 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
         // is only tracked for the renderer's own acquired images, and this
         // framebuffer is built here and outlives any generation counter.
         framebuffer_generation: None,
+        draw_order: Vec::new(),
+        offscreen_color_target: None,
+        offscreen_depth_target: None,
+        offscreen_color_view: None,
+        offscreen_depth_view: None,
+        cluster_lights_buffer: None,
+        cluster_indices_buffer: None,
+        cluster_counts_buffer: None,
+        cluster_config: rfs_client::render::passes::cluster::ClusterConfig::default(),
     });
 
     // Give the pass a real MVP so the uniform upload is exercised too.
@@ -492,15 +534,36 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
     // The specific commands a frame needs, so a future refactor cannot quietly
     // drop one and still pass.
     let has = |variant: fn(&Command) -> bool| recorded.iter().any(variant);
-    assert!(has(|c| matches!(c, Command::BeginRenderPass(_))), "no BeginRenderPass");
-    assert!(has(|c| matches!(c, Command::BindGraphicsPipeline(_))), "no pipeline bind");
-    assert!(has(|c| matches!(c, Command::BindDescriptorSets { .. })), "no descriptor sets");
-    assert!(has(|c| matches!(c, Command::BindVertexBuffers { .. })), "no vertex buffers");
-    assert!(has(|c| matches!(c, Command::BindIndexBuffer { .. })), "no index buffer");
+    assert!(
+        has(|c| matches!(c, Command::BeginRenderPass(_))),
+        "no BeginRenderPass"
+    );
+    assert!(
+        has(|c| matches!(c, Command::BindGraphicsPipeline(_))),
+        "no pipeline bind"
+    );
+    assert!(
+        has(|c| matches!(c, Command::BindDescriptorSets { .. })),
+        "no descriptor sets"
+    );
+    assert!(
+        has(|c| matches!(c, Command::BindVertexBuffers { .. })),
+        "no vertex buffers"
+    );
+    assert!(
+        has(|c| matches!(c, Command::BindIndexBuffer { .. })),
+        "no index buffer"
+    );
     assert!(has(|c| matches!(c, Command::SetViewport(_))), "no viewport");
     assert!(has(|c| matches!(c, Command::SetScissor(_))), "no scissor");
-    assert!(has(|c| matches!(c, Command::DrawIndexed { .. })), "no indexed draw");
-    assert!(has(|c| matches!(c, Command::EndRenderPass)), "no EndRenderPass");
+    assert!(
+        has(|c| matches!(c, Command::DrawIndexed { .. })),
+        "no indexed draw"
+    );
+    assert!(
+        has(|c| matches!(c, Command::EndRenderPass)),
+        "no EndRenderPass"
+    );
 
     // The draw must reference the real index count, not zero: a zero-length
     // draw records perfectly and shows nothing.
