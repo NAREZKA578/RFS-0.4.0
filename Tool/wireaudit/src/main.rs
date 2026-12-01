@@ -184,7 +184,7 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
 ///
 /// Deliberately not a parser. The shapes it looks for are the ones this codebase
 /// uses, and anything it misses shows up as an item that is simply not reported
-/// - a false negative that costs nothing, unlike a false positive that sends
+/// — a false negative that costs nothing, unlike a false positive that sends
 /// someone to read a wired function.
 fn collect_items(files: &[PathBuf], texts: &[String]) -> Vec<Item> {
     let mut items = Vec::new();
@@ -238,11 +238,9 @@ fn collect_items(files: &[PathBuf], texts: &[String]) -> Vec<Item> {
                 Some(("mod", rest))
             } else if let Some(rest) = vis_rest.strip_prefix("type ") {
                 Some(("type", rest))
-            } else if let Some(rest) = vis_rest.strip_prefix("use ") {
-                // `pub use` re-exports: report the path head token best-effort.
-                Some(("use", rest))
             } else {
-                None
+                // `pub use` re-exports: report the path head token best-effort.
+                vis_rest.strip_prefix("use ").map(|rest| ("use", rest))
             };
 
             let Some((kind, rest)) = kind else { continue };

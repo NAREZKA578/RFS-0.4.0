@@ -324,7 +324,7 @@ fn the_composite_blends_the_particles_over_a_preserved_frame() {
     context.resolution = Extent2D::new(EXTENT, EXTENT);
     let mut scene = Scene::new("composite");
 
-    graph.initialize(&device, &mut context, &mut scene);
+    graph.initialize(&device, &context, &mut scene);
 
     // The composite is pinned to the background: without a presentation the
     // acquired-image path has no view to take, and the test needs the target
@@ -629,7 +629,7 @@ fn the_composite_composites_nothing_when_nothing_is_live() {
         "particles_composite",
         Box::new(composite),
     ));
-    graph.initialize(&device, &mut context, &mut scene);
+    graph.initialize(&device, &context, &mut scene);
 
     // Frame 1: the particles draw into their own image; the composite has no
     // pinned target and the headless context has no presentation views, so it

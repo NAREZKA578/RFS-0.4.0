@@ -183,9 +183,10 @@ impl UIPass {
         width: u32,
         height: u32,
     ) {
-        let needs_build = self.ui.as_ref().map_or(true, |ui| {
-            !ui.is_initialized() || self.built_for != Some((width, height))
-        });
+        let needs_build = self
+            .ui
+            .as_ref()
+            .is_none_or(|ui| !ui.is_initialized() || self.built_for != Some((width, height)));
 
         if !needs_build {
             return;
@@ -418,7 +419,7 @@ impl RenderPass for UIPass {
                 // disagree — the three things that could make a correct draw
                 // invisible after a while.
                 self.frames += 1;
-                if self.frames % 120 == 0 {
+                if self.frames.is_multiple_of(120) {
                     eprintln!(
                         "[ui:hb] frame {} images={} image_index={} draw_calls={} skipped={}",
                         self.frames,

@@ -1,14 +1,15 @@
-// Integration tests for the D3D11 resource layer.
-//
-// These tests require a real D3D11 driver and create actual GPU buffers,
-// textures, views and samplers through `D3D11Backend`.
-//
-// D3D11 has no message-based validator the RHI can count (the Vulkan
-// `validation_error_count` accessor has no DX equivalent here), so the proof in
-// these tests is bytes and counts, not the absence of warnings: every claim is
-// backed by a runtime readback against data the test wrote itself, or by a
-// tracked-object count taken while the device is alive. The backend's debug
-// layer is not what makes these pass.
+#![allow(clippy::chunks_exact_to_as_chunks)] // byte-buffer tests keep the explicit stride
+                                             // Integration tests for the D3D11 resource layer.
+                                             //
+                                             // These tests require a real D3D11 driver and create actual GPU buffers,
+                                             // textures, views and samplers through `D3D11Backend`.
+                                             //
+                                             // D3D11 has no message-based validator the RHI can count (the Vulkan
+                                             // `validation_error_count` accessor has no DX equivalent here), so the proof in
+                                             // these tests is bytes and counts, not the absence of warnings: every claim is
+                                             // backed by a runtime readback against data the test wrote itself, or by a
+                                             // tracked-object count taken while the device is alive. The backend's debug
+                                             // layer is not what makes these pass.
 
 use rhi::backend::d3d11::compile::compile_hlsl;
 use rhi::backend::d3d11::D3D11Backend;

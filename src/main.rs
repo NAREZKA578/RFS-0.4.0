@@ -19,12 +19,15 @@
 //!                scene; the showcase ship stands down until the link ends)
 //! ```
 //!
-//! The menu's Play starts a `NetBridge` (its own "rfs-net" thread; the loop
-//! never awaits) and the connecting panel; a Connected event turns the
-//! panel into the game, a failure or a lost link reads on the panel, and
-//! Back or Quit to Menu stops the link. The server address comes from
+//! The menu's Play opens the server browser (rows come from `RFS_SERVER`);
+//! Join starts a `NetBridge` (its own "rfs-net" thread; the loop never
+//! awaits) and the full-screen loading takeover. A Connected event moves the
+//! progress bar; the first snapshot turns the takeover into the game. A
+//! failure or a lost link opens the failure dialog, whose return goes back to
+//! the browser, and Cancel stops the attempt. The server address comes from
 //! `RFS_SERVER` (default 127.0.0.1:7777), the player name from `RFS_PLAYER`,
-//! an optional token from `RFS_TOKEN`.
+//! an optional token from `RFS_TOKEN`; `RFS_SERVER_NAME`, `RFS_MAP`,
+//! `RFS_GAMEMODE` and the player-count/ping variables fill the browser row.
 //!
 //! Input: the main menu is up first. Up/Down (or the pointer) select, Enter
 //! activates, Escape backs out; in play the pointer is captured and hidden so
@@ -64,9 +67,9 @@ use rfs_client::render::passes::{
     PostProcessBloomPass, PresentSceneColorPass, ShadowPass, TransparentPass, WaterPass,
 };
 use rfs_client::render::scene::components::MaterialComponent;
-use rfs_client::render::ui::{MenuCommand, MenuInput, MenuScreen, Screen, UiModel};
+use rfs_client::render::ui::{MenuCommand, MenuInput, MenuScreen, Screen, ServerEntry, UiModel};
 use rfs_client::render::{CameraController, Renderer};
-use rhi::{RhiConfig, RhiError, RhiResult};
+use rhi::{validation_error_count, validation_layer_active, RhiConfig, RhiError, RhiResult};
 use winit::keyboard::{Key, NamedKey};
 use winit::raw_window_handle::HasWindowHandle;
 
@@ -162,6 +165,45 @@ fn start_net_bridge(address: &str) -> Result<NetBridge, String> {
     NetBridge::start(config)
 }
 
+/// Build the browser's server list from the environment.
+///
+/// There is no master-server query in this project: the client has exactly
+/// the server it was told about. The display fields are optional and fall
+/// back to the project's own names, so `RFS_SERVER` alone still produces a
+/// complete, honest row.
+fn configured_servers() -> Vec<ServerEntry> {
+    let address = std::env::var("RFS_SERVER").unwrap_or_else(|_| DEFAULT_SERVER_ADDR.to_string());
+    let mut entry = ServerEntry::new(&address);
+    if let Ok(name) = std::env::var("RFS_SERVER_NAME") {
+        if !name.trim().is_empty() {
+            entry = entry.with_name(name.trim());
+        }
+    }
+    if let Ok(map) = std::env::var("RFS_MAP") {
+        if !map.trim().is_empty() {
+            entry = entry.with_map(map.trim());
+        }
+    }
+    if let Ok(mode) = std::env::var("RFS_GAMEMODE") {
+        if !mode.trim().is_empty() {
+            entry = entry.with_mode(mode.trim());
+        }
+    }
+    let players = std::env::var("RFS_SERVER_PLAYERS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let max_players = std::env::var("RFS_SERVER_MAX_PLAYERS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(64);
+    let ping = std::env::var("RFS_SERVER_PING")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    entry = entry.with_players(players, max_players).with_ping(ping);
+    vec![entry]
+}
+
 /// Apply the effects that live outside the menu state machine. Returns
 /// whether the application should quit.
 fn apply_menu_command(
@@ -181,14 +223,31 @@ fn apply_menu_command(
             false
         }
         MenuCommand::Quit => true,
+        MenuCommand::RefreshServers => {
+            menu_screen.set_servers(configured_servers());
+            println!(
+                "[main] server browser refreshed: {} server(s)",
+                menu_screen.servers().len()
+            );
+            false
+        }
         MenuCommand::StartGame => {
-            // The screen is already on the loading screen (the state
-            // machine moved before returning the command). The bridge owns
-            // its net thread; the frame loop polls its events. The big
-            // line names the target before the first frame of the attempt.
-            let address =
-                std::env::var("RFS_SERVER").unwrap_or_else(|_| DEFAULT_SERVER_ADDR.to_string());
-            menu_screen.set_loading_name(&address);
+            // The screen is already on the loading screen (the state machine
+            // moved before returning the command). The selected browser row
+            // is the destination; without one, fall back to `RFS_SERVER` so
+            // a diagnostic path still reaches the local server.
+            let selected = menu_screen.selected_server().cloned();
+            let address = selected
+                .as_ref()
+                .map(|server| server.address.clone())
+                .unwrap_or_else(|| {
+                    std::env::var("RFS_SERVER").unwrap_or_else(|_| DEFAULT_SERVER_ADDR.to_string())
+                });
+            if let Some(server) = selected.as_ref() {
+                menu_screen.set_loading_details(&server.map, &server.mode, &server.name);
+            } else {
+                menu_screen.set_loading_name(&address);
+            }
             match start_net_bridge(&address) {
                 Ok(bridge) => {
                     menu_screen.set_progress(0.10);
@@ -196,10 +255,9 @@ fn apply_menu_command(
                     *net = Some(bridge);
                 }
                 Err(e) => {
-                    // The loading screen stays up with Cancel; the reason
-                    // sits in the status line instead of only in the
-                    // console.
-                    menu_screen.set_status_line(&format!("Cannot start: {e}"));
+                    // The failure dialog keeps the reason on screen and one
+                    // way back to the browser.
+                    menu_screen.connect_failed(&format!("Cannot start: {e}"));
                     eprintln!("[main] {e}");
                 }
             }
@@ -484,6 +542,9 @@ fn run() -> RhiResult<()> {
     let window = winit::window::WindowBuilder::new()
         .with_title(TITLE)
         .with_inner_size(winit::dpi::LogicalSize::new(1280, 720))
+        // The menu layouts are built for at least this much: below it the
+        // browser's details panel and the pause nav would run past the edge.
+        .with_min_inner_size(winit::dpi::LogicalSize::new(960, 640))
         .build(&event_loop)
         .map_err(|e| RhiError::BackendError(format!("window: {e}")))?;
 
@@ -524,6 +585,14 @@ fn run() -> RhiResult<()> {
             ..RhiConfig::default()
         },
     )?;
+    // The loader log only says the layer was inserted; the request becomes a
+    // fact after the instance exists. A zero error count means nothing without
+    // this line, so print both before any frame is trusted.
+    println!(
+        "[main] Vulkan validation: requested=true active={} errors={}",
+        validation_layer_active(),
+        validation_error_count()
+    );
     let size = window.inner_size();
     renderer.attach_presentation(hinstance, hwnd, size.width.max(1), size.height.max(1))?;
 
@@ -583,6 +652,7 @@ fn run() -> RhiResult<()> {
     // to start at the same value or the first Settings visit would jump the
     // water.
     let mut menu_screen = MenuScreen::new();
+    menu_screen.set_servers(configured_servers());
     if let Some(ocean) = rig.ocean.as_mut() {
         ocean
             .ocean_mut()
@@ -817,10 +887,10 @@ fn run() -> RhiResult<()> {
     let dump_presented_path = std::env::var("RFS_DUMP_PRESENTED").ok();
     let dump_frame = env_u32("RFS_DUMP_FRAME").unwrap_or_else(|| frame_limit.unwrap_or(1));
     if let Some(path) = &dump_scene_color_path {
-        println!("[main] dump scene_color to {path} at frame {dump_frame}");
+        println!("[main] scene_color dump scheduled for frame {dump_frame} -> {path}");
     }
     if let Some(path) = &dump_presented_path {
-        println!("[main] dump presented to {path} at frame {dump_frame}");
+        println!("[main] presented dump scheduled for frame {dump_frame} -> {path}");
     }
     // Diagnostics hook for scripted captures: ignore camera input so a
     // screenshot always shows the start pose, whatever keys the desktop is
@@ -864,6 +934,12 @@ fn run() -> RhiResult<()> {
     let mut baseline_objects: Option<usize> = None;
     let mut left_dragging = false;
     let mut last_cursor: Option<(f64, f64)> = None;
+    // Where the cursor last was, tracked on every `CursorMoved` — including
+    // play, where the pointer is captured and the position is only used for
+    // menus. Menu clicks read this and not `last_cursor`: pause clears that
+    // one, so a click landing before the first move after pause would have
+    // been dropped.
+    let mut cursor_pos: Option<(f64, f64)> = None;
     // FPS-style look: while playing, the pointer is confined to the window and
     // hidden, and raw mouse motion turns the camera. There is no re-centring:
     // cursor-position feedback was what made the view jerk. Left-drag remains
@@ -879,10 +955,6 @@ fn run() -> RhiResult<()> {
     // Bug №783: the forward value last put on the wire, so a change is visible
     // where the packet is built. Sentinel until the first packet.
     let mut last_sent_forward: f32 = -999.0;
-    // The shader clock. It advances with the same clamped `dt` as the waves,
-    // so the ripple pattern and the mesh never disagree about how much time
-    // has passed.
-    let mut water_time = 0.0f32;
     // The server world's takeover state: whether a snapshot has been applied
     // to the scene (the picture is the server's world now) and whether the
     // anchor teleport has run. The takeover reverses itself when the link
@@ -979,11 +1051,13 @@ fn run() -> RhiResult<()> {
                             }
                         } else if pressed {
                             // `MouseInput` carries no position on this winit
-                            // version. A click can only land on a button after
-                            // a move put the cursor there, so the last move is
-                            // the click's position.
+                            // version, so the click uses the cursor's last
+                            // known place. That is `cursor_pos`, updated by
+                            // every move: `last_cursor` is cleared whenever
+                            // play starts or pauses, and a click without a
+                            // move in between has no other witness.
                             let point =
-                                last_cursor.map(|(x, y)| Vec2::new(x as f32, y as f32));
+                                cursor_pos.map(|(x, y)| Vec2::new(x as f32, y as f32));
                             if let Some(point) = point {
                                 if let Some(command) =
                                     menu_screen.handle(MenuInput::PointerPressed(point))
@@ -1001,6 +1075,7 @@ fn run() -> RhiResult<()> {
                     // When the grab works, raw `MouseMotion` above is used and
                     // this path is skipped entirely.
                     winit::event::WindowEvent::CursorMoved { position, .. } => {
+                        cursor_pos = Some((position.x, position.y));
                         if menu_screen.screen() == Screen::Playing {
                             // With the pointer captured, raw `MouseMotion`
                             // drives the camera; cursor position is irrelevant
@@ -1027,6 +1102,26 @@ fn run() -> RhiResult<()> {
                                 }
                             }
                             last_cursor = Some((position.x, position.y));
+                        }
+                    }
+                    // The wheel scrolls the server table: line deltas come
+                    // as whole notches, pixel deltas (trackpads) as pixels —
+                    // one table row is 56 px, so both become the same line
+                    // count. winit reports wheel-up as positive; the screen
+                    // takes positive lines as "toward the end of the list".
+                    winit::event::WindowEvent::MouseWheel { delta, .. } => {
+                        if menu_screen.screen() != Screen::Playing {
+                            let lines = match delta {
+                                winit::event::MouseScrollDelta::LineDelta(_, y) => -y,
+                                winit::event::MouseScrollDelta::PixelDelta(position) => {
+                                    -(position.y as f32) / 56.0
+                                }
+                            };
+                            if let Some(command) = menu_screen.handle(MenuInput::Wheel(lines)) {
+                                if apply_menu_command(command, &mut rig, &mut menu_screen, &mut net_bridge) {
+                                    control_flow.exit();
+                                }
+                            }
                         }
                     }
                     // Alt-tabbing must give the desktop its pointer back, or
@@ -1088,10 +1183,10 @@ fn run() -> RhiResult<()> {
                                 NetUpdate::Connected { server_tick } => {
                                     // Not into the game yet: the loading
                                     // screen stays until the world arrives
-                                    // (the Squad flow — connect, load the
+                                    // (the reference flow — connect, load the
                                     // map, then drop in). The bar's stage
                                     // moves; the next stage is a snapshot.
-                                    menu_screen.set_status_line("Connected — loading the world...");
+                                    menu_screen.set_status_line("SERVER ACCEPTED — LOADING WORLD...");
                                     menu_screen.set_progress(0.55);
                                     last_input_tick = 0;
                                     println!(
@@ -1099,17 +1194,23 @@ fn run() -> RhiResult<()> {
                                     );
                                 }
                                 NetUpdate::Failed(reason) => {
-                                    menu_screen
-                                        .set_status_line(&format!("Could not connect: {reason}"));
+                                    // The failure dialog replaces the
+                                    // takeover; Return goes back to the
+                                    // browser.
+                                    menu_screen.connect_failed(&format!(
+                                        "Could not connect: {reason}"
+                                    ));
                                     eprintln!("[main] connect failed: {reason}");
                                     retire_bridge = true;
                                 }
                                 NetUpdate::Lost(reason) => {
-                                    // The loading screen reopens wherever we
-                                    // were (in play or in pause) with the
-                                    // reason, and Cancel does the rest.
-                                    menu_screen
-                                        .open_connecting(&format!("Connection lost: {reason}"));
+                                    // A live link died. The failure dialog
+                                    // reopens wherever we were (in play or in
+                                    // pause) with the reason, and Return
+                                    // goes back to the browser.
+                                    menu_screen.connection_lost(&format!(
+                                        "Connection lost: {reason}"
+                                    ));
                                     eprintln!("[main] connection lost: {reason}");
                                     retire_bridge = true;
                                 }
@@ -1241,6 +1342,22 @@ fn run() -> RhiResult<()> {
                     // hull's own.
                     if world_taken_over && net_bridge.is_none() {
                         stand_down_server_world(&mut world_view, &mut rig);
+                        // The showcase scene and its camera are one picture:
+                        // restoring the ship at the origin while leaving the
+                        // camera at the server anchor would put the menu in
+                        // front of empty sea. Rebuild the start pose for the
+                        // current aspect, exactly as the first frame did.
+                        let extent = renderer.presentation_extent();
+                        let aspect =
+                            extent.width as f32 / extent.height.max(1) as f32;
+                        *controller.camera_mut() = Box::new(mirror_camera(
+                            rfs_client::render::game_loop::camera_start(),
+                            0.0,
+                            0.0,
+                            aspect,
+                        ));
+                        controller.yaw = 0.0;
+                        controller.pitch = 0.0;
                         world_taken_over = false;
                         camera_intro_done = false;
                         println!("[main] server world stood down: the showcase scene is back");
@@ -1277,7 +1394,25 @@ fn run() -> RhiResult<()> {
                             .elapsed()
                             .min(std::time::Duration::from_millis(100));
                         last_frame_time = Instant::now();
-                        water_time += dt.as_secs_f32();
+                        // The loading tip and the menu's small clock. The
+                        // model was synced just above, so the rotation lands
+                        // on the next frame — one frame of lag is invisible
+                        // and keeps the sync path free of time.
+                        menu_screen.update(dt.as_secs_f32());
+                        // A connected client is a view of the server's sea, not
+                        // an independent clock. Until the link is up, the local
+                        // dt keeps the menu water alive.
+                        let server_wave_time = net_bridge
+                            .as_ref()
+                            .filter(|bridge| bridge.is_connected())
+                            .map(|bridge| bridge.client().server_time());
+                        // Stage III / 6.4: one authoritative roll per match.
+                        // Until it arrives the sea and the haze stay exactly
+                        // as they were before weather existed.
+                        let weather = net_bridge
+                            .as_ref()
+                            .filter(|bridge| bridge.is_connected())
+                            .and_then(|bridge| bridge.client().weather());
                         controller.enabled = menu_screen.screen() == Screen::Playing;
                         if !controller.enabled {
                             left_dragging = false;
@@ -1392,11 +1527,16 @@ fn run() -> RhiResult<()> {
                             }
                         }
 
-                        // The sea and its GPU grid. One update advances both,
-                        // so buoyancy samples the same instant the picture
-                        // shows.
+                        // One clock, then one mesh upload. Stamping the server
+                        // time and advancing the local dt are mutually
+                        // exclusive, so the drawn surface cannot run ahead of
+                        // the hull's authoritative heave.
                         if let Some(ocean) = rig.ocean.as_mut() {
-                            if let Err(e) = ocean.update(renderer.device(), dt) {
+                            // Installing the same roll twice is a no-op; a new
+                            // one rebuilds the grid even inside one server tick.
+                            ocean.set_weather(weather);
+                            ocean.advance_or_stamp(dt, server_wave_time);
+                            if let Err(e) = ocean.update(renderer.device()) {
                                 if !water_update_reported {
                                     eprintln!("[main] ocean update failed: {e}");
                                     water_update_reported = true;
@@ -1506,15 +1646,17 @@ fn run() -> RhiResult<()> {
                                 .and_then(|entity| entity.get_component::<MaterialComponent>())
                                 .and_then(|component| component.get_water());
                             let waves = rig.ocean.as_ref().map(|ocean| ocean.ocean().waves());
-                            GeometryPass::update_uniforms_with_water(
+                            let wave_time = waves.map_or(0.0, |waves| waves.time());
+                            GeometryPass::update_uniforms_with_weather(
                                 &geometry_state,
                                 renderer.device(),
                                 view,
                                 projection,
-                                water_time,
+                                wave_time,
                                 water_material,
                                 waves,
                                 Some(wake_focus),
+                                weather,
                             )
                         };
                         if frame_no == dump_frame {
@@ -1533,24 +1675,38 @@ fn run() -> RhiResult<()> {
                         }
                     }
                     frames_done = frame_no;
-                    // Autoplay: press Play once, a few frames in, when the
-                    // first frame has certainly been drawn and the menu is
-                    // settled. The same `handle` -> `apply_menu_command`
-                    // path a real key press takes, so the diagnostic
-                    // exercises the production wiring, not a shortcut.
-                    if autoplay && frame_no == AUTOPLAY_AT_FRAME {
-                        if let Some(command) = menu_screen.handle(MenuInput::Activate) {
-                            if apply_menu_command(
-                                command,
-                                &mut rig,
-                                &mut menu_screen,
-                                &mut net_bridge,
-                            ) {
-                                control_flow.exit();
+                    // Autoplay: press Play, then Join, a few frames apart, so
+                    // the browser is actually on screen for a frame between
+                    // them. The same `handle` -> `apply_menu_command` path a
+                    // real key press takes, so the diagnostic exercises the
+                    // production wiring, not a shortcut.
+                    if autoplay && frame_no == AUTOPLAY_AT_FRAME
+                        && menu_screen.screen() == Screen::MainMenu {
+                            if let Some(command) = menu_screen.handle(MenuInput::Activate) {
+                                if apply_menu_command(
+                                    command,
+                                    &mut rig,
+                                    &mut menu_screen,
+                                    &mut net_bridge,
+                                ) {
+                                    control_flow.exit();
+                                }
                             }
                         }
-                    }
-                    if frames_done % STATS_EVERY == 0 {
+                    if autoplay && frame_no == AUTOPLAY_AT_FRAME + 2
+                        && menu_screen.screen() == Screen::ServerBrowser {
+                            if let Some(command) = menu_screen.handle(MenuInput::Activate) {
+                                if apply_menu_command(
+                                    command,
+                                    &mut rig,
+                                    &mut menu_screen,
+                                    &mut net_bridge,
+                                ) {
+                                    control_flow.exit();
+                                }
+                            }
+                        }
+                    if frames_done.is_multiple_of(STATS_EVERY) {
                         let camera = controller.camera().position();
                         // The link's vitals ride the same line, so a live
                         // session is visible in the log without a debugger.
@@ -1586,13 +1742,14 @@ fn run() -> RhiResult<()> {
                             _ => String::new(),
                         };
                         println!(
-                            "[main] frame {frames_done}: camera {:?} yaw {:.2} pitch {:.2} extent {}x{} screen {:?}{net_note}{world_note}",
+                            "[main] frame {frames_done}: camera {:?} yaw {:.2} pitch {:.2} extent {}x{} screen {:?}{net_note}{world_note}, validation_errors={}",
                             camera,
                             controller.yaw,
                             controller.pitch,
                             extent.width,
                             extent.height,
-                            menu_screen.screen()
+                            menu_screen.screen(),
+                            validation_error_count()
                         );
                     }
                     if let Some(limit) = frame_limit {

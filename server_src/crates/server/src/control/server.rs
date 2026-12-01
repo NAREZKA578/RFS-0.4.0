@@ -138,6 +138,14 @@ pub struct ControlEnv {
     /// The ban list file's path, resolved next to the config file like
     /// `token_file` and `action_log_file`.
     pub ban_path: PathBuf,
+    /// SEC-04: the LIVE control token, shared by the accept loop and every
+    /// connection task. `rotate_token` writes the new value to disk first and
+    /// swaps this lock afterwards, so a hello after rotation cannot succeed
+    /// with the old secret. Never serialize or log this value.
+    pub token: Arc<RwLock<String>>,
+    /// The token file's path, needed by `rotate_token` to write the file the
+    /// operator and `ctl` read.
+    pub token_path: PathBuf,
 }
 
 /// The door's settings, split from the config file's `ControlConfig` so tests
@@ -151,6 +159,11 @@ pub struct ControlSettings {
     pub commands_per_second: u32,
     pub max_bad_tokens: u32,
     pub bad_token_cooldown_s: u64,
+    /// CTRL-02: hello deadline; a connection that does not authenticate in
+    /// time loses its permit and is closed.
+    pub hello_timeout_ms: u64,
+    /// CTRL-03: `watch` feeds one connection may keep alive.
+    pub max_watchers_per_conn: usize,
 }
 
 impl From<&crate::config::ControlConfig> for ControlSettings {
@@ -162,6 +175,8 @@ impl From<&crate::config::ControlConfig> for ControlSettings {
             commands_per_second: c.commands_per_second,
             max_bad_tokens: c.max_bad_tokens,
             bad_token_cooldown_s: c.bad_token_cooldown_s,
+            hello_timeout_ms: c.hello_timeout_s * 1000,
+            max_watchers_per_conn: c.max_watchers,
         }
     }
 }
@@ -310,7 +325,6 @@ impl TokenBucket {
 /// or not the door was enabled (publishing to nobody is free), and the door
 /// merely owns the subscribe end.
 pub async fn spawn(
-    token: String,
     settings: ControlSettings,
     env: ControlEnv,
     hub: EventHub,
@@ -346,6 +360,10 @@ pub async fn spawn(
         settings.bad_token_cooldown_s,
     ));
     let permits = Arc::new(Semaphore::new(settings.max_connections));
+    // One shared, live secret: the hello reads this lock at authentication
+    // time, and `rotate_token` replaces it only after the new file is safely
+    // on disk. Clone the Arc (not the token) into every connection task.
+    let token = env.token.clone();
 
     tokio::spawn(async move {
         loop {
@@ -448,7 +466,7 @@ async fn read_line_capped(
 async fn handle_connection(
     stream: TcpStream,
     peer: SocketAddr,
-    token: String,
+    token: Arc<RwLock<String>>,
     settings: ControlSettings,
     gate: Arc<AuthGate>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -468,10 +486,30 @@ async fn handle_connection(
     }
 
     // ---- the hello ----
-    let first = match read_line_capped(&mut reader, settings.max_line_bytes).await {
-        Ok(Some(line)) => line,
-        Ok(None) => return finish(writer_task, line_tx).await,
-        Err(LineError::TooLong) => {
+    // CTRL-02: the permit must not be parked by a peer that connects and says
+    // nothing. The deadline covers the whole first line — a client dribbling
+    // bytes forever is held to the same clock as one sending nothing.
+    let hello_deadline = Duration::from_millis(settings.hello_timeout_ms);
+    let first = match tokio::time::timeout(
+        hello_deadline,
+        read_line_capped(&mut reader, settings.max_line_bytes),
+    )
+    .await
+    {
+        Err(_elapsed) => {
+            refuse!(
+                "timeout",
+                format!(
+                    "no hello within {} s; the connection allowance was released",
+                    settings.hello_timeout_ms as f64 / 1000.0
+                )
+            );
+            warn!("control: {peer} held a connection without a hello; timed out");
+            return finish(writer_task, line_tx).await;
+        }
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return finish(writer_task, line_tx).await,
+        Ok(Err(LineError::TooLong)) => {
             refuse!(
                 "bad_arguments",
                 format!(
@@ -481,7 +519,7 @@ async fn handle_connection(
             );
             return finish(writer_task, line_tx).await;
         }
-        Err(LineError::Io) => return finish(writer_task, line_tx).await,
+        Ok(Err(LineError::Io)) => return finish(writer_task, line_tx).await,
     };
     match proto::parse_line(&first) {
         Ok(proto::Incoming::Hello(hello)) => {
@@ -516,7 +554,10 @@ async fn handle_connection(
             // side channel the fancy compares defend against has no seat
             // here. If the plan ever opens the door past the loopback, this
             // is the line that has to change with it.
-            if hello.token == token {
+            // Read the live token at authentication time: after `rotate_token`
+            // a new connection presenting the old value lands in the else arm.
+            let authenticated = hello.token == *token.read();
+            if authenticated {
                 gate.admitted(true);
                 info!("control: {peer} authenticated");
                 let ack = json!({ "hello": "ok", "control_proto": proto::CONTROL_PROTO });
@@ -611,7 +652,15 @@ async fn handle_connection(
                 })
             }
             Ok(proto::Incoming::Command(command)) => {
-                answer_command(command, &env, &hub, &mut watchers, &line_tx).await
+                answer_command(
+                    command,
+                    &env,
+                    &hub,
+                    &mut watchers,
+                    &line_tx,
+                    settings.max_watchers_per_conn,
+                )
+                .await
             }
         };
         if line_tx.send(response.to_string() + "\n").await.is_err() {
@@ -635,6 +684,7 @@ async fn answer_command(
     hub: &EventHub,
     watchers: &mut Vec<tokio::task::AbortHandle>,
     line_tx: &mpsc::Sender<String>,
+    max_watchers: usize,
 ) -> Value {
     let request = match commands::parse_request(&command.cmd, command.args.as_ref()) {
         Ok(request) => request,
@@ -653,6 +703,7 @@ async fn answer_command(
         | Request::Reload
         | Request::Ban { .. }
         | Request::Unban { .. }
+        | Request::RotateToken
         | Request::EndMatch
         | Request::StartMatch
         | Request::RestartMatch => mutating_answer(command.id, request, env).await,
@@ -671,12 +722,25 @@ async fn answer_command(
                 "data": data,
             }),
             Ok(Reply::Watch { topics }) => {
-                watchers.push(spawn_watcher(&topics, &env.ring, hub, line_tx.clone()));
-                json!({
-                    "id": command.id,
-                    "ok": true,
-                    "data": { "topics": topics },
-                })
+                // CTRL-03: each watch feeds two broadcast channels into one
+                // writer. A cap per connection keeps a single authenticated
+                // client from multiplying the door's work without bound.
+                if watchers.len() >= max_watchers {
+                    refusal_body(
+                        command.id,
+                        "rate_limited",
+                        &format!(
+                            "this connection already has {max_watchers} watcher(s); close one feed before opening another"
+                        ),
+                    )
+                } else {
+                    watchers.push(spawn_watcher(&topics, &env.ring, hub, line_tx.clone()));
+                    json!({
+                        "id": command.id,
+                        "ok": true,
+                        "data": { "topics": topics },
+                    })
+                }
             }
         },
     }
@@ -692,6 +756,13 @@ async fn mutating_answer(id: u64, request: Request, env: &ControlEnv) -> Value {
     let journal = |command: &str, outcome: &str| {
         env.actions.record("door", command, outcome);
     };
+
+    // SEC-04 / CTRL-05: rotation is a door-level security operation, not a
+    // match mutation — it must work while the loop is starting or stopping,
+    // otherwise a token the operator needs to revoke is stuck until a restart.
+    if matches!(request, Request::RotateToken) {
+        return rotate_token_answer(id, env);
+    }
 
     // The state gate: only the loop's `running` accepts changes.
     let snapshot = env.status.snapshot();
@@ -995,6 +1066,43 @@ async fn mutating_answer(id: u64, request: Request, env: &ControlEnv) -> Value {
     }
 }
 
+/// SEC-04 / CTRL-05: write the new token first, then swap the shared live
+/// value. A failure leaves the old token accepted, so a half-written file can
+/// never lock the operator out of their own server. Neither the old nor the
+/// new value is journaled, logged or returned — only the fact of rotation.
+fn rotate_token_answer(id: u64, env: &ControlEnv) -> Value {
+    match crate::control::token::rotate_token_file(&env.token_path) {
+        Ok(new_token) => {
+            *env.token.write() = new_token;
+            env.actions.record(
+                "door",
+                "rotate_token",
+                "rotated; the previous token is rejected on new connections",
+            );
+            json!({
+                "id": id,
+                "ok": true,
+                "data": {
+                    "rotated": true,
+                    "note": "read the new value from the token file; it is never sent on this port",
+                },
+            })
+        }
+        Err(error) => {
+            env.actions.record(
+                "door",
+                "rotate_token",
+                &format!("refused: the token file could not be written: {error:#}"),
+            );
+            refusal_body(
+                id,
+                "internal",
+                &format!("the control token could not be rotated: {error:#}"),
+            )
+        }
+    }
+}
+
 /// The journal's `command` field keeps the arguments the operator typed —
 /// visible arguments only; nothing here is a secret, everything here is
 /// what a scan needs to reconstruct the decision.
@@ -1013,6 +1121,7 @@ fn describe(request: &Request) -> String {
         Request::Ban { target, reason } => format!("ban {target} {}", quote_text(reason)),
         Request::Unban { target } => format!("unban {target}"),
         Request::BanList => "banlist".into(),
+        Request::RotateToken => "rotate_token".into(),
         Request::EndMatch => "end_match".into(),
         Request::StartMatch => "start_match".into(),
         Request::RestartMatch => "restart_match".into(),
@@ -1154,6 +1263,7 @@ mod door_tests {
             allow_unsigned: false,
             vote_kick: VoteKickConfig::default(),
             control: ControlConfig::default(),
+            weather: crate::config::WeatherConfig::default(),
         };
         let actions_path = temp_journal_path();
         let actions = ActionJournal::open(&actions_path).expect("the journal opens");
@@ -1171,6 +1281,8 @@ mod door_tests {
                 config_path: fixture_config_path(),
                 ban_list: Arc::new(RwLock::new(BanList::default())),
                 ban_path: PathBuf::from("untested-ban-target.json"),
+                token: Arc::new(RwLock::new(TEST_TOKEN.to_string())),
+                token_path: fixture_token_path(),
             },
             control_rx,
         )
@@ -1195,6 +1307,18 @@ mod door_tests {
         PathBuf::from("untested-reload-target.json")
     }
 
+    /// A private token file for rotation tests; each env() gets a fresh one
+    /// so a test never reads another test's secret.
+    fn fixture_token_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rfs_server_door_tests_token_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock is before epoch")
+                .as_nanos()
+        ))
+    }
+
     fn fixture_status() -> crate::control::status::ServerStatus {
         let mut status = crate::control::status::ServerStatus::starting(
             "fixture-match".into(),
@@ -1210,7 +1334,7 @@ mod door_tests {
 
     async fn spawn_door(settings: ControlSettings) -> (ControlDoor, LogRing, StatusHandle) {
         let (status, ring, env, _control_rx) = env();
-        let door = spawn(TEST_TOKEN.to_string(), settings, env, EventHub::new())
+        let door = spawn(settings, env, EventHub::new())
             .await
             .expect("the door binds");
         (door, ring, status)
@@ -1263,8 +1387,28 @@ mod door_tests {
         0
     }
 
+    fn hello_line_with(token: &str) -> String {
+        format!(r#"{{"hello":{{"token":"{token}","proto":1}}}}"#)
+    }
+
     fn hello_line() -> String {
-        format!(r#"{{"hello":{{"token":"{TEST_TOKEN}","proto":1}}}}"#)
+        hello_line_with(TEST_TOKEN)
+    }
+
+    /// The rotation test needs to see the shared token and the file path the
+    /// door writes; normal door tests do not, so this helper stays separate.
+    async fn spawn_door_with_token(
+        settings: ControlSettings,
+        token_path: PathBuf,
+    ) -> (ControlDoor, Arc<RwLock<String>>, PathBuf) {
+        let (_status, _ring, mut env, _rx) = env();
+        env.token = Arc::new(RwLock::new(TEST_TOKEN.to_string()));
+        env.token_path = token_path.clone();
+        let token = env.token.clone();
+        let door = spawn(settings, env, EventHub::new())
+            .await
+            .expect("the door binds");
+        (door, token, token_path)
     }
 
     async fn auth(port: u16) -> TcpStream {
@@ -1285,6 +1429,8 @@ mod door_tests {
             commands_per_second: 20,
             max_bad_tokens: 5,
             bad_token_cooldown_s: 60,
+            hello_timeout_ms: 5_000,
+            max_watchers_per_conn: 8,
         }
     }
 
@@ -1764,6 +1910,109 @@ mod door_tests {
         assert_eq!(settings.commands_per_second, config.commands_per_second);
         assert_eq!(settings.max_bad_tokens, config.max_bad_tokens);
         assert_eq!(settings.bad_token_cooldown_s, config.bad_token_cooldown_s);
+        assert_eq!(settings.hello_timeout_ms, config.hello_timeout_s * 1000);
+        assert_eq!(settings.max_watchers_per_conn, config.max_watchers);
+    }
+
+    // ---- CTRL-02 / CTRL-03 / SEC-04: the remaining door caps ----
+
+    #[tokio::test]
+    async fn a_connection_without_a_hello_times_out_and_releases_its_permit() {
+        let (door, _ring, _status) = spawn_door(ControlSettings {
+            max_connections: 1,
+            hello_timeout_ms: 100,
+            ..default_test_settings(free_port())
+        })
+        .await;
+        let port = door.local_addr.port();
+
+        let mut idle = connect(port).await;
+        let refusal = tokio::time::timeout(Duration::from_secs(3), read_line(&mut idle))
+            .await
+            .expect("the hello deadline must fire")
+            .expect("the refusal arrives");
+        let refusal: Value = serde_json::from_str(&refusal).expect("the refusal is JSON");
+        assert_eq!(refusal["error"]["code"], "timeout", "{refusal}");
+
+        // The permit belongs to the next peer, not to a socket parked forever.
+        let mut stream = auth(port).await;
+        send_command(&mut stream, json!({"id":30,"cmd":"status"})).await;
+        let answer = read_line(&mut stream).await.expect("the status answers");
+        assert!(answer.contains("\"ok\":true"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn watch_feeds_are_capped_per_connection() {
+        let (door, _ring, _status) = spawn_door(ControlSettings {
+            max_watchers_per_conn: 1,
+            ..default_test_settings(free_port())
+        })
+        .await;
+        let port = door.local_addr.port();
+
+        let mut stream = auth(port).await;
+        send_command(&mut stream, json!({"id":31,"cmd":"watch"})).await;
+        let ack = read_line(&mut stream).await.expect("the first watch acks");
+        assert!(ack.contains("\"ok\":true"), "{ack}");
+
+        send_command(&mut stream, json!({"id":32,"cmd":"watch"})).await;
+        let refusal = read_line(&mut stream)
+            .await
+            .expect("the second watch answers");
+        let refusal: Value = serde_json::from_str(&refusal).expect("the refusal is JSON");
+        assert_eq!(refusal["error"]["code"], "rate_limited", "{refusal}");
+        assert!(
+            refusal["error"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("watcher"),
+            "the cap must be explained: {refusal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotating_the_token_rejects_the_old_one_on_new_connections() {
+        let (door, token, token_path) =
+            spawn_door_with_token(default_test_settings(free_port()), fixture_token_path()).await;
+        let port = door.local_addr.port();
+        let _ = &token_path;
+
+        // An authenticated client can ask for rotation even though the
+        // fixture's status is `starting` — this is a door operation.
+        let mut authed = auth(port).await;
+        send_command(&mut authed, json!({"id":33,"cmd":"rotate_token"})).await;
+        let answer = read_line(&mut authed).await.expect("rotation answers");
+        let answer: Value = serde_json::from_str(&answer).expect("the answer is JSON");
+        assert_eq!(answer["ok"], true, "{answer}");
+        let new_token = token.read().clone();
+        assert_ne!(new_token, TEST_TOKEN, "rotation must change the secret");
+        assert!(
+            !answer.to_string().contains(&new_token),
+            "the answer must not carry the new token: {answer}"
+        );
+        assert_eq!(
+            crate::control::token::ensure_token_file(&token_path)
+                .expect("the rotated file is readable"),
+            new_token,
+            "the file and the live token must agree"
+        );
+
+        // The old secret is now just a wrong token on a fresh hello.
+        let mut old = connect(port).await;
+        send_line(&mut old, &hello_line()).await;
+        let refusal = read_line(&mut old).await.expect("the old hello answers");
+        let refusal: Value = serde_json::from_str(&refusal).expect("the refusal is JSON");
+        assert_eq!(refusal["error"]["code"], "unauthorized", "{refusal}");
+        assert!(
+            !refusal.to_string().contains(TEST_TOKEN),
+            "the refusal must not echo the old token: {refusal}"
+        );
+
+        // The new secret opens a fresh connection.
+        let mut fresh = connect(port).await;
+        send_line(&mut fresh, &hello_line_with(&new_token)).await;
+        let ack = read_line(&mut fresh).await.expect("the new hello answers");
+        assert!(ack.contains("\"hello\":\"ok\""), "{ack}");
     }
 }
 

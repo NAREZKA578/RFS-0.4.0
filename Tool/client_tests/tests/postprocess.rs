@@ -34,7 +34,9 @@ fn assert_f32_eq(actual: f32, expected: f32) {
 fn post_process_config_defaults() {
     let config = PostProcessConfig::default();
     assert!(config.bloom);
-    assert!(config.motion_blur);
+    // RHI-06: the approved decision is motion blur off until the effect has a
+    // real pass behind it.
+    assert!(!config.motion_blur);
     assert!(!config.depth_of_field);
     assert!(config.hdr);
     assert!(config.fxaa);
@@ -109,7 +111,8 @@ fn bloom_effect_builder() {
 #[test]
 fn motion_blur_effect_lifecycle() {
     let mut effect = MotionBlurEffect::new(MotionBlurConfig::default());
-    assert!(effect.enabled());
+    // RHI-06: approved decision — a freshly constructed effect is off.
+    assert!(!effect.enabled());
     assert_eq!(effect.config().sample_count, 8);
 
     effect.config_mut().sample_count = 16;

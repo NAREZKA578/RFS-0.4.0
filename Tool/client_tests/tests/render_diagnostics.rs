@@ -78,9 +78,7 @@ fn the_format_is_the_requested_prefix() {
     // Guards the exact prefix, since the whole point of the facility was the
     // agreed `WARN/` form. This is the one thing about the output worth pinning
     // down, because nothing else observes it.
-    let prefix = match Severity::Warn.prefix_for_test() {
-        p => p,
-    };
+    let prefix = Severity::Warn.prefix_for_test();
     assert_eq!(prefix, "WARN/");
     assert_eq!(Severity::Error.prefix_for_test(), "ERROR/");
     assert_eq!(Severity::Info.prefix_for_test(), "INFO/");

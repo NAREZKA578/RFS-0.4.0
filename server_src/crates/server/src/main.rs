@@ -6,8 +6,11 @@
 use anyhow::{Context, Result};
 use rfs_core::entity::{EntityId, PlayerEntity, ProjectileEntity};
 use rfs_core::math::{Quatf, Transform, Vec3f};
+use rfs_core::ocean::OceanSpec;
 use rfs_core::packet::{DisconnectReason, GameEvent, InputAckPacket, PlayerPosture, ServerCommand};
-use rfs_core::time::TICK_DURATION_MS;
+use rfs_core::spatial::InterestConfig;
+use rfs_core::time::{TICK_DURATION, TICK_DURATION_MS};
+use rfs_core::weather::WeatherState;
 use rfs_damage::damage::DamageSystem;
 use rfs_net::*;
 use rfs_server::config::MatchConfig;
@@ -125,6 +128,25 @@ fn resolve_ban_path(
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.join(&name))
         .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Stage III / 6.3 + 6.4: install the AUTHORED sea and the one match weather.
+/// `TickSystem::effective_ocean` applies the weather on every physics step, so
+/// pre-scaling here would square the storm: the hull would heave against a
+/// surface the client, which scales once, never draws.
+fn install_match_sea(sim: &mut TickSystem, weather: WeatherState) {
+    sim.set_weather(weather);
+    sim.set_ocean(OceanSpec::default());
+}
+
+/// Stage III / 6.4: "detection range" is the network layer's ship-interest
+/// radius. Weather owns that number: a storm shortens the same horizon the
+/// client's fog draws, so nobody can see farther than the match's visibility.
+/// Every other interest radius keeps its pre-weather value.
+fn match_interest_config(weather: WeatherState) -> InterestConfig {
+    let mut config = InterestConfig::default();
+    config.ship_radius = weather.detection_range(config.ship_radius);
+    config
 }
 
 /// Bug №751: the fair rotation (`connection_id % ships.len()`) may name a
@@ -267,12 +289,34 @@ async fn main() -> Result<()> {
     // server's config — the control door's `config` answer only ever says
     // whether a secret is set, never what it was.
     let wire_token_set = wire_token.is_some();
+    // Stage III / 6.4: ONE weighted draw for the whole match. The sim and the
+    // net layer receive the same value: no client runs a private storm, and
+    // the physics phase samples the same sea the renderer was told about.
+    // `TickSystem::new` itself stays replay-frozen for the golden digest.
+    // The draw happens before the listener exists so the interest radius is
+    // born with the weather; no client can be admitted under the clear-weather
+    // horizon before the storm is known.
+    let weather = match_config.weather.draw();
+    let interest_config = match_interest_config(weather);
+    info!(
+        "weather: kind={:?} seed={} storm_force={:.2} wind=({:.2},{:.2}) {:.1} m/s, \
+         visibility={:.0} m, detection={:.0} m",
+        weather.kind,
+        weather.seed,
+        weather.storm_force,
+        weather.wind_x,
+        weather.wind_z,
+        weather.wind_speed,
+        weather.visibility,
+        interest_config.ship_radius
+    );
     let net = Arc::new(
         NetServer::new(ServerConfig {
             // Cloned, not moved: the door's reload diff compares the running
             // key against the file's candidate (stage 2), so main keeps the
             // value after the net config took its copy.
             auth_token: wire_token.clone(),
+            interest_config,
             ..ServerConfig::default()
         })
         .await?,
@@ -292,6 +336,9 @@ async fn main() -> Result<()> {
     }
 
     let mut sim = TickSystem::new();
+    // Stage III / 6.3 + 6.4: live matches float on the shared sea, scaled
+    // exactly once by the tick against the same roll the client receives.
+    install_match_sea(&mut sim, weather);
     sim.set_world(world.clone())
         .context("map validation failed")?;
     // Bug №698: the network layer holds the world's description and hands it
@@ -300,6 +347,9 @@ async fn main() -> Result<()> {
     // client is accepted, before any snapshot.
     let description = world.to_description();
     net.set_world_description(description);
+    // Stage III / 6.4: the identical roll goes out beside the map at accept,
+    // so every client starts from the same authority (late joiners included).
+    net.set_weather(weather);
     // Bug №667: ships are built from the class registry (disk-first, built-in
     // frigate fallback), not by calling `create_default_frigate()` per ship —
     // one door from a class to a ship, with the JSON path live.
@@ -400,6 +450,7 @@ async fn main() -> Result<()> {
         allow_unsigned: match_config.allow_unsigned,
         vote_kick: match_config.vote_kick.clone(),
         control: match_config.control.clone(),
+        weather: match_config.weather.clone(),
     }));
     // The action journal is the door's own record (А.2 item 6): a doorless
     // run mutates nothing, so it writes no journal — opening one for every
@@ -438,6 +489,10 @@ async fn main() -> Result<()> {
             ring: control_ring.clone(),
             config: loop_redacted.clone(),
             auth_token: wire_token.clone(),
+            // SEC-04: the door and every connection share this live value;
+            // `rotate_token` swaps it after the new file is written.
+            token: Arc::new(RwLock::new(token)),
+            token_path: token_path.clone(),
             queue: control_tx,
             actions: actions
                 .clone()
@@ -447,7 +502,6 @@ async fn main() -> Result<()> {
             ban_path,
         };
         let door = rfs_server::control::server::spawn(
-            token,
             ControlSettings::from(&match_config.control),
             env,
             hub.clone(),
@@ -476,7 +530,7 @@ async fn main() -> Result<()> {
     let started = std::time::Instant::now();
     let mut last_status_refresh = std::time::Instant::now();
 
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(TICK_DURATION_MS));
+    let mut tick_interval = tokio::time::interval(TICK_DURATION);
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Bug №610 (analysis 3.6.4, plan step 6): the loop below had no exit at
@@ -494,7 +548,7 @@ async fn main() -> Result<()> {
     // and reports the difference instead of leaving it to be inferred from a
     // `loop avg` that cannot tell "slow" from "never happened".
     let mut cadence = TickCadence::new();
-    let tick_period = Duration::from_millis(TICK_DURATION_MS);
+    let tick_period = TICK_DURATION;
 
     let mut players: HashMap<u32, PlayerMeta> = HashMap::new();
     // Bug №783: watermark по input.tick per player/connection — устаревшие
@@ -843,6 +897,7 @@ async fn main() -> Result<()> {
                 ServerEvent::ClientConnected {
                     connection_id,
                     addr,
+                    player_name,
                 } => {
                     // Stage 3: refuse a banned address before the player is
                     // admitted — the ban survives restarts, so a reconnect
@@ -890,7 +945,7 @@ async fn main() -> Result<()> {
                                 .expect("the roster walk just confirmed it lives");
                             players.insert(
                                 connection_id,
-                                spawn_player(&net, &ship, connection_id, "player"),
+                                spawn_player(&net, &ship, connection_id, &player_name),
                             );
                         }
                         None => {
@@ -938,10 +993,20 @@ async fn main() -> Result<()> {
                     // unknown or the input is stale, so pending inputs cannot grow forever.
                     // Bug №783: watermark по input.tick per player/connection —
                     // устаревшие/дублирующие входы отбрасываются, ack при отказе отдаётся.
-                    let stale = input_watermark
-                        .get(&connection_id)
-                        .is_some_and(|&last| input.tick <= last);
-                    let accepted = if stale {
+                    // Stage I: u32::MAX is a poison value, not a tick. Letting
+                    // it into the watermark makes every later input look stale
+                    // for the life of the connection. Refuse it, but still ack
+                    // so the client's pending map does not grow forever.
+                    let poisoned_tick = input.tick == u32::MAX;
+                    let stale = !poisoned_tick
+                        && input_watermark
+                            .get(&connection_id)
+                            .is_some_and(|&last| input.tick <= last);
+                    // STATION-01: a dead crew member has no hands on the
+                    // wheel. The death flag is set when the hull starts
+                    // sinking and cleared by the fresh meta a respawn builds.
+                    let dead = players.get(&connection_id).is_some_and(|meta| !meta.alive);
+                    let accepted = if poisoned_tick || stale || dead {
                         false
                     } else {
                         match resolve_input_target(&players, &sim, connection_id) {
@@ -956,10 +1021,18 @@ async fn main() -> Result<()> {
                     if input_reject.get(&connection_id).copied() != Some(accepted) {
                         input_reject.insert(connection_id, accepted);
                         if !accepted {
-                            if stale {
+                            if poisoned_tick {
+                                info!(
+                                    "input rejected (poison tick): connection {connection_id} claimed u32::MAX; ack still flows"
+                                );
+                            } else if stale {
                                 info!(
                                     "input rejected (stale): connection {connection_id} tick {} <= watermark; ack still flows",
                                     input.tick
+                                );
+                            } else if dead {
+                                info!(
+                                    "input rejected (dead): connection {connection_id} crew member is dead; ack still flows"
                                 );
                             } else {
                                 info!(
@@ -992,6 +1065,17 @@ async fn main() -> Result<()> {
                     // routes to its glue first, exactly like VoteKick does.
                     if let ServerCommand::Respawn { .. } = &command.command {
                         handle_respawn(&net, &sim, connection_id, &command, &mut players);
+                    } else if players.get(&connection_id).is_some_and(|meta| !meta.alive) {
+                        // STATION-01: everything except Respawn is refused for
+                        // a crew member whose hull has started to sink. The
+                        // ack names the state instead of a misleading "ship
+                        // not ready" or "station not found".
+                        net.send_command_ack(
+                            connection_id,
+                            command.command_id,
+                            false,
+                            Some("player is dead".into()),
+                        );
                     } else {
                         let actor = players
                             .get(&connection_id)
@@ -1105,7 +1189,7 @@ async fn main() -> Result<()> {
             // ship_data.throttle is built from, so a flap the client sees must
             // appear here first, or nowhere.
             let previous = published_throttle.insert(entry.id, state.throttle);
-            if previous.map_or(true, |p| (p - state.throttle).abs() > f32::EPSILON) {
+            if previous.is_none_or(|p| (p - state.throttle).abs() > f32::EPSILON) {
                 info!(
                     "throttle published: ship {:?} {:?} -> {:+.3} (tick {})",
                     entry.id.0, previous, state.throttle, result.tick.0
@@ -1209,7 +1293,7 @@ async fn main() -> Result<()> {
                 // tick; any later `Respawn` command rebinds AFTER they were
                 // broadcast, so ordering here is what a respawned player's
                 // client can rely on.
-                broadcast_player_deaths(&net, &players, *ship);
+                broadcast_player_deaths(&net, &mut players, *ship);
             }
             net.broadcast_event(core_game_event(event));
         }
@@ -1456,6 +1540,79 @@ async fn main() -> Result<()> {
     net.stop_gracefully().await;
     info!("match stopped after {} ships", ships.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod match_sea_tests {
+    //! Stage III / 6.3 + 6.4: the server must hand the tick the authored sea
+    //! and the net layer the same weather's detection horizon. The tick applies
+    //! the weather itself; installing an already-scaled spectrum put the hull
+    //! two storm gains away from the surface the client draws, while every unit
+    //! test around `WeatherState::ocean` still passed. The horizon is the other
+    //! half of the same authority: a storm must shorten what replication shows.
+
+    use super::*;
+
+    #[test]
+    fn a_live_match_applies_the_weather_to_the_sea_once() {
+        let storm = WeatherState {
+            storm_force: 0.9,
+            wind_speed: 27.0,
+            precipitation: 0.9,
+            fog: 0.5,
+            ..WeatherState::calm()
+        };
+        let mut sim = TickSystem::new();
+        install_match_sea(&mut sim, storm);
+
+        assert_eq!(
+            sim.ocean().cloned(),
+            Some(OceanSpec::default()),
+            "the tick was given a pre-scaled sea"
+        );
+        let once = storm.sanitized().ocean(&OceanSpec::default());
+        assert_eq!(
+            sim.effective_ocean(),
+            Some(once.clone()),
+            "the authoritative sea is not the one the client draws"
+        );
+        let twice = storm.sanitized().ocean(&once);
+        assert_ne!(
+            sim.effective_ocean(),
+            Some(twice),
+            "the test cannot tell one application from two"
+        );
+    }
+
+    #[test]
+    fn a_storm_shrinks_the_live_detection_horizon() {
+        let default = InterestConfig::default();
+        let calm = match_interest_config(WeatherState::calm());
+        let storm_weather = WeatherState {
+            storm_force: 0.9,
+            wind_speed: 27.0,
+            precipitation: 0.9,
+            fog: 0.5,
+            ..WeatherState::calm()
+        }
+        .sanitized();
+        let storm = match_interest_config(storm_weather);
+
+        assert_eq!(calm.ship_radius, default.ship_radius);
+        assert_eq!(
+            storm.ship_radius,
+            storm_weather.detection_range(default.ship_radius),
+            "the network horizon must be the weather's answer, not a second scale"
+        );
+        assert!(
+            storm.ship_radius < calm.ship_radius,
+            "a storm cannot leave detection range unchanged"
+        );
+        assert_eq!(
+            storm.projectiles_radius, default.projectiles_radius,
+            "only the detection horizon follows the weather"
+        );
+    }
 }
 
 #[cfg(test)]

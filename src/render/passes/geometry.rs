@@ -225,6 +225,17 @@ const DEFAULT_WATER_SHALLOW: [f32; 4] = [0.016, 0.118, 0.166, 1.0];
 const CLEAR_COLOR: [f32; 3] = [0.34, 0.40, 0.46];
 /// How quickly the sea fades into [`CLEAR_COLOR`] with distance.
 const WATER_FOG_DENSITY: f32 = 0.0075;
+
+/// Stage III / 6.4: the distance haze the shader gets. No weather is the 6.3
+/// value unchanged; a match weather scales it by the same authoritative storm
+/// force the server used for waves, mobility and detection. Keeping this a
+/// pure function makes the negative control testable without a GPU.
+pub fn water_fog_density(weather: Option<rfs_core::weather::WeatherState>) -> f32 {
+    match weather {
+        Some(weather) => WATER_FOG_DENSITY * weather.sanitized().fog_density_multiplier(),
+        None => WATER_FOG_DENSITY,
+    }
+}
 /// The zenith colour reflected by the water surface at grazing angles. This is
 /// the sky's own zenith (`ZENITH` in `sky.wgsl`): the reflected sky is mixed
 /// with the haze by the same altitude curve the sky renders with, so the two
@@ -531,8 +542,14 @@ impl GeometryPass {
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         let (uniform_buffers, descriptor_layout, descriptor_sets) =
             build_uniforms(device, items.len())?;
-        let pipeline =
-            Self::build_pipeline(device, &render_pass, &descriptor_layout, spirv, "geometry")?;
+        let pipeline = Self::build_pipeline(
+            device,
+            &render_pass,
+            &descriptor_layout,
+            spirv,
+            "geometry",
+            geometry_shader_vertex_input_state(),
+        )?;
 
         Ok(Self::with_state(GeometryPassState::with_resources(
             pipeline,
@@ -584,14 +601,21 @@ impl GeometryPass {
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         let (uniform_buffers, descriptor_layout, descriptor_sets) =
             build_uniforms(device, items.len())?;
-        let pipeline =
-            Self::build_pipeline(device, &render_pass, &descriptor_layout, spirv, "geometry")?;
+        let pipeline = Self::build_pipeline(
+            device,
+            &render_pass,
+            &descriptor_layout,
+            spirv,
+            "geometry",
+            geometry_shader_vertex_input_state(),
+        )?;
         let water_pipeline = Self::build_pipeline(
             device,
             &render_pass,
             &descriptor_layout,
             water_spirv,
             "water_surface",
+            vertex_input_state(),
         )?;
         let sky_pipeline =
             Self::build_sky_pipeline(device, &render_pass, &descriptor_layout, sky_spirv)?;
@@ -707,14 +731,21 @@ impl GeometryPass {
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         let (uniform_buffers, descriptor_layout, descriptor_sets) =
             build_uniforms(device, items.len())?;
-        let pipeline =
-            Self::build_pipeline(device, &render_pass, &descriptor_layout, spirv, "geometry")?;
+        let pipeline = Self::build_pipeline(
+            device,
+            &render_pass,
+            &descriptor_layout,
+            spirv,
+            "geometry",
+            geometry_shader_vertex_input_state(),
+        )?;
         let water_pipeline = Self::build_pipeline(
             device,
             &render_pass,
             &descriptor_layout,
             water_spirv,
             "water_surface",
+            vertex_input_state(),
         )?;
 
         let (mut pass, state) = Self::with_state(GeometryPassState::with_resources(
@@ -731,15 +762,17 @@ impl GeometryPass {
 
     /// Build one graphics pipeline against a render pass and uniform layout.
     ///
-    /// Both pipelines are deliberately identical apart from the shader module:
-    /// a vertex layout or blend state that differed between them would make an
-    /// item change appearance merely by being marked as water.
+    /// The two pipelines share blend state, depth state, uniforms and render
+    /// pass; only the shader and its vertex input differ. `geometry.spv` does
+    /// not declare the tangent input, while `water_surface.spv` does, and
+    /// validation rejects a strict subset in either direction.
     fn build_pipeline(
         device: &crate::rhi::Device,
         render_pass: &crate::rhi::RenderPass,
         descriptor_layout: &DescriptorSetLayout,
         spirv: &[u8],
         name: &str,
+        vertex_input_state: crate::rhi::VertexInputState,
     ) -> crate::rhi::error::RhiResult<GraphicsPipeline> {
         use crate::rhi::error::RhiError;
         use crate::rhi::pipeline::graphics::PrimitiveTopology;
@@ -771,7 +804,7 @@ impl GeometryPass {
                     entry_point: "fs_main".into(),
                 },
             ],
-            vertex_input_state: Some(vertex_input_state()),
+            vertex_input_state: Some(vertex_input_state),
             input_assembly_state: InputAssemblyState {
                 topology: PrimitiveTopology::TriangleList,
                 ..Default::default()
@@ -1309,6 +1342,25 @@ impl GeometryPass {
         waves: Option<&WaveSystem>,
         focus: Option<Vec3>,
     ) -> bool {
+        Self::update_uniforms_with_weather(
+            state, device, view, projection, water_time, water, waves, focus, None,
+        )
+    }
+
+    /// The 6.4 door: the same uniforms, with the match's weather driving the
+    /// water shader's fog density. `None` is exactly the pre-weather picture.
+    #[must_use]
+    pub fn update_uniforms_with_weather(
+        state: &SharedState,
+        device: &crate::rhi::Device,
+        view: Mat4,
+        projection: Mat4,
+        water_time: f32,
+        water: Option<&WaterMaterial>,
+        waves: Option<&WaveSystem>,
+        focus: Option<Vec3>,
+        weather: Option<rfs_core::weather::WeatherState>,
+    ) -> bool {
         let Ok(state) = state.lock() else {
             return false;
         };
@@ -1368,7 +1420,7 @@ impl GeometryPass {
         // Sin/cos lose their useful precision once the argument is huge; a
         // client left running for hours must not slowly turn the ripples into
         // a staircase.
-        let time = water_time.rem_euclid(3600.0);
+        let time = water_time.rem_euclid(rfs_core::ocean::OCEAN_TIME_WRAP as f32);
         let (packed_waves, wave_speeds) = match waves {
             Some(waves) => waves.shader_waves(),
             None => ([[0.0; 4]; 4], [0.0; 4]),
@@ -1411,7 +1463,7 @@ impl GeometryPass {
                 CLEAR_COLOR[0],
                 CLEAR_COLOR[1],
                 CLEAR_COLOR[2],
-                WATER_FOG_DENSITY,
+                water_fog_density(weather),
             ]);
             data[60..64].copy_from_slice(&[
                 WATER_SKY_COLOR[0],
@@ -1914,5 +1966,57 @@ pub fn vertex_input_state() -> crate::rhi::VertexInputState {
                 offset: offset_of!(Vertex, color) as u32,
             },
         ],
+    }
+}
+
+/// Vertex layout for the geometry shader specifically.
+///
+/// `geometry.wgsl` consumes locations 0, 1, 3 and 4. Location 2 is the mesh's
+/// tangent: the other pipelines (shadow, forward, transparent, water) use it,
+/// but this shader deliberately does not. Declaring it here anyway makes the
+/// Vulkan validation layer report `Shader-OutputNotConsumed` for attribute 2 at
+/// every pipeline creation — a real layout/shader disagreement, even though the
+/// draw itself is unaffected. Offsets and stride stay derived from `Vertex` so
+/// the four consumed attributes cannot drift from the buffer.
+pub fn geometry_shader_vertex_input_state() -> crate::rhi::VertexInputState {
+    let mut state = vertex_input_state();
+    state.attributes.retain(|attribute| attribute.location != 2);
+    state
+}
+
+#[cfg(test)]
+mod weather_fog_tests {
+    use super::*;
+    use rfs_core::weather::WeatherState;
+
+    #[test]
+    fn no_weather_keeps_the_authored_haze() {
+        assert_eq!(water_fog_density(None), WATER_FOG_DENSITY);
+        assert_eq!(
+            water_fog_density(Some(WeatherState::calm())),
+            WATER_FOG_DENSITY,
+            "an explicit calm roll must not change the 6.3 picture"
+        );
+    }
+
+    #[test]
+    fn a_storm_thickens_the_haze_the_server_also_uses_for_detection() {
+        use rfs_core::weather::{WeatherKind, WEATHER_BASE_VISIBILITY};
+
+        let storm = WeatherState {
+            kind: WeatherKind::Storm,
+            storm_force: 0.9,
+            precipitation: 0.9,
+            fog: 0.5,
+            visibility: WEATHER_BASE_VISIBILITY,
+            ..WeatherState::calm()
+        }
+        .sanitized();
+        assert!(water_fog_density(Some(storm)) > WATER_FOG_DENSITY);
+        assert_eq!(
+            water_fog_density(Some(storm)),
+            WATER_FOG_DENSITY * storm.fog_density_multiplier()
+        );
+        assert!(storm.detection_range(9000.0) < 9000.0);
     }
 }

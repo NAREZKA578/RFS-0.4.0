@@ -108,16 +108,20 @@ fn hud_element_alignment_positions() {
 
     element.alignment = HUDAlignment::TopRight;
     let top_right = element.calculate_position(screen);
-    assert_eq!(top_right, Vec2::new(1910.0, 20.0));
+    // The returned point is the top-left of a 40x40 rect: subtract the size
+    // as well as the inset or the element hangs off the right edge.
+    assert_eq!(top_right, Vec2::new(1870.0, 20.0));
 
     element.alignment = HUDAlignment::CenterLeft;
     let center_left = element.calculate_position(screen);
     assert!((center_left.x - 10.0).abs() < EPSILON);
-    assert!((center_left.y - 560.0).abs() < EPSILON);
+    // Centred means the rect's mid-height lands on the screen midpoint plus
+    // the inset: 1080/2 + 20 - 40/2 = 540.
+    assert!((center_left.y - 540.0).abs() < EPSILON);
 
     element.alignment = HUDAlignment::BottomRight;
     let bottom_right = element.calculate_position(screen);
-    assert_eq!(bottom_right, Vec2::new(1910.0, 1060.0));
+    assert_eq!(bottom_right, Vec2::new(1870.0, 1020.0));
 }
 
 #[test]

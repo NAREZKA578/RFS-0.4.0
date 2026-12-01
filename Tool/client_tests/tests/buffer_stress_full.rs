@@ -261,11 +261,9 @@ fn all_buffers_full_fill_hold_10s_with_full_log() {
             format!("name={} bytes={} seed={}", case.name, pattern.len(), seed),
         );
 
-        let fill_result = if buffer.is_host_visible() {
-            device.upload_buffer(&buffer, &pattern)
-        } else {
-            device.upload_buffer(&buffer, &pattern)
-        };
+        // Both host-visible and device-local buffers go through the same
+        // upload path today; the branch is kept as documentation of intent.
+        let fill_result = device.upload_buffer(&buffer, &pattern);
         match fill_result {
             Ok(_) => log.line(
                 "FILL_OK",
@@ -341,7 +339,7 @@ fn all_buffers_full_fill_hold_10s_with_full_log() {
             let _ = buf.size();
             let _ = buf.has_gpu_backing();
             alive += 1;
-            if heartbeat <= 10 || heartbeat % 5 == 0 {
+            if heartbeat <= 10 || heartbeat.is_multiple_of(5) {
                 log.line(
                     "HOLD_HEARTBEAT_BUFFER",
                     format!(

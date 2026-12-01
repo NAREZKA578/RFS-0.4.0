@@ -1,3 +1,4 @@
+#![allow(clippy::chunks_exact_to_as_chunks)] // byte-buffer tests keep the explicit stride
 //! Does the shadow pass put the scene into the shadow map?
 //!
 //! The shadow pass used to be a set of CPU-side descriptions with no native

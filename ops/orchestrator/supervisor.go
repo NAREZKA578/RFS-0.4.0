@@ -219,6 +219,9 @@ func (s *Supervisor) Close() error {
 // window, it is cancelled first: an explicit start is the newer intent
 // (Bug №774).
 func (s *Supervisor) Start(name string, p *Profile) error {
+	if err := ValidateProfileName(name); err != nil {
+		return err
+	}
 	s.cancelPendingRestart(name)
 
 	s.mu.Lock()

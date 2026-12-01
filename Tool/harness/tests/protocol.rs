@@ -57,8 +57,8 @@ fn packet_type_wire_discriminants_are_positional_and_pinned() {
     // ignoring the explicit `= N` values; postcard (bug №732) keeps the same
     // property — an enum encodes as the varint ordinal of the declaration
     // order. Pin that order here so a reorder, insert or delete fails THIS
-    // test instead of silently corrupting the wire — any change below
-    // requires a PROTOCOL_VERSION bump.
+    // test instead of silently corrupting the wire — moving any EXISTING code
+    // below requires a PROTOCOL_VERSION bump; appending a new tail does not.
     let cases: &[(PacketType, u32)] = &[
         (PacketType::Connect, 0),
         (PacketType::ConnectAccept, 1),
@@ -90,6 +90,9 @@ fn packet_type_wire_discriminants_are_positional_and_pinned() {
         (PacketType::ConnectChallenge, 20),
         (PacketType::ConnectConfirm, 21),
         (PacketType::LayerSync, 22),
+        // Stage III / 6.4: appended weather state, same rule as the tails
+        // above — no earlier variant moved, so no PROTOCOL_VERSION bump.
+        (PacketType::Weather, 23),
     ];
     for (variant, expected) in cases {
         let bytes = <PacketType as Serializable>::serialize(variant).unwrap();

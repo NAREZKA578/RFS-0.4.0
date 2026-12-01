@@ -80,25 +80,33 @@ fn diffuse_usage_maps_to_sampled() {
         TextureUsage::Sampled,
     ];
     for usage in sampled_only {
-        assert_eq!(RhiTextureUsage::from(usage), RhiTextureUsage::SAMPLED);
+        assert_eq!(
+            RhiTextureUsage::from(usage),
+            RhiTextureUsage::SAMPLED | RhiTextureUsage::TRANSFER_DST,
+            "sampled textures are uploaded from CPU data, so they need TRANSFER_DST"
+        );
     }
     // Bug 116: Storage must keep STORAGE bit in addition to SAMPLED.
     assert_eq!(
         RhiTextureUsage::from(TextureUsage::Storage),
-        RhiTextureUsage::SAMPLED | RhiTextureUsage::STORAGE
+        RhiTextureUsage::SAMPLED | RhiTextureUsage::STORAGE | RhiTextureUsage::TRANSFER_DST
     );
 }
 
 #[test]
 fn depth_usage_maps_to_depth_stencil_sampled() {
-    let expected = RhiTextureUsage::DEPTH_STENCIL_ATTACHMENT | RhiTextureUsage::SAMPLED;
+    let expected = RhiTextureUsage::DEPTH_STENCIL_ATTACHMENT
+        | RhiTextureUsage::SAMPLED
+        | RhiTextureUsage::TRANSFER_DST;
     assert_eq!(RhiTextureUsage::from(TextureUsage::Depth), expected);
     assert_eq!(RhiTextureUsage::from(TextureUsage::Stencil), expected);
 }
 
 #[test]
 fn render_target_usage_maps_to_color_attachment_sampled() {
-    let expected = RhiTextureUsage::COLOR_ATTACHMENT | RhiTextureUsage::SAMPLED;
+    let expected = RhiTextureUsage::COLOR_ATTACHMENT
+        | RhiTextureUsage::SAMPLED
+        | RhiTextureUsage::TRANSFER_DST;
     assert_eq!(RhiTextureUsage::from(TextureUsage::RenderTarget), expected);
 }
 

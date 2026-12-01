@@ -1,5 +1,6 @@
 use anyhow::Result;
 use rfs_core::packet::{InputActions, InputPacket, ServerCommand};
+use rfs_core::time::FIXED_DT;
 use rfs_net::*;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -7,6 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{info, warn};
+
+/// STATION-02: how long a bot holds one post before swapping, in server ticks
+/// (30 Hz). Eight seconds each way keeps the fleet sailing and shooting half
+/// the time apiece without flapping station commands onto the reliable channel.
+const STATION_SWITCH_TICKS: u64 = 240;
 
 // Plan №19.1: bot harness, no render. Many bot clients spread across ships,
 // measuring server tick cost and per-client traffic as bots scale 20 -> 200.
@@ -142,8 +148,13 @@ impl BotReport {
 struct WorldView {
     /// A Gun station on the bot's own ship, if it found one.
     gun: Option<rfs_core::entity::EntityId>,
+    /// A Helm station on the bot's own ship. STATION-02: only the helm
+    /// occupant may steer, so the bot has to take the wheel to sail.
+    helm: Option<rfs_core::entity::EntityId>,
     /// Whether the bot is sitting in that gun right now.
     at_gun: bool,
+    /// Whether the bot is sitting at the helm right now.
+    at_helm: bool,
     /// Position of an enemy ship to aim at, if any is in sight.
     target: Option<rfs_core::math::Vec3f>,
 }
@@ -179,7 +190,7 @@ fn scan_world(snapshot: &Snapshot, connection_id: Option<u32>) -> WorldView {
         .map(|s| s.stations.clone())
         .unwrap_or_default();
 
-    let gun = stations.into_iter().find(|sid| {
+    let gun = stations.iter().copied().find(|sid| {
         snapshot
             .entities
             .iter()
@@ -189,24 +200,30 @@ fn scan_world(snapshot: &Snapshot, connection_id: Option<u32>) -> WorldView {
             .unwrap_or(false)
     });
 
-    // Occupation is confirmed by the server echoing it back: `current_station`
-    // is set only after `occupy_station` succeeds, so this cannot be faked by
-    // the bot sending the command and hoping.
-    let at_gun = gun
-        .and_then(|sid| {
-            snapshot
-                .entities
-                .iter()
-                .find(|e| {
-                    e.player_data
-                        .as_ref()
-                        .map(|p| p.player_id == me)
-                        .unwrap_or(false)
-                })
-                .and_then(|e| e.player_data.as_ref())
-                .map(|p| p.current_station == Some(sid))
+    let helm = stations.iter().copied().find(|sid| {
+        snapshot
+            .entities
+            .iter()
+            .find(|e| e.entity_id == *sid)
+            .and_then(|e| e.station_data.as_ref())
+            .map(|s| s.station_type == rfs_core::packet::StationType::Helm)
+            .unwrap_or(false)
+    });
+
+    let my_station = snapshot
+        .entities
+        .iter()
+        .find(|e| {
+            e.player_data
+                .as_ref()
+                .map(|p| p.player_id == me)
+                .unwrap_or(false)
         })
-        .unwrap_or(false);
+        .and_then(|e| e.player_data.as_ref())
+        .and_then(|p| p.current_station);
+
+    let at_gun = gun == my_station;
+    let at_helm = helm == my_station;
 
     // Aim at the nearest OTHER ship. Cycling is unnecessary: the ships are
     // static in this scenario, so the nearest one stays the nearest one, and a
@@ -232,7 +249,9 @@ fn scan_world(snapshot: &Snapshot, connection_id: Option<u32>) -> WorldView {
 
     WorldView {
         gun,
+        helm,
         at_gun,
+        at_helm,
         target,
     }
 }
@@ -310,7 +329,12 @@ async fn run_bot(
     // Bug №175: load realism. See `scan_world` for why a bot that only sends
     // symmetric input measures an idle world.
     let mut world = WorldView::default();
-    let mut entered_gun = false;
+    // STATION-02: only the helm occupant may steer and only the gun occupant
+    // may fire, so a bot parked at one post for the whole run would exercise
+    // half the paths and stop sailing. The bot alternates posts; this cooldown
+    // throttles the switch so one unlucky round trip cannot flood the reliable
+    // channel with station commands every tick.
+    let mut station_cooldown: u32 = 0;
     let mut fire_cooldown: u32 = 0;
 
     loop {
@@ -430,7 +454,7 @@ async fn run_bot(
 
                 let input = InputPacket {
                     tick,
-                    delta_time: 1.0 / 30.0,
+                    delta_time: FIXED_DT,
                     move_forward: throttle,
                     move_right: (phase * 0.5).cos() * 0.3,
                     move_up: 0.0,
@@ -447,22 +471,48 @@ async fn run_bot(
                 report.sent += 1;
                 tick = tick.wrapping_add(1);
 
-                // Bug №175: occupy the gun once we know which one it is.
-                // Firing requires occupation — the server rejects a shot from a
-                // non-occupant — so this has to land before the first round.
-                if !entered_gun {
-                    if let Some(gun) = world.gun {
-                        // The server ignores this field: `EnterStation` occupies
-                        // with the AUTHENTICATED connection's player id, never
-                        // with the client-supplied one (spoofable). So the bot
-                        // has nothing correct to put here, and nil is the
-                        // honest value — it says "not claiming an identity".
-                        client.send_command(ServerCommand::EnterStation {
-                            player: rfs_core::entity::EntityId::nil(),
-                            station: gun,
-                        });
-                        entered_gun = true;
+                // Bug №175 → STATION-02: move between the helm and the gun.
+                // The server now lets only the helm occupant steer, so a bot
+                // that never takes the wheel sends throttle into a void and
+                // the fleet stops moving — killing layers 0 and 2. Alternating
+                // keeps both the sailing and the combat paths loaded.
+                //
+                // Occupancy is confirmed by the server echoing `current_station`
+                // back (see `scan_world`), so the bot never assumes a move
+                // landed. A refused/failed switch retries after the cooldown.
+                if station_cooldown == 0 {
+                    let want_gun = (server_tick / STATION_SWITCH_TICKS) % 2 == 1;
+                    let desired = if want_gun { world.gun } else { world.helm };
+                    let current = if world.at_gun {
+                        world.gun
+                    } else if world.at_helm {
+                        world.helm
+                    } else {
+                        None
+                    };
+                    if desired.is_some() && desired != current {
+                        // One post per player: leave the current seat before
+                        // asking for the next one. Nothing to leave when the
+                        // bot is between posts already.
+                        if current.is_some() {
+                            client.send_command(ServerCommand::ExitStation {
+                                player: rfs_core::entity::EntityId::nil(),
+                            });
+                        }
+                        if let Some(station) = desired {
+                            // The server ignores this field: `EnterStation`
+                            // occupies with the AUTHENTICATED connection's
+                            // player id, never with the client-supplied one
+                            // (spoofable). Nil is the honest value.
+                            client.send_command(ServerCommand::EnterStation {
+                                player: rfs_core::entity::EntityId::nil(),
+                                station,
+                            });
+                        }
+                        station_cooldown = 8;
                     }
+                } else {
+                    station_cooldown -= 1;
                 }
 
                 // Bug №175: fire at an enemy ship. This is what loads layer 3

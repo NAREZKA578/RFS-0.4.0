@@ -15,7 +15,8 @@ use rfs_client::render::graph::node::RenderPassNode;
 use rfs_client::render::meshes::Mesh;
 use rfs_client::render::meshes::Vertex;
 use rfs_client::render::passes::geometry::{
-    build_uniforms, vertex_input_state, GeometryItem, GeometryPass, GeometryPassState, SharedState,
+    build_uniforms, geometry_shader_vertex_input_state, vertex_input_state, GeometryItem,
+    GeometryPass, GeometryPassState, SharedState,
 };
 use rfs_client::render::scene::Scene;
 use rfs_client::render::RenderContext;
@@ -296,6 +297,72 @@ fn the_vertex_layout_matches_the_vertex_struct_byte_for_byte() {
 }
 
 #[test]
+fn the_geometry_pipeline_declares_only_what_its_shader_consumes() {
+    let full = vertex_input_state();
+    let geometry = geometry_shader_vertex_input_state();
+
+    // The shared layout still has the tangent: shadow/forward/transparent/water
+    // shaders consume it. Only this pipeline drops it.
+    assert!(
+        full.attributes.iter().any(|a| a.location == 2),
+        "the shared layout lost the tangent; other passes would read wrong offsets"
+    );
+    assert_eq!(geometry.bindings, full.bindings, "the stride changed");
+    assert_eq!(
+        geometry
+            .attributes
+            .iter()
+            .map(|a| a.location)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 3, 4],
+        "the geometry pipeline still declares an attribute its shader cannot read"
+    );
+    for attribute in &geometry.attributes {
+        let original = full
+            .attributes
+            .iter()
+            .find(|a| a.location == attribute.location)
+            .expect("a geometry attribute is no longer in the shared layout");
+        assert_eq!(attribute.offset, original.offset);
+        assert_eq!(attribute.format, original.format);
+    }
+
+    // Pin the shader side too: a future edit that adds a consumed input at
+    // location 2 has to change the pipeline back, not leave the draw silently
+    // reading an undeclared attribute.
+    let wgsl = include_str!("../../../assets/shaders/geometry.wgsl");
+    let vs_in = wgsl
+        .split("struct VsIn")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("geometry.wgsl has no VsIn struct");
+    for location in [0, 1, 3, 4] {
+        assert!(
+            vs_in.contains(&format!("@location({location})")),
+            "the shader no longer consumes location {location}"
+        );
+    }
+    assert!(
+        !vs_in.contains("@location(2)"),
+        "the shader now consumes location 2; the pipeline must declare it again"
+    );
+
+    // The water pipeline in the same pass is the reason the shared layout still
+    // exists: its shader actually reads the tangent. Dropping location 2 for
+    // both pipelines turns a harmless warning into a validation ERROR.
+    let water_wgsl = include_str!("../../../assets/shaders/water_surface.wgsl");
+    let water_input = water_wgsl
+        .split("struct VertexInput")
+        .nth(1)
+        .and_then(|rest| rest.split('}').next())
+        .expect("water_surface.wgsl has no VertexInput struct");
+    assert!(
+        water_input.contains("@location(2)"),
+        "the water shader stopped consuming the tangent; revisit both layouts"
+    );
+}
+
+#[test]
 fn the_geometry_pass_records_a_full_draw_sequence() {
     let backend = create_backend(&rhi::RhiConfig::default()).expect("create backend");
     let devices = backend.enumerate_physical_devices().expect("enumerate");
@@ -411,7 +478,7 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
                 entry_point: "fs_main".into(),
             },
         ],
-        vertex_input_state: Some(vertex_input_state()),
+        vertex_input_state: Some(geometry_shader_vertex_input_state()),
         input_assembly_state: InputAssemblyState {
             topology: rhi::pipeline::graphics::PrimitiveTopology::TriangleList,
             ..Default::default()

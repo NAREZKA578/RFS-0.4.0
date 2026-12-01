@@ -24,6 +24,7 @@ pub(crate) struct PipelineCache {
 
 impl PipelineCache {
     /// Create a new pipeline cache, optionally seeded with initial data.
+    #[allow(dead_code)] // the persistent constructor is the one callers use today
     pub(crate) fn new(
         device: ash::Device,
         initial_data: Option<&[u8]>,

@@ -368,8 +368,8 @@ mod tests {
         for row in 0..placeholder.atlas_height() as usize {
             let src = row * w as usize;
             let dst = row * fonts.atlas_width as usize;
-            if &fonts.atlas[dst..dst + w as usize]
-                != &placeholder.atlas_pixels()[src..src + w as usize]
+            if fonts.atlas[dst..dst + w as usize]
+                != placeholder.atlas_pixels()[src..src + w as usize]
             {
                 return false;
             }

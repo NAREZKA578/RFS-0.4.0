@@ -285,9 +285,7 @@ impl Recorder {
                 } else {
                     D3D11_CLEAR_DEPTH
                 };
-                unsafe {
-                    ctx.ClearDepthStencilView(Some(&dsv.0), flags.0 as u32, *depth, *stencil as u8)
-                };
+                unsafe { ctx.ClearDepthStencilView(Some(&dsv.0), flags.0, *depth, *stencil as u8) };
                 Ok(())
             }
             Command::CopyBuffer { src, dst, regions } => {
@@ -469,12 +467,7 @@ impl Recorder {
                         D3D11_CLEAR_DEPTH
                     };
                     unsafe {
-                        ctx.ClearDepthStencilView(
-                            Some(&dsv.0),
-                            flags.0 as u32,
-                            *depth,
-                            *stencil as u8,
-                        )
+                        ctx.ClearDepthStencilView(Some(&dsv.0), flags.0, *depth, *stencil as u8)
                     };
                 }
                 break;

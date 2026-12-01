@@ -60,7 +60,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 fn open_vulkan_device(features: Features) -> Option<Device> {
-    let backend = VulkanBackend::new(&RhiConfig::default()).ok()?;
+    // Depth attachment layouts are a validation-level contract: using the
+    // separate depth layout without enabling the feature is accepted by the
+    // driver and reported only by the layer.
+    let config = RhiConfig {
+        validation: true,
+        ..Default::default()
+    };
+    let backend = VulkanBackend::new(&config).ok()?;
     let devices = backend.enumerate_physical_devices().ok()?;
     let desc = DeviceDesc {
         features,
@@ -100,6 +107,11 @@ fn vulkan_offscreen_indexed_depth_roundtrip() {
         eprintln!("skipped: no Vulkan backend/device on this machine");
         return;
     };
+    assert!(
+        rhi::validation_layer_active(),
+        "the depth attachment layout is only checked by the validator; \
+         without it this test cannot see an invalid render pass"
+    );
 
     const EXTENT: u32 = 64;
     let color = device
@@ -134,6 +146,7 @@ fn vulkan_offscreen_indexed_depth_roundtrip() {
         .expect("depth attachment view");
     assert!(depth_view.has_gpu_backing());
 
+    let errors_before_render_pass = rhi::validation_error_count();
     let render_pass = device
         .create_gpu_render_pass(&RenderPassDesc {
             attachments: vec![
@@ -155,7 +168,7 @@ fn vulkan_offscreen_indexed_depth_roundtrip() {
                     stencil_load_op: LoadOp::DontCare,
                     stencil_store_op: StoreOp::DontCare,
                     initial_layout: TextureLayout::Undefined,
-                    final_layout: TextureLayout::DepthAttachmentOptimal,
+                    final_layout: TextureLayout::DepthStencilAttachmentOptimal,
                 },
             ],
             subpasses: vec![SubpassDescription {
@@ -166,7 +179,7 @@ fn vulkan_offscreen_indexed_depth_roundtrip() {
                 }],
                 depth_stencil_attachment: Some(AttachmentReference {
                     attachment: 1,
-                    layout: TextureLayout::DepthAttachmentOptimal,
+                    layout: TextureLayout::DepthStencilAttachmentOptimal,
                 }),
                 ..Default::default()
             }],
@@ -174,6 +187,12 @@ fn vulkan_offscreen_indexed_depth_roundtrip() {
         })
         .expect("render pass");
     assert!(render_pass.has_gpu_backing());
+    assert_eq!(
+        rhi::validation_error_count(),
+        errors_before_render_pass,
+        "the depth attachment used a separate depth layout without enabling \
+         the feature"
+    );
 
     let framebuffer = device
         .create_gpu_framebuffer(&FramebufferDesc {

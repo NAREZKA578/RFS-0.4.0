@@ -117,10 +117,16 @@ fn vulkan_buffer_device_address() {
         buffer_device_address: true,
         ..Default::default()
     };
-    let Some(device) = open_vulkan_device(features) else {
+    let Some(device) = open_vulkan_device_with_validation(features, true) else {
         eprintln!("skipped: no Vulkan backend/device on this machine");
         return;
     };
+    assert!(
+        rhi::validation_layer_active(),
+        "a device-address buffer bound to memory without the allocation flag is \
+         reported only by the validator"
+    );
+    let errors_before_create = rhi::validation_error_count();
     let buffer = device
         .create_buffer(
             256,
@@ -130,6 +136,12 @@ fn vulkan_buffer_device_address() {
         .expect("the device-address buffer must be created");
     assert!(buffer.has_gpu_backing());
     assert!(buffer.device_address().is_some());
+    assert_eq!(
+        rhi::validation_error_count(),
+        errors_before_create,
+        "the buffer's memory was allocated without \
+         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT"
+    );
 }
 
 #[test]
@@ -258,12 +270,23 @@ fn vulkan_buffer_upload_to_device_local_buffer_via_staging() {
 fn vulkan_texture_upload_with_mip_chain() {
     // Bug №187: graceful skip instead of a panic — a machine without a Vulkan
     // loader/device falls out of the test as a skip, not as a red unit.
-    let Some(device) = open_vulkan_device(Features::default()) else {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
         eprintln!("skipped: no Vulkan backend/device on this machine");
         return;
     };
+    assert!(
+        rhi::validation_layer_active(),
+        "a copy into an image without TRANSFER_DST is reported only by the validator"
+    );
     let texture = device
-        .create_texture(64, 64, 1, Format::RGBA8_UNORM, TextureUsage::SAMPLED, 4)
+        .create_texture(
+            64,
+            64,
+            1,
+            Format::RGBA8_UNORM,
+            TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST,
+            4,
+        )
         .expect("the mip-chained texture must be created");
     assert!(texture.has_gpu_backing());
 
@@ -273,10 +296,16 @@ fn vulkan_texture_upload_with_mip_chain() {
     assert_eq!(texture.mip_size(3), (8, 8, 1));
     let data: Vec<u8> = (0..total).map(|i| (i & 0xff) as u8).collect();
 
+    let errors_before_upload = rhi::validation_error_count();
     device.upload_texture(&texture, &data).expect(
         "uploading a full mip chain must succeed; this test asserts nothing \
                  about the contents, so a discarded error here would leave it green \
                  while the upload did nothing at all",
+    );
+    assert_eq!(
+        rhi::validation_error_count(),
+        errors_before_upload,
+        "the mip upload copied into an image without TRANSFER_DST usage"
     );
     let view_desc = TextureViewDesc {
         texture: texture.clone(),
@@ -290,6 +319,30 @@ fn vulkan_texture_upload_with_mip_chain() {
     };
     let view = device.create_texture_view(&texture, &view_desc).unwrap();
     assert!(view.has_gpu_backing());
+}
+
+/// Negative control for the mip-chain upload: a texture without TRANSFER_DST
+/// must be refused before any command is recorded. The Vulkan layer reports
+/// the same mistake as `VUID-vkCmdCopyBufferToImage-dstImage-00177`, but an
+/// RHI that refuses it up front cannot depend on a validator being present.
+#[test]
+fn vulkan_upload_without_transfer_dst_is_refused_before_copying() {
+    let Some(device) = open_vulkan_device(Features::default()) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+    let texture = device
+        .create_texture(16, 16, 1, Format::RGBA8_UNORM, TextureUsage::SAMPLED, 1)
+        .expect("the sampled-only texture must be created");
+    let data = vec![0u8; 16 * 16 * 4];
+    let error = device
+        .upload_texture(&texture, &data)
+        .expect_err("an image that cannot be a copy destination must refuse an upload");
+    assert!(
+        error.to_string().contains("TRANSFER_DST"),
+        "the refusal must name the missing usage instead of failing later \
+         at the barrier or the copy: {error}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -908,14 +961,14 @@ fn vulkan_the_tracker_learns_where_an_upload_left_the_image() {
         "the readback named the wrong old layout for the image"
     );
 
-    // The readback moved the image into TRANSFER_SRC_OPTIMAL and did not put
-    // it back, so the tracker has to know that too — otherwise the next
-    // readback names a layout the image is no longer in.
+    // TRANSFER_SRC_OPTIMAL is only the layout of the copy itself. The command
+    // buffer puts the image back, and the tracker must follow it: a later
+    // render pass declares its own initial layout and cannot read this state.
     assert_eq!(
         device.texture_layout(&texture),
-        Some(TextureLayout::TransferSrcOptimal),
-        "the readback left the image in TRANSFER_SRC_OPTIMAL, and the tracker has \
-         to know that"
+        Some(TextureLayout::ShaderReadOnlyOptimal),
+        "the readback must restore the layout it found; leaving the image in \
+         TRANSFER_SRC_OPTIMAL makes the next draw submit against a stale layout"
     );
 }
 
@@ -939,10 +992,14 @@ fn vulkan_the_tracker_learns_where_an_upload_left_the_image() {
 fn vulkan_depth_stencil_upload_takes_the_plane_contiguous_contract() {
     // Bug №187: graceful skip instead of a panic — a machine without a Vulkan
     // loader/device falls out of the test as a skip, not as a red unit.
-    let Some(device) = open_vulkan_device(Features::default()) else {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
         eprintln!("skipped: no Vulkan backend/device on this machine");
         return;
     };
+    assert!(
+        rhi::validation_layer_active(),
+        "the depth/stencil barrier's aspect mask is only checked by the validator"
+    );
     let texture = device
         .create_texture(
             64,
@@ -975,9 +1032,15 @@ fn vulkan_depth_stencil_upload_takes_the_plane_contiguous_contract() {
                  layout",
     );
 
+    let errors_before_readback = rhi::validation_error_count();
     let read_back = device
         .download_texture(&texture, 0, 0)
         .expect("the readback must succeed");
+    assert_eq!(
+        rhi::validation_error_count(),
+        errors_before_readback,
+        "the readback barrier must name both depth and stencil aspects"
+    );
     assert_eq!(
         read_back.len(),
         depth_plane.len(),
@@ -1249,7 +1312,7 @@ fn vulkan_bytes_that_are_not_spirv_are_refused() {
         "bytes that are not SPIR-V must be refused here, not by the driver much \
          later and with a message about the shader"
     );
-    let text = format!("{}", result.err().expect("the refusal"));
+    let text = format!("{}", result.expect_err("the refusal"));
     assert!(
         text.contains("SPIR-V"),
         "the refusal should say what is wrong with the bytes, got: {text}"

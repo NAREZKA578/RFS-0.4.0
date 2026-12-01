@@ -168,6 +168,15 @@ pub fn unseal_mac<'a>(
     Some((seq, packet))
 }
 
+/// Largest forward step the replay window will believe. A packet is allowed
+/// to arrive before older ones (UDP reorder is real), but one authenticated
+/// datagram with a wildly future sequence must not be able to move the
+/// high-water mark past legitimate traffic — that was a self-inflicted denial
+/// of service: after a single far-future packet every honest sequence looked
+/// stale. 1024 matches the forward-jump bound the fragment assembler already
+/// uses for message ids.
+pub use crate::limits::MAX_REPLAY_JUMP;
+
 /// A 64-wide replay window, the classic anti-replay structure: bit `i` of
 /// `seen` says whether `highest - i` was accepted. Sequence numbers start
 /// at 1 on both senders; 0 is what the unsigned dialect repeats and never
@@ -180,16 +189,39 @@ pub struct ReplayWindow {
 }
 
 impl ReplayWindow {
+    /// Start a window whose sender is already at `seq` — a resumed session
+    /// whose high-water mark came from state, not from observing traffic.
+    pub fn starting_at(seq: u64) -> Self {
+        Self {
+            highest: seq,
+            seen: if seq == 0 { 0 } else { 1 },
+        }
+    }
+
     /// Whether this sequence may be applied now. Accepting a number marks
     /// it, so a second appearance refuses even inside the window.
     pub fn accept(&mut self, seq: u64) -> bool {
         if seq == 0 {
             return false;
         }
+        // Senders wrap MAX -> 1 (zero is reserved for the unsigned dialect).
+        // A small number right after a high-water mark near MAX is a new
+        // epoch, not a massively stale packet; start a fresh window on it.
+        if self.highest > u64::MAX - MAX_REPLAY_JUMP && seq <= MAX_REPLAY_JUMP {
+            self.highest = seq;
+            self.seen = 1;
+            return true;
+        }
         if seq > self.highest {
+            let shift = seq - self.highest;
+            // Anti-poison: refuse an implausible leap instead of letting one
+            // authenticated datagram make all later honest packets look old.
+            if shift > MAX_REPLAY_JUMP {
+                return false;
+            }
             // Everything older than the previous high falls out of the
             // window; a jump past it empties the mask entirely.
-            let shift = seq - self.highest;
+            let shift = shift as u32;
             self.seen = if shift >= 64 { 0 } else { self.seen << shift };
             self.seen |= 1;
             self.highest = seq;
@@ -205,6 +237,19 @@ impl ReplayWindow {
         }
         self.seen |= bit;
         true
+    }
+
+    /// Forget every sequence ever seen. Called only when the identity behind
+    /// the window is replaced — a new session, a new server instance, or a
+    /// fresh client socket — never as a reaction to an incoming packet.
+    pub fn reset(&mut self) {
+        self.highest = 0;
+        self.seen = 0;
+    }
+
+    /// Highest accepted sequence, for diagnostics and window hand-off tests.
+    pub fn highest(&self) -> u64 {
+        self.highest
     }
 }
 
@@ -375,5 +420,52 @@ mod auth_tests {
         // 99 is inside the window and unseen, then 100 must stay marked.
         assert!(window.accept(99));
         assert!(!window.accept(100));
+    }
+
+    #[test]
+    fn a_far_future_sequence_cannot_poison_the_window() {
+        let mut window = ReplayWindow::default();
+        assert!(window.accept(5));
+        assert!(
+            !window.accept(u64::MAX - 1),
+            "one absurd jump must not move the high-water mark"
+        );
+        assert_eq!(window.highest(), 5, "the rejected leap leaves no trace");
+        assert!(window.accept(6), "honest traffic still lands");
+        assert!(!window.accept(5), "and a real replay is still refused");
+    }
+
+    #[test]
+    fn a_jump_at_the_bound_is_allowed_but_one_more_is_not() {
+        let mut window = ReplayWindow::default();
+        assert!(window.accept(1));
+        assert!(window.accept(1 + MAX_REPLAY_JUMP));
+        assert_eq!(window.highest(), 1 + MAX_REPLAY_JUMP);
+        assert!(!window.accept(2), "the far side of the window fell out");
+    }
+
+    #[test]
+    fn resetting_the_window_opens_it_for_a_new_session() {
+        let mut window = ReplayWindow::default();
+        assert!(window.accept(900));
+        window.reset();
+        assert_eq!(window.highest(), 0);
+        assert!(window.accept(1), "a fresh session starts at its own seq 1");
+        assert!(
+            !window.accept(1),
+            "but replays in that session still refuse"
+        );
+    }
+
+    #[test]
+    fn a_sender_wrap_from_max_to_one_is_a_new_epoch() {
+        let mut window = ReplayWindow::starting_at(u64::MAX - 1);
+        assert!(window.accept(u64::MAX));
+        assert!(window.accept(1), "the sender skips zero, so MAX wraps to 1");
+        assert!(!window.accept(1), "the wrapped number is already marked");
+        assert!(
+            !window.accept(u64::MAX),
+            "sequences from the previous epoch are now stale"
+        );
     }
 }

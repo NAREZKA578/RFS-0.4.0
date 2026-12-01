@@ -63,7 +63,7 @@ pub fn compile_hlsl(source: &[u8], entry_point: &str, target: &str) -> crate::Rh
             "the compiler produced an empty container".into(),
         ));
     }
-    Ok(unsafe { std::slice::from_raw_parts(pointer as *const u8, size as usize) }.to_vec())
+    Ok(unsafe { std::slice::from_raw_parts(pointer as *const u8, size) }.to_vec())
 }
 
 fn error_text(blob: &Option<ID3DBlob>) -> Option<String> {
@@ -73,7 +73,7 @@ fn error_text(blob: &Option<ID3DBlob>) -> Option<String> {
         return None;
     }
     let pointer = unsafe { blob.GetBufferPointer() } as *const u8;
-    let slice = unsafe { std::slice::from_raw_parts(pointer, size as usize) };
+    let slice = unsafe { std::slice::from_raw_parts(pointer, size) };
     let end = slice.iter().position(|b| *b == 0).unwrap_or(slice.len());
     Some(String::from_utf8_lossy(&slice[..end]).into_owned())
 }

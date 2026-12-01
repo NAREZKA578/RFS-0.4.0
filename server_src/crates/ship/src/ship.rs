@@ -102,6 +102,34 @@ pub struct HitMark {
     pub damage: f32,
 }
 
+/// Stage III / 6.2: sea water already inside the hull, reduced to the two
+/// numbers the hydrostatic integrator needs. `water_level` in a compartment is
+/// a volume in the class's own water units; sea water weighs 1025 kg per unit.
+pub const FLOODING_WATER_DENSITY: f32 = 1025.0;
+
+/// Stage III / 6.2: a compartment whose capacity is at least this share of
+/// the ship's total is a main space (engine room, magazine, hold). Losing one
+/// of these completely is fatal, even before the whole hull has filled.
+pub const CRITICAL_COMPARTMENT_CAPACITY_SHARE: f32 = 0.2;
+
+/// Stage III / 6.2: fraction of the ship's total compartment capacity that,
+/// once shipped as water, means the hull is lost. Distinct from a single
+/// compartment's flooded threshold: this one decides whether the whole ship
+/// is gone.
+pub const TOTAL_LOSS_FILL_RATIO: f32 = 0.7;
+
+/// Stage III / 6.2: the load shipped water puts on a hull.
+///
+/// A view, not a second copy: both numbers are derived from the live
+/// `ShipState` every tick, so pumping water out immediately lightens the ship.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FloodingLoad {
+    /// Mass of the water inside the hull, kg.
+    pub water_mass: f32,
+    /// Mass-weighted centre of that water in the SHIP'S LOCAL frame.
+    pub center_of_mass: Vec3f,
+}
+
 impl Default for ShipState {
     fn default() -> Self {
         Self {
@@ -516,7 +544,14 @@ impl Ship {
     }
 
     fn check_sinking(&self, dt: f32, state: &mut ShipState) {
-        if state.health <= 0.0 && !state.is_sinking {
+        // Stage III / 6.2: a ship can be lost by water alone. Health is still
+        // the old trigger, but two flooding outcomes now start the same clock:
+        // most of the hull's capacity is water, or one main space is gone
+        // completely. Both are read from the tick copy after the pumps ran.
+        let (water, capacity, critical_space_lost) = self.flooding_loss_inputs(state);
+        let lost_by_flooding =
+            capacity > 0.0 && (water / capacity > TOTAL_LOSS_FILL_RATIO || critical_space_lost);
+        if (state.health <= 0.0 || lost_by_flooding) && !state.is_sinking {
             state.is_sinking = true;
             state.sink_timer = 30.0;
         }
@@ -990,8 +1025,101 @@ impl Ship {
             .sum()
     }
 
+    /// Stage III / 6.2: the numbers `check_sinking` needs from the live
+    /// compartments. A "main space" is one holding at least a fifth of the
+    /// ship's water capacity; no new flag is added to `ShipState` or the wire.
+    fn flooding_loss_inputs(&self, state: &ShipState) -> (f32, f32, bool) {
+        let mut entries: Vec<_> = state.compartment_states.iter().collect();
+        entries.sort_unstable_by_key(|(id, _)| id.0);
+
+        let mut water = 0.0_f32;
+        let mut capacity = 0.0_f32;
+        for (_, cs) in &entries {
+            let amount = if cs.water_level.is_finite() && cs.water_level > 0.0 {
+                cs.water_level
+            } else {
+                0.0
+            };
+            let max = if cs.max_water_level.is_finite() && cs.max_water_level > 0.0 {
+                cs.max_water_level
+            } else {
+                0.0
+            };
+            water += amount;
+            capacity += max;
+        }
+
+        let critical_threshold = capacity * CRITICAL_COMPARTMENT_CAPACITY_SHARE;
+        let critical_space_lost = entries.iter().any(|(_, cs)| {
+            let amount = if cs.water_level.is_finite() {
+                cs.water_level.max(0.0)
+            } else {
+                0.0
+            };
+            let max = if cs.max_water_level.is_finite() {
+                cs.max_water_level.max(0.0)
+            } else {
+                0.0
+            };
+            max >= critical_threshold && amount >= max
+        });
+        (water, capacity, critical_space_lost)
+    }
+
+    /// Stage III / 6.2: the mass and centre of gravity of the water the ship
+    /// is carrying right now. Water is not a HUD flag: it is displacement that
+    /// the hull has to support, at the place where it actually sits.
+    ///
+    /// The state map is hashed, so the entries are sorted before the weighted
+    /// sum — floating-point addition is order-sensitive and a replay must not
+    /// depend on the hash seed.
+    pub fn flooding_load(&self) -> FloodingLoad {
+        self.flooding_load_from(&self.state.read())
+    }
+
+    /// The same view over a caller-owned tick copy. The sim takes its copy
+    /// after the flooding/pumping pass and before the integrator runs, so the
+    /// physics sees THIS tick's water instead of last tick's.
+    pub fn flooding_load_from(&self, state: &ShipState) -> FloodingLoad {
+        let mut entries: Vec<_> = state.compartment_states.iter().collect();
+        entries.sort_unstable_by_key(|(id, _)| id.0);
+
+        let mut mass = 0.0_f32;
+        let mut weighted = Vec3f::ZERO;
+        for (id, compartment_state) in entries {
+            let Some(compartment) = self.compartments.get(id) else {
+                continue;
+            };
+            let amount = if compartment_state.water_level.is_finite() {
+                compartment_state.water_level.max(0.0)
+            } else {
+                0.0
+            };
+            if amount <= 0.0 {
+                continue;
+            }
+            let water_mass = amount * FLOODING_WATER_DENSITY;
+            weighted += compartment.water_centroid(compartment_state) * water_mass;
+            mass += water_mass;
+        }
+
+        if mass.is_finite() && mass > 0.0 && weighted.is_finite() {
+            FloodingLoad {
+                water_mass: mass,
+                center_of_mass: weighted / mass,
+            }
+        } else {
+            FloodingLoad::default()
+        }
+    }
+
     pub fn is_operational(&self) -> bool {
         self.state.read().health > 0.0 && !self.state.read().is_sinking
+    }
+
+    /// Stage III / 6.1: the machinery state the motion integrator reads.
+    pub fn mobility_factors(&self) -> (f32, f32) {
+        state_mobility_factors(&self.state.read())
     }
 
     /// Bug №701: the raw sinking flag, without the "operational" reading on
@@ -1002,6 +1130,57 @@ impl Ship {
     pub fn is_sinking(&self) -> bool {
         self.state.read().is_sinking
     }
+}
+
+/// Stage III / 6.1: turn the live station states into the two mobility inputs
+/// the hull integrator needs — propulsion and steering, each in `[0, 1]`.
+///
+/// The tick copy of `ShipState` is the single source of truth: damage lowers
+/// station health, pumping/fire can take a post out of service, and repair
+/// brings it back. A ship with no engine or helm posts is legacy data: it
+/// keeps the old full-authority behaviour rather than being immobilized by
+/// an absent record. A non-finite health or maximum is ignored the same way.
+pub fn state_mobility_factors(state: &ShipState) -> (f32, f32) {
+    let mut entries: Vec<_> = state.station_states.iter().collect();
+    entries.sort_unstable_by_key(|(id, _)| id.0);
+
+    let mut engine_health = 0.0_f32;
+    let mut engines = 0usize;
+    let mut helm_health = 0.0_f32;
+    let mut helms = 0usize;
+    for (_, station) in entries {
+        let health = if station.health.is_finite()
+            && station.max_health.is_finite()
+            && station.max_health > 0.0
+        {
+            (station.health / station.max_health).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        match station.station_type {
+            StationType::Engine => {
+                engine_health += health;
+                engines += 1;
+            }
+            StationType::Helm => {
+                helm_health += health;
+                helms += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let propulsion = if engines > 0 {
+        engine_health / engines as f32
+    } else {
+        1.0
+    };
+    let steering = if helms > 0 {
+        helm_health / helms as f32
+    } else {
+        1.0
+    };
+    (propulsion, steering)
 }
 
 impl DamageTarget for Ship {
@@ -1740,6 +1919,208 @@ mod tests {
         assert!(
             !s.set_compartment_seal(EntityId::new(9999), true),
             "an unknown compartment was acked"
+        );
+    }
+
+    /// Stage III / 6.1: a dead engine and a healthy one average to half
+    /// thrust; a destroyed helm costs steering. Sorted by ID so the result is
+    /// independent of hash order, and missing/non-finite records read as 1.
+    #[test]
+    fn machinery_factors_come_from_station_state() {
+        let mut state = ShipState::default();
+        assert_eq!(
+            state_mobility_factors(&state),
+            (1.0, 1.0),
+            "a ship with no station records must keep the old full authority"
+        );
+
+        let engine = StationState {
+            station_type: StationType::Engine,
+            ..Default::default()
+        };
+        let destroyed_engine = StationState {
+            station_type: StationType::Engine,
+            health: 0.0,
+            is_operational: false,
+            ..Default::default()
+        };
+        let helm = StationState {
+            station_type: StationType::Helm,
+            ..Default::default()
+        };
+        state.station_states.insert(EntityId::new(10), engine);
+        state
+            .station_states
+            .insert(EntityId::new(11), destroyed_engine);
+        state.station_states.insert(EntityId::new(12), helm);
+        assert_eq!(state_mobility_factors(&state), (0.5, 1.0));
+
+        let repaired = state.station_states.get_mut(&EntityId::new(11)).unwrap();
+        repaired.health = repaired.max_health;
+        assert_eq!(state_mobility_factors(&state), (1.0, 1.0));
+
+        let nan = state.station_states.get_mut(&EntityId::new(10)).unwrap();
+        nan.health = f32::NAN;
+        assert_eq!(
+            state_mobility_factors(&state),
+            (1.0, 1.0),
+            "a non-finite health must not become a mobility factor"
+        );
+    }
+
+    /// Two side-by-side compartments with different vertical extents, so the
+    /// mass-weighted centre is neither the box centre nor a simple average.
+    fn ship_with_side_compartments() -> Ship {
+        let compartment = |name: &str, min: Vec3f, max: Vec3f| CompartmentTemplate {
+            name: name.to_string(),
+            local_bounds: CoreBounds::new(min, max),
+            max_water_level: 100.0,
+            pump_capacity: 0.0,
+            connected_compartments: Vec::new(),
+            bulkheads: Vec::new(),
+            stations: Vec::new(),
+        };
+        let cfg = ShipConfig {
+            max_health: 10000.0,
+            compartments: vec![
+                compartment(
+                    "port",
+                    Vec3f::new(-12.0, -4.0, -10.0),
+                    Vec3f::new(-4.0, 0.0, 10.0),
+                ),
+                compartment(
+                    "starboard",
+                    Vec3f::new(4.0, -2.0, -10.0),
+                    Vec3f::new(12.0, 2.0, 10.0),
+                ),
+            ],
+            ..Default::default()
+        };
+        Ship::new(cfg, EntityId::new(1), Arc::new(DamageSystem::new()))
+    }
+
+    /// Stage III / 6.2: water is displacement at a place. Two partly filled
+    /// compartments must report one total mass and a mass-weighted centre that
+    /// sits between them, pulled toward the fuller one.
+    #[test]
+    fn flooding_load_weights_water_by_where_it_sits() {
+        let ship = ship_with_side_compartments();
+        assert_eq!(
+            ship.flooding_load(),
+            FloodingLoad::default(),
+            "a dry hull must not invent a water load"
+        );
+
+        let mut state = ship.get_state();
+        state
+            .compartment_states
+            .get_mut(&EntityId::new(1001))
+            .expect("port compartment exists")
+            .water_level = 100.0;
+        state
+            .compartment_states
+            .get_mut(&EntityId::new(1002))
+            .expect("starboard compartment exists")
+            .water_level = 50.0;
+        ship.apply_state(state);
+
+        let load = ship.flooding_load();
+        assert_eq!(load.water_mass, 150.0 * FLOODING_WATER_DENSITY);
+        let expected_x = (-8.0 * 100.0 + 8.0 * 50.0) / 150.0;
+        let expected_y = (-2.0 * 100.0 - 1.0 * 50.0) / 150.0;
+        assert!(
+            (load.center_of_mass.x - expected_x).abs() < 1e-4,
+            "the lateral centre ignored where the water was: {:?}",
+            load.center_of_mass
+        );
+        assert!(
+            (load.center_of_mass.y - expected_y).abs() < 1e-4,
+            "a water column must sit halfway up its filled part: {:?}",
+            load.center_of_mass
+        );
+    }
+
+    /// Stage III / 6.2: an unusable water amount is not an infinite load, and
+    /// pumping the good compartment out returns the hull to dry ballast.
+    #[test]
+    fn a_non_finite_water_amount_does_not_become_a_load() {
+        let ship = ship_with_side_compartments();
+        let mut state = ship.get_state();
+        state
+            .compartment_states
+            .get_mut(&EntityId::new(1001))
+            .expect("port compartment exists")
+            .water_level = f32::NAN;
+        state
+            .compartment_states
+            .get_mut(&EntityId::new(1002))
+            .expect("starboard compartment exists")
+            .water_level = 50.0;
+        ship.apply_state(state);
+        let load = ship.flooding_load();
+        assert_eq!(load.water_mass, 50.0 * FLOODING_WATER_DENSITY);
+        assert!(
+            load.center_of_mass.is_finite(),
+            "a NaN water level leaked into the centre of gravity"
+        );
+
+        let mut state = ship.get_state();
+        state
+            .compartment_states
+            .get_mut(&EntityId::new(1002))
+            .expect("starboard compartment exists")
+            .water_level = 0.0;
+        ship.apply_state(state);
+        assert_eq!(ship.flooding_load(), FloodingLoad::default());
+    }
+
+    /// Stage III / 6.2: a completely flooded main space is fatal even while
+    /// the rest of the ship is dry and health is untouched.
+    #[test]
+    fn a_full_main_space_sinks_a_healthy_ship() {
+        let ship = ship_with_side_compartments();
+        let mut state = ship.get_state();
+        state
+            .compartment_states
+            .get_mut(&EntityId::new(1001))
+            .expect("port compartment exists")
+            .water_level = 100.0;
+        assert!(state.health > 0.0, "the fixture is supposed to be healthy");
+        ship.update(0.1, &mut state);
+        assert!(
+            state.is_sinking,
+            "a flooded main space left a healthy ship afloat"
+        );
+        assert!(
+            (state.sink_timer - (30.0 - 0.1)).abs() < 1e-4,
+            "the new trigger must use the same 30 s clock as hull damage: {}",
+            state.sink_timer
+        );
+    }
+
+    /// Stage III / 6.2: widespread flooding sinks, partial flooding does not.
+    #[test]
+    fn widespread_flooding_sinks_but_partial_flooding_does_not() {
+        let ship = ship_with_side_compartments();
+        let mut state = ship.get_state();
+        for cs in state.compartment_states.values_mut() {
+            cs.water_level = 80.0;
+        }
+        ship.update(0.1, &mut state);
+        assert!(
+            state.is_sinking,
+            "80 % of the ship's capacity flooded and it stayed afloat"
+        );
+
+        let ship = ship_with_side_compartments();
+        let mut state = ship.get_state();
+        for cs in state.compartment_states.values_mut() {
+            cs.water_level = 50.0;
+        }
+        ship.update(0.1, &mut state);
+        assert!(
+            !state.is_sinking,
+            "a half-full ship should still be fighting"
         );
     }
 }

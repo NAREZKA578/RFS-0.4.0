@@ -40,6 +40,12 @@ pub struct PresentSceneColorPass {
     command_scratch: Vec<Command>,
 }
 
+impl Default for PresentSceneColorPass {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PresentSceneColorPass {
     pub fn new() -> Self {
         let mut base = BaseRenderPass::new("present_scene_color");

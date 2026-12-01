@@ -16,6 +16,7 @@ parking_lot = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+getrandom = { workspace = true }
 
 [lib]
 name = "rfs_server"

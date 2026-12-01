@@ -6,6 +6,7 @@ rem  What this builds, in order:
 rem   1. the root workspace     (rfs-client + rhi, examples, test targets)
 rem   2. server_src workspace   (core, damage, net, server, ship, sim, stress)
 rem   3. Tool workspace         (harness + client_tests + wireaudit)
+rem   4. Go supervisor          (ops/orchestrator: go vet + go build)
 rem
 rem  What this deliberately does NOT do:
 rem   - it runs no tests: the client_tests suite renders on the GPU, and
@@ -28,14 +29,14 @@ rem ============================================================
 setlocal
 cd /d "%~dp0"
 
-echo [1/3] root workspace: rfs-client + rhi + examples + test targets
+echo [1/4] root workspace: rfs-client + rhi + examples + test targets
 cargo build --workspace --all-targets
 if errorlevel 1 (
     echo FAILED at step 1: the root workspace did not build.
     goto failed
 )
 
-echo [2/3] server_src workspace: core, damage, net, server, ship, sim, stress
+echo [2/4] server_src workspace: core, damage, net, server, ship, sim, stress
 pushd server_src
 cargo build --workspace --all-targets
 if errorlevel 1 (
@@ -45,7 +46,7 @@ if errorlevel 1 (
 )
 popd
 
-echo [3/3] Tool workspace: harness + client_tests + wireaudit
+echo [3/4] Tool workspace: harness + client_tests + wireaudit
 pushd Tool
 cargo build --workspace --all-targets
 if errorlevel 1 (
@@ -55,7 +56,23 @@ if errorlevel 1 (
 )
 popd
 
-echo DONE: every crate built, 0 errors.
+echo [4/4] Go supervisor: go vet + go build
+pushd ops\orchestrator
+go vet ./...
+if errorlevel 1 (
+    popd
+    echo FAILED at step 4: go vet did not pass.
+    goto failed
+)
+go build ./...
+if errorlevel 1 (
+    popd
+    echo FAILED at step 4: the Go supervisor did not build.
+    goto failed
+)
+popd
+
+echo DONE: every crate and the Go supervisor built, 0 errors.
 exit /b 0
 
 :failed

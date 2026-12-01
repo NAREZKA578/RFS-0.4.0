@@ -170,7 +170,7 @@ fn a_filtering_sampler_over_a_depth_texture_is_refused() {
          (VUID-vkCmdDraw-None-08611); the RHI must refuse it, not hand it to \
          the driver"
     );
-    let message = result.err().expect("an error").to_string();
+    let message = result.expect_err("an error").to_string();
     assert!(
         message.contains("comparison sampler"),
         "the refusal must name the reason, got: {message}"

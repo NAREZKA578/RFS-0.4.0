@@ -1,11 +1,12 @@
 use crate::bandwidth::{BandwidthLimiter, BandwidthTracker};
 use crate::channel::{Channel, ChannelConfig};
-use crate::fragment::{make_fragments, FragmentAssembler, FRAGMENT_HEADER_SIZE};
+use crate::command::{CommandAdmission, CommandGate};
+use crate::fragment::{make_fragments, FragmentAssembler, FragmentBudget, FRAGMENT_HEADER_SIZE};
 use crate::snapshot::LAYER_COUNT;
 use parking_lot::Mutex;
 use rfs_core::packet::*;
 use rfs_core::time::TICK_RATE;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -247,9 +248,10 @@ pub struct Connection {
     /// `reported_applied` itself — the applied-lag gauge needs this one bit
     /// to know it holds a datapoint and not the pre-first-report void.
     report_seen: AtomicBool,
-    /// Bug №700: this connection's outbound auth sequence. Starts at 1 — a
-    /// zero sequence is the unsigned dialect — and skips 0 on wrap.
-    pub(crate) wire_seq: Mutex<u64>,
+    /// Stage I: the outbound HMAC sequence is no longer per connection.
+    /// The handshake and every admitted send share one per-address counter in
+    /// `WireAuth`, so a fresh connection cannot restart behind the client's
+    /// replay window. See `server::next_out_seq`.
     /// Bug №216: this connection's session number. Minted once by whoever
     /// creates the connection and communicated to the client inside
     /// `ConnectAcceptPacket`; every inbound Heartbeat/Input/Command must echo
@@ -257,6 +259,21 @@ pub struct Connection {
     /// means "not negotiated yet" — the client carries that only before its
     /// first accept.
     session: Mutex<u128>,
+    /// Stage II: per-connection command dedup and rate limit. Kept on the
+    /// connection (not in an address-keyed server table) so a reconnect gets
+    /// a fresh budget and a dropped client leaves no residue behind.
+    command_gate: Mutex<CommandGate>,
+    /// Stage I: per-connection resync quota. An authenticated client should not
+    /// be able to force repeated full-layer rebuilds by spamming requests.
+    resync_gate: Mutex<crate::limits::RateWindow>,
+    /// Stage I: one rolling counter PER admitted packet type. The type gate is
+    /// checked after the session echo, so a spoofed source cannot spend a
+    /// legitimate client's allowance.
+    packet_rates: Mutex<HashMap<u8, crate::limits::RateWindow>>,
+    /// Stage I: when the expensive static map was last serialized for this
+    /// client. Retried Connects still get a cheap accept; they no longer rebuild
+    /// the whole description on every retry.
+    map_description_sent_at: Mutex<Option<Instant>>,
 }
 
 /// Bug №216: the session value meaning "no session negotiated". The accept
@@ -265,7 +282,19 @@ pub struct Connection {
 pub const SESSION_UNSET: u128 = 0;
 
 impl Connection {
-    pub fn new(id: u32, addr: SocketAddr, mut config: ConnectionConfig) -> Self {
+    pub fn new(id: u32, addr: SocketAddr, config: ConnectionConfig) -> Self {
+        Self::new_with_fragment_budget(id, addr, config, Arc::new(FragmentBudget::default()))
+    }
+
+    /// Stage I: all connections owned by one server share a single fragment
+    /// byte budget. Standalone callers (clients, tests) get the default via
+    /// [`Self::new`]; the server wires its shared handle in here.
+    pub fn new_with_fragment_budget(
+        id: u32,
+        addr: SocketAddr,
+        mut config: ConnectionConfig,
+        fragment_budget: Arc<FragmentBudget>,
+    ) -> Self {
         let channels = config
             .channels
             .iter()
@@ -320,18 +349,69 @@ impl Connection {
             ship_entity: Mutex::new(None),
             interest_entities: Mutex::new(Vec::new()),
             next_fragment_id: Mutex::new(0),
-            fragment_assembler: Mutex::new(FragmentAssembler::new()),
+            fragment_assembler: Mutex::new(FragmentAssembler::with_budget(fragment_budget)),
             reliable_hcr: Mutex::new(0),
             reliable_gaps: Mutex::new(BTreeSet::new()),
             bandwidth_limiter: limiter,
             resync_requests: Mutex::new([false; LAYER_COUNT]),
             reported_applied: Mutex::new([0; LAYER_COUNT]),
             report_seen: AtomicBool::new(false),
-            wire_seq: Mutex::new(0),
             // Bug №216: every connection mints its own session — never zero,
             // so an unset session cannot be forged by a value.
             session: Mutex::new(Uuid::new_v4().as_u128()),
+            command_gate: Mutex::new(CommandGate::default()),
+            resync_gate: Mutex::new(crate::limits::RateWindow::default()),
+            packet_rates: Mutex::new(HashMap::new()),
+            map_description_sent_at: Mutex::new(None),
         }
+    }
+
+    /// Stage II: decide whether one decoded Command may reach the game layer.
+    /// Called only after the session echo and the reliable-arrival verdict
+    /// have both passed, so the gate sees only commands from the right peer.
+    pub fn admit_command(&self, command_id: u64) -> CommandAdmission {
+        self.command_gate.lock().admit(command_id, Instant::now())
+    }
+
+    /// Stage I: whether one more packet of this type may enter dispatch.
+    ///
+    /// Types have independent windows so a heartbeat flood cannot starve game
+    /// input, and the caller must have already verified the session echo. The
+    /// table is bounded by the fixed `PacketType` domain; unknown wire values
+    /// never reach this method because the session gate refuses them first.
+    pub fn admit_packet_type(&self, kind: PacketType) -> bool {
+        let limit = crate::limits::max_packets_per_second(kind);
+        let mut rates = self.packet_rates.lock();
+        let window = rates
+            .entry(kind as u8)
+            .or_insert_with(|| crate::limits::RateWindow::new(Instant::now()));
+        window.admit(limit, crate::limits::PACKET_RATE_WINDOW, Instant::now())
+    }
+
+    /// Stage I: whether this connection may spend the server's resync work this
+    /// second. The gate is checked before the request flag is set.
+    pub fn admit_resync(&self) -> bool {
+        self.resync_gate.lock().admit(
+            crate::limits::MAX_RESYNC_PER_SECOND,
+            crate::limits::RESYNC_RATE_WINDOW,
+            Instant::now(),
+        )
+    }
+
+    /// Stage I: whether a retry needs the map again. The first send (no
+    /// timestamp yet) always goes; later retries are gated by a cooldown.
+    pub fn admit_map_description(&self, now: Instant) -> bool {
+        match *self.map_description_sent_at.lock() {
+            None => true,
+            Some(last) => {
+                now.saturating_duration_since(last)
+                    >= crate::limits::MAP_DESCRIPTION_RESEND_COOLDOWN
+            }
+        }
+    }
+
+    pub fn note_map_description_sent(&self) {
+        *self.map_description_sent_at.lock() = Some(Instant::now());
     }
 
     /// Bug №216: the session this connection negotiates. Inbound packets of
@@ -942,6 +1022,41 @@ impl Connection {
         }
     }
 
+    /// Stage III / 6.4: the match weather, sent beside the map on every
+    /// accept (and every retry of one). It is a handful of bytes, so unlike
+    /// the map it never needs fragmentation. Unreliable-sequenced is enough:
+    /// the server repeats it on each accept retry and a stale older weather
+    /// cannot overwrite a newer one at the client. A lost copy is recovered by
+    /// that retry, not by the sequencer.
+    pub fn send_weather(&self, weather: &rfs_core::weather::WeatherState) -> Vec<OutgoingPacket> {
+        let packet = WeatherPacket { weather: *weather };
+        let serialized = match rfs_core::packet::encode(&packet) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!("send_weather serialize failed, skipping: {e}");
+                return Vec::new();
+            }
+        };
+        if serialized.len() > max_payload_len(&self.config) {
+            warn!(
+                "send_weather payload {} exceeds {}, skipping",
+                serialized.len(),
+                max_payload_len(&self.config)
+            );
+            return Vec::new();
+        }
+        let seq = self.next_sequence();
+        let header = self.ack_header(
+            PacketType::Weather,
+            ChannelType::UnreliableSequenced,
+            seq,
+            serialized.len() as u16,
+        );
+        OutgoingPacket::raw(header, serialized)
+            .into_iter()
+            .collect()
+    }
+
     pub fn send_command_ack(
         &self,
         command_id: u64,
@@ -1092,6 +1207,19 @@ impl Connection {
     /// Returns the original packet type plus the full message bytes once complete.
     pub fn reassemble_fragment(&self, payload: &[u8]) -> Option<(PacketType, Vec<u8>)> {
         self.fragment_assembler.lock().push(payload)
+    }
+
+    /// Stage I: refuse a completed message whose nested session echo was
+    /// wrong and give its reserved bytes back to the shared budget.
+    pub fn discard_fragment_group(&self, orig_type: PacketType, msg_id: u32) {
+        self.fragment_assembler
+            .lock()
+            .discard_group(orig_type, msg_id);
+    }
+
+    /// Stage I: TTL maintenance does not depend on new traffic.
+    pub fn sweep_fragments(&self) {
+        self.fragment_assembler.lock().sweep();
     }
 
     /// Bug №167: the whole channel layer was never wired in, so `ack_bitfield`
@@ -2194,5 +2322,41 @@ mod pending_ack_report_tests {
             10,
             "the cumulative counter keeps its own meaning for other readers"
         );
+    }
+}
+
+/// Stage I: a byte budget bounds volume and `CommandGate` bounds command
+/// identity, but neither bounds a flood of DISTINCT packets of one harmless
+/// type. Every admitted type gets its own per-connection window.
+#[cfg(test)]
+mod packet_rate_gate_tests {
+    use super::*;
+
+    #[test]
+    fn each_packet_type_has_its_own_budget() {
+        let addr: SocketAddr = "127.0.0.1:30731".parse().unwrap();
+        let conn = Connection::new(1, addr, ConnectionConfig::default());
+        let limit = crate::limits::max_packets_per_second(PacketType::Input);
+        for _ in 0..limit {
+            assert!(conn.admit_packet_type(PacketType::Input));
+        }
+        assert!(
+            !conn.admit_packet_type(PacketType::Input),
+            "an input flood was never capped"
+        );
+        // Heartbeat traffic has a separate window: one type cannot spend it.
+        assert!(
+            conn.admit_packet_type(PacketType::Heartbeat),
+            "one packet type starved a different type's budget"
+        );
+    }
+
+    #[test]
+    fn resync_shares_the_existing_two_per_second_rule() {
+        let addr: SocketAddr = "127.0.0.1:30732".parse().unwrap();
+        let conn = Connection::new(2, addr, ConnectionConfig::default());
+        assert!(conn.admit_packet_type(PacketType::ResyncRequest));
+        assert!(conn.admit_packet_type(PacketType::ResyncRequest));
+        assert!(!conn.admit_packet_type(PacketType::ResyncRequest));
     }
 }

@@ -28,12 +28,12 @@ use ash::khr::win32_surface::Instance as Win32SurfaceLoader;
 use ash::vk;
 use std::sync::Arc;
 
-/// How long to wait for a semaphore that should already be signalled.
-///
-/// Bug #648. Used when draining the image-acquired semaphore after an acquire
-/// that returned SUBOPTIMAL: the spec guarantees the signal is there, so the
-/// timeout should never expire, but a hang is worse than a semaphore left
-/// pending and the difference is not worth a frozen application.
+// How long to wait for a semaphore that should already be signalled.
+//
+// Bug #648. Used when draining the image-acquired semaphore after an acquire
+// that returned SUBOPTIMAL: the spec guarantees the signal is there, so the
+// timeout should never expire, but a hang is worse than a semaphore left
+// pending and the difference is not worth a frozen application.
 // Binary semaphore drain uses a one-shot submission + fence; no timeline wait.
 
 /// A window surface, plus the loaders that can create and destroy it.
@@ -678,16 +678,19 @@ fn pick_extent(
     desired_width: u32,
     desired_height: u32,
 ) -> RhiResult<vk::Extent2D> {
-    // `current_extent == u32::MAX` is how a surface says "you choose".
-    if caps.current_extent.width != u32::MAX {
-        return Ok(caps.current_extent);
+    // `current_extent == u32::MAX` is how a surface says "you choose". A
+    // minimised window reports 0x0 instead: that is not a usable chain extent
+    // either, and handing it to Vulkan is
+    // VUID-VkSwapchainCreateInfoKHR-imageExtent-01689. Both fall through to the
+    // caller's request, clamped to what the surface can actually present.
+    let current = caps.current_extent;
+    if current.width != u32::MAX && current.width > 0 && current.height > 0 {
+        return Ok(current);
     }
     let clamp = |value: u32, lo: u32, hi: u32| {
-        if lo > hi {
-            value
-        } else {
-            value.max(lo).min(hi)
-        }
+        let lo = lo.max(1);
+        let hi = hi.max(lo);
+        value.max(1).clamp(lo, hi)
     };
     Ok(vk::Extent2D {
         width: clamp(
@@ -763,6 +766,11 @@ fn present_outcome(suboptimal: bool) -> RhiResult<()> {
 mod present_result {
     use super::present_outcome;
     use crate::error::RhiError;
+    use ash::vk;
+
+    fn ext(width: u32, height: u32) -> vk::Extent2D {
+        vk::Extent2D { width, height }
+    }
 
     /// Bug #640: a suboptimal present is out-of-date, not success.
     ///
@@ -786,5 +794,51 @@ mod present_result {
     #[test]
     fn an_ordinary_present_is_success() {
         assert!(present_outcome(false).is_ok());
+    }
+
+    fn caps(
+        current: vk::Extent2D,
+        min: vk::Extent2D,
+        max: vk::Extent2D,
+    ) -> vk::SurfaceCapabilitiesKHR {
+        vk::SurfaceCapabilitiesKHR {
+            current_extent: current,
+            min_image_extent: min,
+            max_image_extent: max,
+            ..Default::default()
+        }
+    }
+
+    /// A minimised window reports 0x0 as its current extent. Passing that to
+    /// `vkCreateSwapchainKHR` is VUID-VkSwapchainCreateInfoKHR-imageExtent-01689,
+    /// which leaves the chain stale until the window is restored. The requested
+    /// extent, clamped to the surface limits, is the usable fallback.
+    #[test]
+    fn a_zero_surface_extent_never_reaches_the_swapchain() {
+        let caps = caps(ext(0, 0), ext(0, 0), ext(1600, 900));
+        let extent = super::pick_extent(&caps, 1600, 900).expect("a usable extent");
+        assert_eq!(
+            extent,
+            ext(1600, 900),
+            "the zero surface extent reached the swapchain"
+        );
+    }
+
+    /// The fix must not replace a real surface size with the caller's guess:
+    /// DPI and compositor changes make the surface the authority.
+    #[test]
+    fn a_live_surface_extent_is_honoured() {
+        let caps = caps(ext(800, 600), ext(1, 1), ext(1600, 900));
+        let extent = super::pick_extent(&caps, 1600, 900).expect("a usable extent");
+        assert_eq!(extent, ext(800, 600));
+    }
+
+    /// `u32::MAX` is the surface's "application chooses" answer; the request
+    /// still has to be clamped to what the surface can present.
+    #[test]
+    fn a_surface_without_a_current_extent_clamps_the_request() {
+        let caps = caps(ext(u32::MAX, u32::MAX), ext(320, 240), ext(1920, 1080));
+        let extent = super::pick_extent(&caps, 4000, 2000).expect("a usable extent");
+        assert_eq!(extent, ext(1920, 1080));
     }
 }

@@ -95,6 +95,10 @@ pub enum PacketType {
     /// older binary receiving it drops it at the type gate (degrade to the
     /// pre-№30 behavior); an older SENDER simply never emits it.
     LayerSync = 0x56,
+    /// Stage III / 6.4: the match's one authoritative weather state. Appended
+    /// after LayerSync so every earlier positional code stands; an older
+    /// reader drops it at the type gate and keeps playing in its old weather.
+    Weather = 0x57,
 }
 
 impl PacketType {
@@ -123,6 +127,7 @@ impl PacketType {
             0x54 => Self::ConnectChallenge,
             0x55 => Self::ConnectConfirm,
             0x56 => Self::LayerSync,
+            0x57 => Self::Weather,
             _ => return None,
         })
     }
@@ -260,10 +265,18 @@ pub trait Serializable: Serialize + for<'de> Deserialize<'de> {
     where
         Self: Sized,
     {
-        // Trailing bytes are refused here: postcard reads exactly the frame
-        // its varints asked for, and what is left over is a corrupt frame,
-        // not a second message.
-        postcard::from_bytes(data).map_err(encoding_error)
+        // Stage II: the comment above used to claim that postcard refuses
+        // trailing bytes. `from_bytes` does not — it decodes the first value
+        // and silently ignores the tail. Use `take_from_bytes` and insist the
+        // remainder is empty, so one payload slice is exactly one message.
+        let (value, rest) = postcard::take_from_bytes::<Self>(data).map_err(encoding_error)?;
+        if !rest.is_empty() {
+            return Err(bincode::Error::new(bincode::ErrorKind::Custom(format!(
+                "{} trailing bytes after the decoded payload",
+                rest.len()
+            ))));
+        }
+        Ok(value)
     }
 }
 
@@ -556,10 +569,10 @@ impl WireTransform {
         }
     }
 
-    /// Decode from the wire. `rot_axis` rides as two bits of a u8 — any value
-    /// >= 4 is corrupt or forged data (the encoder can only emit 0..3). Masking
-    /// it silently hides bad packets; fall back to IDENTITY instead, the same
-    /// way a degenerate quaternion normalizes to IDENTITY.
+    /// Decode from the wire. `rot_axis` rides as two bits of a u8 — a value of
+    /// four or more is corrupt or forged data (the encoder can only emit 0..3).
+    /// Masking it silently hides bad packets; fall back to IDENTITY instead,
+    /// the same way a degenerate quaternion normalizes to IDENTITY.
     pub fn into_transform(self) -> Transform {
         if self.rot_axis >= 4 {
             return Transform::IDENTITY;
@@ -1111,6 +1124,15 @@ pub struct MapDescriptionPacket {
     pub bounds_min: Vec3f,
     pub bounds_max: Vec3f,
     pub obstacles: Vec<crate::world::MapObstacleDescription>,
+}
+
+/// Stage III / 6.4: one small state for the whole match, sent on accept and
+/// on any retry of that accept. No layer, no per-client diff: every client
+/// gets the same bytes, and a late joiner gets them at the same door as the
+/// map description.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeatherPacket {
+    pub weather: crate::weather::WeatherState,
 }
 
 pub fn serialize_packet<T: Serializable>(

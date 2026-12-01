@@ -224,6 +224,7 @@ struct UiBuilder {
     /// texture may be interleaved with others, and grouping on arrival would
     /// start a new draw every time the id changed. Grouped once, in
     /// first-appearance order, when the build is assembled.
+    #[allow(clippy::type_complexity)] // the quad tuple is the renderer's own record
     images: Vec<(u64, Option<(i32, i32, u32, u32)>, [UiVertex; 4])>,
     transform: [f32; 6],
     transform_stack: Vec<[f32; 6]>,
@@ -421,6 +422,7 @@ impl UiBuilder {
     /// propagates through blending into every primitive after it. The UV rect is
     /// checked too, because an inverted or non-finite UV is not clamped away by
     /// the sampler and would sample across the whole texture.
+    #[allow(clippy::too_many_arguments)] // quad geometry carries its four edges
     fn image_quad(
         &mut self,
         texture_id: u64,
@@ -1349,9 +1351,10 @@ impl UiRenderer {
         if !self.initialized {
             return Err(UiError::RendererNotInitialized);
         }
-        if !commands.is_empty() {
-            self.needs_rebuild = true;
-        }
+        // An empty list is still a complete frame: the menu closing leaves no
+        // UI to draw, so cached geometry must be rebuilt from an empty queue.
+        // Skipping that invalidation keeps the previous overlay on screen.
+        self.needs_rebuild = true;
         self.command_queue.extend(commands);
         Ok(())
     }
@@ -1702,6 +1705,7 @@ impl UiRenderer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // the command's resolved context
     fn emit_command(
         b: &mut UiBuilder,
         command: &UiCommand,
@@ -1885,6 +1889,7 @@ impl UiRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // the element's resolved context
     fn emit_element(
         b: &mut UiBuilder,
         element: &UiElement,
@@ -2197,7 +2202,7 @@ impl UiRenderer {
                     }
                 }
             }
-            UiElementType::Custom { .. } => {
+            UiElementType::Custom => {
                 // `UiElementData::Custom` holds the *name* of a render function,
                 // not the function, and this pipeline has no way to call one. So
                 // there is nothing honest to draw here: no placeholder box, because
@@ -2505,32 +2510,14 @@ impl UiRenderer {
     ) -> UiResult<bool> {
         let (width, height) =
             extent.unwrap_or((self.ui_config.screen_width, self.ui_config.screen_height));
-        let target: Option<&UiRenderTarget> = None;
 
         if !self.initialized {
             return Err(UiError::RendererNotInitialized);
         }
 
-        // The projection must describe the same extent as the viewport, or the
-        // UI is stretched or letterboxed.
-        //
-        // The swapchain extent is in physical pixels while the size a caller
-        // passes to `initialize` or `resize` is often the logical window size,
-        // and the two differ whenever the display scale is not 100%. The target
-        // is what is actually being drawn into, so it wins, every frame. Doing
-        // it here rather than trusting the caller is what keeps the two in step
-        // across a DPI change, which no explicit resize call has to know about.
-        if target.is_some() {
-            let stale = self
-                .pass
-                .as_ref()
-                .is_none_or(|p| p.width() != width || p.height() != height);
-            if stale {
-                if let Some(p) = self.pass.as_mut() {
-                    p.resize(width, height);
-                }
-            }
-        }
+        // The projection is sized by `update_size` when the window changes;
+        // `record_internal` only consumes the extent it is given. A permanently
+        // `None` target used to make the resize branch here unreachable.
 
         // Input first, so the flags the pass paints from describe this frame's input.
         // Applying it here rather than on arrival is the documented contract of
@@ -2743,7 +2730,7 @@ impl UiRenderer {
         // scissor and draw that rasterise nothing are the signature of degenerate
         // or zeroed vertex/index data, and that is only visible in the bytes.
         if std::env::var_os("UI_SPIKE_DUMP").is_some()
-            && DUMP_DONE.swap(true, std::sync::atomic::Ordering::Relaxed) == false
+            && !DUMP_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             eprintln!(
                 "[ui] upload: {} verts, {} indices",
@@ -2781,7 +2768,9 @@ impl UiRenderer {
                 }
                 if let Some(bytes) = self.device.buffer_data(&gpu.index_buffer) {
                     let idx: Vec<u32> = bytes[..8.min(bytes.len())]
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                         .collect();
                     eprintln!("  ibuf[..2] indices = {idx:?}");
@@ -2841,35 +2830,11 @@ impl UiRenderer {
 
         // Without a framebuffer there is no image to draw into. The state
         // bindings are still recorded so the caller can tell the work was
-        // produced.
-        //
-        // Two ways in, because two kinds of target exist and only one of them
-        // can be described by handles:
-        //
-        //  - a swapchain image, which arrives as raw handles and whose
-        //    framebuffer the RHI can build from them, and
-        //  - an offscreen texture, which has no handle accessor in the RHI at
-        //    all, so its framebuffer has to be built by the caller.
-        //
-        // Routing the second case through the first would mean either inventing
-        // a second framebuffer or giving `Texture`/`TextureView` handle
-        // accessors just to satisfy this one call.
-        let framebuffer = match (framebuffer, target) {
-            (Some(provided), _) => Some(provided.clone()),
-            (None, Some(t)) => Some(
-                self.device
-                    .swapchain_image_framebuffer(
-                        &render_pass,
-                        t.image,
-                        t.view,
-                        t.format,
-                        t.width,
-                        t.height,
-                    )
-                    .map_err(|e| UiError::BackendError(format!("UI framebuffer: {e}")))?,
-            ),
-            (None, None) => None,
-        };
+        // produced. Both presentation and offscreen callers now arrive through
+        // a typed `Framebuffer`: `record_into_view` builds the swapchain one and
+        // `record_into_framebuffer` accepts the offscreen one. The old raw-handle
+        // target branch could never run and is gone.
+        let framebuffer = framebuffer.cloned();
 
         if let Some(framebuffer) = &framebuffer {
             commands.push(Command::BeginRenderPass(RenderPassBeginInfo {
@@ -3031,14 +2996,14 @@ impl UiRenderer {
         }
 
         // Keyed on whether a render pass was actually *opened*, not on whether a
-        // swapchain target was supplied.
+        // target handle was supplied.
         //
-        // Refactoring this body to accept a caller-supplied framebuffer left
-        // `target` permanently `None`, so this test went false and
-        // `EndRenderPass` was never emitted. The render pass stayed open, which
-        // makes `vkEndCommandBuffer` invalid (VUID-00060), so the driver
-        // discarded the entire command buffer — every draw in the frame vanished,
-        // with no error anywhere unless validation was running. It was not.
+        // An earlier refactor briefly tested a target option that had become
+        // permanently `None`, so `EndRenderPass` was never emitted. The render
+        // pass stayed open, which makes `vkEndCommandBuffer` invalid
+        // (VUID-00060), so the driver discarded the entire command buffer —
+        // every draw in the frame vanished, with no error unless validation was
+        // running. It was not.
         if framebuffer.is_some() {
             commands.push(Command::EndRenderPass);
         }
@@ -3051,7 +3016,7 @@ impl UiRenderer {
         // path — the draw landed outside an active render pass — and the recorded
         // order is the only way to tell a misplaced Begin/End from a missing one.
         if std::env::var_os("UI_SPIKE_DUMP").is_some()
-            && DUMP_ORDER_DONE.swap(true, std::sync::atomic::Ordering::Relaxed) == false
+            && !DUMP_ORDER_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             let names: Vec<&str> = commands.iter().map(command_name).collect();
             eprintln!("[ui] recorded order: {names:?}");
@@ -3306,6 +3271,52 @@ fn grow(current: usize, needed: usize, minimum: usize) -> usize {
         capacity = capacity.saturating_mul(2);
     }
     capacity
+}
+
+/// One-shot gate for the `UI_SPIKE_DUMP` command-order dump.
+static DUMP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One-shot gate for the `UI_SPIKE_DUMP` command-order dump.
+static DUMP_ORDER_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A short label for a recorded command, used only by the debug dump.
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::BeginRenderPass(info) => {
+            // The backend honours `render_area` whenever it is non-zero, and
+            // rasterisation outside it is discarded outright - so a wrong rect is
+            // a silent full-frame wipe, not an error.
+            eprintln!(
+                "[ui] BeginRenderPass area=({},{} {}x{}) clears={:?}",
+                info.render_area.offset.x,
+                info.render_area.offset.y,
+                info.render_area.extent.width,
+                info.render_area.extent.height,
+                info.clear_values.len()
+            );
+            "BeginRenderPass"
+        }
+        Command::EndRenderPass => "EndRenderPass",
+        Command::NextSubpass => "NextSubpass",
+        Command::BindGraphicsPipeline(_) => "BindGraphicsPipeline",
+        Command::BindDescriptorSets { .. } => "BindDescriptorSets",
+        Command::BindVertexBuffers { .. } => "BindVertexBuffers",
+        Command::BindIndexBuffer { .. } => "BindIndexBuffer",
+        Command::SetViewport(_) => "SetViewport",
+        Command::SetScissor(_) => "SetScissor",
+        Command::DrawIndexed { .. } => "DrawIndexed",
+        Command::Draw { .. } => "Draw",
+        Command::PipelineBarrier(_) => "PipelineBarrier",
+        Command::BeginDebugLabel { .. } => "BeginDebugLabel",
+        Command::EndDebugLabel => "EndDebugLabel",
+        _ => "other",
+    }
+}
+
+impl Drop for UiRenderer {
+    fn drop(&mut self) {
+        self.release_gpu_resources();
+    }
 }
 
 #[cfg(test)]
@@ -3593,7 +3604,7 @@ mod tests {
             &mut text,
         );
         b.flush();
-        (b.batches.len(), b.vertex_total as usize, b.skipped)
+        (b.batches.len(), b.vertex_total, b.skipped)
     }
 
     /// Every retained type that has no resource dependency must produce
@@ -3887,51 +3898,5 @@ mod tests {
         );
         let groups = b.flush_images();
         assert!(groups.is_empty(), "a non-finite image produced geometry");
-    }
-}
-
-/// One-shot gate for the `UI_SPIKE_DUMP` command-order dump.
-static DUMP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// One-shot gate for the `UI_SPIKE_DUMP` command-order dump.
-static DUMP_ORDER_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// A short label for a recorded command, used only by the debug dump.
-fn command_name(command: &Command) -> &'static str {
-    match command {
-        Command::BeginRenderPass(info) => {
-            // The backend honours `render_area` whenever it is non-zero, and
-            // rasterisation outside it is discarded outright - so a wrong rect is
-            // a silent full-frame wipe, not an error.
-            eprintln!(
-                "[ui] BeginRenderPass area=({},{} {}x{}) clears={:?}",
-                info.render_area.offset.x,
-                info.render_area.offset.y,
-                info.render_area.extent.width,
-                info.render_area.extent.height,
-                info.clear_values.len()
-            );
-            "BeginRenderPass"
-        }
-        Command::EndRenderPass => "EndRenderPass",
-        Command::NextSubpass => "NextSubpass",
-        Command::BindGraphicsPipeline(_) => "BindGraphicsPipeline",
-        Command::BindDescriptorSets { .. } => "BindDescriptorSets",
-        Command::BindVertexBuffers { .. } => "BindVertexBuffers",
-        Command::BindIndexBuffer { .. } => "BindIndexBuffer",
-        Command::SetViewport(_) => "SetViewport",
-        Command::SetScissor(_) => "SetScissor",
-        Command::DrawIndexed { .. } => "DrawIndexed",
-        Command::Draw { .. } => "Draw",
-        Command::PipelineBarrier(_) => "PipelineBarrier",
-        Command::BeginDebugLabel { .. } => "BeginDebugLabel",
-        Command::EndDebugLabel => "EndDebugLabel",
-        _ => "other",
-    }
-}
-
-impl Drop for UiRenderer {
-    fn drop(&mut self) {
-        self.release_gpu_resources();
     }
 }

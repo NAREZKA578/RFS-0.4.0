@@ -204,7 +204,7 @@ fn a_resource_a_pass_declares_becomes_a_real_gpu_object() {
     context.presentation_extent = Extent2D::new(1600, 900);
     let mut scene = Scene::new("resources");
 
-    graph.initialize(&device, &mut context, &mut scene);
+    graph.initialize(&device, &context, &mut scene);
 
     let depth = graph
         .get_resource("depth")
@@ -540,7 +540,7 @@ fn screen_sized_graph_resources_are_recreated_after_resize() {
     context.presentation_extent = Extent2D::new(640, 360);
     let mut scene = Scene::new("resize-682");
 
-    graph.initialize(&device, &mut context, &mut scene);
+    graph.initialize(&device, &context, &mut scene);
     let before = graph
         .get_resource("depth")
         .expect("depth resource declared");

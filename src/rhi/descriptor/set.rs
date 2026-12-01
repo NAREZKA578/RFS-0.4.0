@@ -36,6 +36,7 @@ impl DescriptorSet {
         self.backend
     }
 
+    #[allow(dead_code)] // kept alongside `backend()` for descriptor-set mutation
     pub(crate) fn backend_mut(&mut self) -> Option<&mut GpuResource> {
         self.backend.as_mut()
     }
@@ -56,6 +57,7 @@ pub struct DescriptorWrite {
 
 /// Descriptor info
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // the sizes are the types the RHI hands out
 pub enum DescriptorInfo {
     Sampler(Sampler),
     Buffer(Buffer, u64, u64),

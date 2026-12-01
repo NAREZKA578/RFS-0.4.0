@@ -104,11 +104,11 @@ fn base64_encode(data: &[u8]) -> String {
 /// Wrap a JSON document and a binary chunk into a GLB container.
 fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
     let mut json_chunk = json.as_bytes().to_vec();
-    while json_chunk.len() % 4 != 0 {
+    while !json_chunk.len().is_multiple_of(4) {
         json_chunk.push(b' ');
     }
     let mut bin_chunk = bin.to_vec();
-    while bin_chunk.len() % 4 != 0 {
+    while !bin_chunk.len().is_multiple_of(4) {
         bin_chunk.push(0);
     }
 

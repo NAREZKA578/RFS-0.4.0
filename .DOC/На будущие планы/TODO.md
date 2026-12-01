@@ -83,7 +83,7 @@
 - [~] Слои репликации и интерес — 4 слоя, `LAYER_INTERVAL/RESYNC_TICKS`, interest-менеджер сделаны. Числа частот не пересматривались (правильно: по плану только после стресс-теста). Дефекты: первый full почти всегда пустой (№164), ghost в опустевшем слое (№173), `update_player` не сбрасывает `ship_id` (№174).
 - [~] Сериализация postcard — payload-encoding в wire path переведён на `postcard` (см. `server_src/crates/core/src/packet.rs`, Bug №732); `bincode` остаётся в зависимостях/типах ошибок для совместимости carrier-слоя. Любое дальнейшее изменение формата по-прежнему ломает протокол/совместимость.
 - [ ] Голосовая связь. **[БЛОК A11]**
-- **Дефекты сети: фаза закрыта.** Закрыты №162-№175 включительно; №171 и №176 закрыты частично. Остатки вынесены в реестр как отдельные записи: **№215** (Channel-слой не подключён — нет настоящего retransmit, SACK даёт данные, но потребителя нет), **№216** (UDP-спуфинг ввода, G2 — нет аутентификации), **№217** (outbox остаётся unbounded — нужна политика backpressure), **№218** (`pending_inputs` на сервере не ограничен), **№219** (нет таймаута ожидания регистрации игрока после №164), **№220** (опустевший слой чистится только по resync-интервалу, до 5 с).
+- **Дефекты сети Фазы 5: по коду/тестам закрыты (статусы `.DOC/BUGS.md` в этой сессии не правились).** №162–№175 подтверждены; №171 и №176 — частично. Вынесенные остатки **№215**–**№220** подтверждены как устранённые: retransmit-леджер жив, outbox bounded, server-side `pending_inputs` отсутствует, `PLAYER_WAIT_TIMEOUT` работает, resync субсекундный; **№216** — fail-closed `allow_unsigned` + token. Дополнительно устранены **№879** (сервер применяет размеры UDP-буферов через общий `bind_udp_socket`) и **№880** (per-source token bucket `PACKET_BURST=600` / `PACKET_REFILL_PER_SEC=300` до HMAC/parse, с TTL/eviction). Открытый сетевой остаток — **№697**: доставка при 100+ ботах требует воспроизводимого controlled measurement.
 
 ## Фаза 6 — Игровые системы вокруг боя
 
@@ -424,7 +424,7 @@
 
 Вся документация сведена в `BUGS.md` (дефекты) и этот файл (план и решения). Удалено: `BUGS_CLIENT.md`, `TODO2.md`, `TODO (2).md`, `TODO_RENDER.md`, `network-server-architecture.md`, `network-server-architecture2.md`, `RENDER_ARCHITECTURE.md`, `RENDER_SUMMARY.md`, `RENDER_SYSTEMS.md`, `SUMMARY.md`, `PROGRESS_REPORT.md`, `dialog.md`.
 
-Из удалённого в этот файл перенесены: принятые решения (часть G) и оценки (часть F). Из удалённого в `BUGS.md` — все дефекты, включая слитый реестр компиляции клиента (часть 2) и запись №214 о ложных статусах в документации.
+Из удалённого в этот файл перенесены: принятые решения (часть G) и оценки (часть F). Из удалённого в `BUGS.md` — все дефекты, включая слитый реестр компиляции клиента (часть 2) и запись №214 о ложных статусах в документации. (На 2026-11-27: записей `К№`/`КВарн№` в реестре нет, отдельный реестр предупреждений отменён 2026-10-23; 706 записей, см. `.DOC/registry-audit.md`.)
 
 Обоснование решений («почему именно так») в исходных файлах не воспроизведено — оно не является ни задачей, ни дефектом. Всё удалённое вернуть можно через git: `git show HEAD:.DOC/<имя файла>`.
 
@@ -1145,11 +1145,15 @@ by it yet — that is what the clustering is for.
       живых, остальное STALE с указателями перекрытий (№93 закрывает №77-92,
       №228 дубликат №182 и т. д.); TODO этого файла выправляется по ходу. До
       полной доверенности ещё далеко — номера строк в реестре продолжают стареть.)
+      (Снимок 2026-11-27: 706 записей, 714 полей «Статус», 313 пропущенных
+      номеров; счётчики выше — исторические. См. `.DOC/registry-audit.md`.)
 - [x] One registry entry has a status value 24 characters long, matching none
       of the three expected words.
       (Re-checked 2026-10-27 by grep: every real status is exactly
       «Сделано»/«Не сделано», no trailing text; the only non-standard lines are
       the two format templates themselves — BUGS.md:115 and :2023.)
+      (Действует и сейчас: ровно два статуса — «Сделано» и «Не сделано»;
+      снимок 2026-11-27 — `.DOC/registry-audit.md`.)
 - [x] Do not type Cyrillic into a PowerShell command line: it arrives corrupted
       and every match then fails silently with "0 results" rather than an
       error. Write a script with the `write` tool (UTF-8), or avoid Cyrillic by
@@ -1173,6 +1177,8 @@ by it yet — that is what the clustering is for.
       the characters before the digits rather than assuming. The bug prefix is
       **4** characters, not 3, and a wrong length silently selects the wrong
       section тАФ it is how a status count once reported 235 fixed out of 263.
+      (устарело: сейчас 706 записей, 714 полей «Статус», разделов `К№` нет,
+      см. `.DOC/registry-audit.md`.)
 - [ ] #267 (B) applied and verified: LAYER_RESYNC_TICKS 90-150 -> 10-15;
       50-bot run went 7.6 -> 18.5 Hz applied, stalls 12k -> 0. Option (A)
       (ResyncRequest packet, client-initiated) is the permanent cure тАФ queued.

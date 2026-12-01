@@ -3,20 +3,32 @@ use crate::connection::{
     is_reliable_channel, Connection, ConnectionConfig, ConnectionState, OutgoingPacket,
     ReliableArrival,
 };
+use crate::fragment::{fragment_origin, is_client_fragmentable_packet_type, FragmentBudget};
 use crate::interest::InterestManager;
+use crate::limits::{
+    applied_ticks_within_future, effective_inbound_bps, tick_within_future, RateWindow,
+    TokenBucket, CONNECT_TABLE_CAP, MAX_DATAGRAM_BYTES, MAX_INPUT_FUTURE_TICKS,
+    MAX_LAYER_SYNC_FUTURE_TICKS, MAX_PACKET_BUCKET_ENTRIES, MAX_PREAUTH_ENTRIES,
+    MAX_PREAUTH_PACKETS_PER_SECOND_GLOBAL, MAX_PREAUTH_PACKETS_PER_SECOND_PER_IP,
+    MAX_SERVER_FRAGMENT_BYTES, PACKET_BUCKET_TTL, PEER_TABLE_TTL, PREAUTH_ENTRY_TTL,
+    PREAUTH_WINDOW, TABLE_SWEEP_INTERVAL,
+};
 use crate::snapshot::{
     entity_layer, DeltaCompressor, EntitySnapshot, LayerBase, ProjectileSnapshot, Snapshot,
     SnapshotBuffer, LAYER_COUNT, LAYER_INTERVAL_TICKS, LAYER_RESYNC_TICKS,
 };
+use crate::socket::bind_udp_socket;
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use rfs_core::entity::{PlayerEntity, ShipEntity};
 use rfs_core::packet::*;
 use rfs_core::spatial::InterestConfig;
+#[cfg(test)]
+use rfs_core::time::FIXED_DT;
 use rfs_core::time::{Tick, TICK_DURATION, TICK_RATE};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,9 +48,13 @@ pub(crate) const WIRE_LIMIT: u64 = crate::connection::WIRE_LIMIT;
 
 /// Bug №732: postcard has no Options dial, so the wire cap (№239 family)
 /// keeps its job with a new shape — an explicit length check on the bytes we
-/// are about to hand to a deserializer, then one decode. Trailing bytes are
-/// refused by postcard; the pad → exact payload slice → this helper, so the
-/// bytes checked here are exactly the bytes decoded.
+/// are about to hand to a deserializer, then one decode.
+///
+/// Stage II: the old comment claimed "trailing bytes are refused by
+/// postcard", which is false for `from_bytes` — it silently ignores whatever
+/// follows the decoded value. That let a forged packet hide arbitrary bytes
+/// behind a valid frame and still pass the session gate. `take_from_bytes`
+/// hands back the unconsumed tail, and the tail must be empty.
 fn deserialize_limited<T: serde::de::DeserializeOwned>(
     payload: &[u8],
 ) -> Result<T, bincode::Error> {
@@ -48,7 +64,14 @@ fn deserialize_limited<T: serde::de::DeserializeOwned>(
             payload.len()
         ))));
     }
-    postcard::from_bytes(payload).map_err(encoding_error)
+    let (value, rest) = postcard::take_from_bytes::<T>(payload).map_err(encoding_error)?;
+    if !rest.is_empty() {
+        return Err(bincode::Error::new(bincode::ErrorKind::Custom(format!(
+            "{} trailing bytes after the decoded payload",
+            rest.len()
+        ))));
+    }
+    Ok(value)
 }
 
 pub struct NetServer {
@@ -116,11 +139,16 @@ pub struct NetServer {
     /// datagram is turned into at least one event, and a client that floods can
     /// outpace the tick loop indefinitely. Both are bounded now, and the dropped
     /// counters say so out loud instead of the memory simply growing.
-    event_sender: mpsc::Sender<ServerEvent>,
-    event_receiver: Mutex<Option<mpsc::Receiver<ServerEvent>>>,
+    event_sender: EventSink,
+    event_receiver: Mutex<Option<ServerEventReceiver>>,
     match_id: Uuid,
     /// Per-address Connect token buckets (bug №27).
     connect_limits: Arc<Mutex<HashMap<SocketAddr, ConnectLimit>>>,
+    /// Stage I: timer for the connect table's regular TTL sweep.
+    connect_swept: Arc<Mutex<Instant>>,
+    /// Stage I: inbound replay windows, shared with the send loop so TTL
+    /// cleanup runs on a timer even while no datagrams arrive.
+    peer_replay: Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
     /// Bug №172: single ordered outbox. Ack/event/disconnect packets used to
     /// spawn one task each, so the executor queue grew without bound and the
     /// UDP order between concurrently spawned tasks was never guaranteed.
@@ -132,6 +160,13 @@ pub struct NetServer {
     outbox_handle: Mutex<Option<JoinHandle<()>>>,
     /// Held until the server starts, then moved into the writer task.
     outbox_rx: Mutex<Option<mpsc::Receiver<OutboxItem>>>,
+    /// Stage I: bounded recovery queues for packets offered while a channel
+    /// is momentarily full. They are drained by the writer before new traffic.
+    outbox_overflow: Arc<Mutex<VecDeque<OutboxItem>>>,
+    outbox_critical_overflow: Arc<Mutex<VecDeque<OutboxItem>>>,
+    /// Stage I: one fragment byte budget for every admitted peer, not one
+    /// independent 8 MB allowance per connection.
+    fragment_budget: Arc<FragmentBudget>,
     outbox_critical_rx: Mutex<Option<mpsc::Receiver<OutboxItem>>>,
     /// Events dropped because the consumer fell behind (Bug №613).
     dropped_events: Arc<AtomicU64>,
@@ -143,6 +178,10 @@ pub struct NetServer {
     /// world could not draw it and could not explain a shell vanishing at an
     /// invisible rock.
     world_description: Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+    /// Stage III / 6.4: the match's one weather state. Like the map, it is
+    /// not a replication layer: every client gets the same answer at accept,
+    /// so no client can run a different storm from its peer.
+    weather: Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
     /// Bug №700: the shared auth key plus the per-peer outbound sequence
     /// table, carried together so every send path needs one handle instead
     /// of two.
@@ -163,6 +202,9 @@ pub struct NetServer {
 struct WireAuth {
     mac: Arc<RwLock<Option<Arc<crate::auth::KeyedMac>>>>,
     out_seq: Arc<Mutex<HashMap<SocketAddr, (Instant, u64)>>>,
+    /// Stage I: when the outbound sequence table was last swept. A size-only
+    /// sweep leaves stale addresses resident forever below the cap.
+    out_seq_swept: Arc<Mutex<Instant>>,
 }
 
 impl WireAuth {
@@ -170,6 +212,7 @@ impl WireAuth {
         Self {
             mac: Arc::new(RwLock::new(None)),
             out_seq: Arc::new(Mutex::new(HashMap::new())),
+            out_seq_swept: Arc::new(Mutex::new(Instant::now())),
         }
     }
 
@@ -191,15 +234,306 @@ impl WireAuth {
 /// Bug №700: the outbound sequence an unsigned peer's next datagram gets.
 /// Wrap skips 0 — a zero sequence means "this server is unkeyed", and a
 /// keyed server must never emit it.
-fn next_out_seq(table: &Mutex<HashMap<SocketAddr, (Instant, u64)>>, addr: SocketAddr) -> u64 {
-    let mut table = table.lock();
-    let entry = table.entry(addr).or_insert((Instant::now(), 0));
-    entry.0 = Instant::now();
+///
+/// Stage I: this is now the ONE server-to-client sequence namespace. The
+/// handshake (Challenge/Reject) and every admitted connection's packets
+/// consume the same per-address counter. Two counters used to restart at 1
+/// on admit, so the Challenge and the very first ConnectAccept collided and
+/// the client's replay window dropped the Accept as a duplicate. A single
+/// continuous counter also keeps same-address reconnects ahead of the
+/// client's window instead of behind it.
+/// Stage I: one TTL sweep for every address-keyed table. It runs on a timer
+/// even below the hard cap, and if the table is still at the cap after TTL
+/// eviction it evicts the least-recently-seen entry rather than growing past
+/// the bound. Previously each table had a size-only `retain`, which let a slow
+/// distributed spray keep stale entries alive indefinitely.
+fn sweep_address_table<V>(
+    table: &mut HashMap<SocketAddr, (Instant, V)>,
+    last_sweep: &mut Instant,
+    now: Instant,
+) {
+    if now.saturating_duration_since(*last_sweep) >= TABLE_SWEEP_INTERVAL
+        || table.len() >= CONNECT_TABLE_CAP
+    {
+        RateWindow::sweep(table, now, PEER_TABLE_TTL);
+        *last_sweep = now;
+    }
+    while table.len() >= CONNECT_TABLE_CAP {
+        let oldest = table
+            .iter()
+            .min_by_key(|(_, (last, _))| *last)
+            .map(|(addr, _)| *addr);
+        match oldest {
+            Some(addr) => {
+                table.remove(&addr);
+            }
+            None => break,
+        }
+    }
+}
+
+fn next_out_seq(auth: &WireAuth, addr: SocketAddr) -> u64 {
+    let now = Instant::now();
+    let mut table = auth.out_seq.lock();
+    let mut swept = auth.out_seq_swept.lock();
+    sweep_address_table(&mut table, &mut swept, now);
+    let entry = table.entry(addr).or_insert((now, 0));
+    entry.0 = now;
     entry.1 = entry.1.wrapping_add(1);
     if entry.1 == 0 {
         entry.1 = 1;
     }
     entry.1
+}
+
+/// Stage I: the replay window changes hands ONLY after
+/// the address has proved it owns the challenge it answered. A bare Connect
+/// carries an untrusted UDP source address; resetting here would let anyone
+/// reopen a victim's window and replay its already-seen datagrams. A matched
+/// ConnectConfirm is the proof, and its authenticated sequence seeds the new
+/// window so a client that kept counting across reconnects stays ahead of it.
+fn arm_peer_replay(
+    peer_replay: &Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+    addr: SocketAddr,
+    confirmed_seq: u64,
+) {
+    let mut windows = peer_replay.lock();
+    windows.insert(
+        addr,
+        (
+            Instant::now(),
+            crate::auth::ReplayWindow::starting_at(confirmed_seq),
+        ),
+    );
+}
+
+/// Stage I: bound the replay window table independently of whether the
+/// current datagram needs a replay check. The receive loop calls this on
+/// every inbound datagram, including the handshake packets that bypass the
+/// window itself.
+fn sweep_peer_replay(
+    peer_replay: &Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+    last_sweep: &mut Instant,
+) {
+    let mut windows = peer_replay.lock();
+    sweep_address_table(&mut windows, last_sweep, Instant::now());
+}
+
+/// Stage I: the ordered verdict of the one inbound admission pipeline.
+///
+/// Every datagram walks these gates in this order. Keeping the order in one
+/// function is the point: a forged packet must not spend the byte budget, an
+/// oversized packet must not spend HMAC work, and a replayed packet must not
+/// reach the session gate. The variants are observable so a test can say
+/// WHICH gate refused a datagram instead of only "something was dropped".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundRejection {
+    Oversized,
+    PacketRate,
+    PreAuth,
+    Authentication,
+    Bandwidth,
+    Replay,
+}
+
+#[derive(Debug)]
+struct ValidatedDatagram {
+    seq: u64,
+    packet: Vec<u8>,
+}
+
+/// The single front door of the receive loop. All stateful gates are passed in
+/// explicitly so the whole ordered pipeline is callable from a socket-free
+/// unit test.
+#[allow(clippy::too_many_arguments)]
+fn validate_inbound_datagram(
+    datagram: &[u8],
+    addr: SocketAddr,
+    now: Instant,
+    auth: &Arc<WireAuth>,
+    global_preauth: &mut RateWindow,
+    preauth: &mut HashMap<IpAddr, (Instant, RateWindow)>,
+    preauth_swept: &mut Instant,
+    packet_buckets: &mut HashMap<SocketAddr, (Instant, TokenBucket)>,
+    packet_bucket_swept: &mut Instant,
+    bandwidth: &BandwidthTracker,
+    inbound_cap: f64,
+    peer_replay: &Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+    peer_replay_swept: &mut Instant,
+    connection_by_addr: &Arc<RwLock<HashMap<SocketAddr, u32>>>,
+    pending_challenges: &Arc<RwLock<HashMap<SocketAddr, PendingChallenge>>>,
+) -> Result<ValidatedDatagram, InboundRejection> {
+    // 1. Wire shape, before HMAC. The receive buffer is one byte over the cap
+    // so an oversized datagram reports its real length here.
+    if datagram.len() > MAX_DATAGRAM_BYTES {
+        debug!("oversized datagram from {addr} refused before authentication");
+        return Err(InboundRejection::Oversized);
+    }
+
+    // 2. Per-source packet bucket, before HMAC and before parse. Pre-auth
+    // windows bound verifier work by IP and globally; this bounds how many
+    // datagrams one UDP source can feed the pipeline at all, even when it
+    // spreads them across source ports.
+    if !admit_packet_bucket(packet_buckets, packet_bucket_swept, addr, now) {
+        debug!("per-source packet bucket refused a datagram from {addr}");
+        return Err(InboundRejection::PacketRate);
+    }
+
+    // 3. Cheap admission, still before HMAC. The global window bounds total
+    // verifier work; the per-IP window stops one source from owning it all.
+    // Neither spends anyone's game byte budget.
+    if !admit_global_preauth(global_preauth, now) {
+        debug!("global pre-auth packet budget refused a datagram from {addr}");
+        return Err(InboundRejection::PreAuth);
+    }
+    if !admit_preauth(preauth, preauth_swept, addr.ip(), now) {
+        debug!("pre-auth packet budget refused a datagram from {addr}");
+        return Err(InboundRejection::PreAuth);
+    }
+
+    // 4. Authenticate and strip the block. Nothing after this point can be
+    // reached by a forger, so the byte budget below is a protected resource.
+    let mac = auth.mac();
+    let (seq, packet) = match crate::auth::unseal_mac(
+        mac.as_deref(),
+        crate::auth::Direction::ClientToServer,
+        datagram,
+    ) {
+        Some(opened) => opened,
+        None => {
+            debug!(
+                "unauthenticated datagram ({} bytes) from {addr}",
+                datagram.len()
+            );
+            return Err(InboundRejection::Authentication);
+        }
+    };
+
+    // 5. Only an opened datagram spends the global inbound byte budget.
+    if !bandwidth.admit_received(datagram.len(), inbound_cap) {
+        debug!(
+            "inbound bandwidth budget refused a verified {}-byte datagram from {addr}",
+            datagram.len()
+        );
+        return Err(InboundRejection::Bandwidth);
+    }
+
+    // 6. Replay freshness. Handshake packets carry their own challenge proof
+    // and deliberately bypass a window left by a previous client at this UDP
+    // address. The table itself is swept on EVERY datagram, including those.
+    sweep_peer_replay(peer_replay, peer_replay_swept);
+    let handshake = matches!(
+        packet.get(6).copied().and_then(PacketType::from_u8),
+        Some(PacketType::Connect) | Some(PacketType::ConnectConfirm)
+    );
+    if mac.is_some() && !handshake {
+        let known = connection_by_addr.read().contains_key(&addr)
+            || pending_challenges.read().contains_key(&addr);
+        let mut windows = peer_replay.lock();
+        let admitted = if known {
+            let entry = windows
+                .entry(addr)
+                .or_insert_with(|| (Instant::now(), crate::auth::ReplayWindow::default()));
+            let ok = entry.1.accept(seq);
+            entry.0 = Instant::now();
+            ok
+        } else if let Some(entry) = windows.get_mut(&addr) {
+            let ok = entry.1.accept(seq);
+            entry.0 = Instant::now();
+            ok
+        } else {
+            // Unknown, un-challenged address: do not allocate a window before
+            // the session gate has decided whether this peer exists.
+            true
+        };
+        if !admitted {
+            warn!("replayed datagram from {addr}: sequence {seq} is stale for its peer window");
+            return Err(InboundRejection::Replay);
+        }
+    }
+
+    Ok(ValidatedDatagram {
+        seq,
+        packet: packet.to_vec(),
+    })
+}
+
+/// Stage I: a global ceiling on datagrams that reach HMAC. Per-IP admission
+/// alone is not enough when a sprayer spreads its traffic over many sources.
+fn admit_global_preauth(window: &mut RateWindow, now: Instant) -> bool {
+    window.admit(MAX_PREAUTH_PACKETS_PER_SECOND_GLOBAL, PREAUTH_WINDOW, now)
+}
+
+/// Stage I: bound the amount of HMAC work one source IP can buy before the
+/// datagram has been authenticated. This is NOT the game's byte budget: it is a
+/// small, cheap per-IP packet gate. Authenticated bytes are charged only after
+/// `unseal` succeeds, so a forger cannot starve legitimate peers by spending
+/// somebody else's bandwidth allowance.
+fn admit_preauth(
+    table: &mut HashMap<IpAddr, (Instant, RateWindow)>,
+    last_sweep: &mut Instant,
+    ip: IpAddr,
+    now: Instant,
+) -> bool {
+    if now.saturating_duration_since(*last_sweep) >= TABLE_SWEEP_INTERVAL
+        || table.len() >= MAX_PREAUTH_ENTRIES
+    {
+        RateWindow::sweep(table, now, PREAUTH_ENTRY_TTL);
+        *last_sweep = now;
+    }
+    while table.len() >= MAX_PREAUTH_ENTRIES {
+        let oldest = table
+            .iter()
+            .min_by_key(|(_, (last, _))| *last)
+            .map(|(addr, _)| *addr);
+        match oldest {
+            Some(addr) => {
+                table.remove(&addr);
+            }
+            None => break,
+        }
+    }
+    let entry = table.entry(ip).or_insert((now, RateWindow::new(now)));
+    entry.0 = now;
+    entry.1.admit(
+        MAX_PREAUTH_PACKETS_PER_SECOND_PER_IP as usize,
+        PREAUTH_WINDOW,
+        now,
+    )
+}
+
+/// Bug №880: the per-source packet bucket on the socket boundary. This is the
+/// only gate that bounds datagram COUNT before parsing, independently of who
+/// the sender claims to be. It is swept with the same bounded-table shape as
+/// the connect/peer tables so a spray over many source ports cannot grow it
+/// without limit.
+fn admit_packet_bucket(
+    table: &mut HashMap<SocketAddr, (Instant, TokenBucket)>,
+    last_sweep: &mut Instant,
+    addr: SocketAddr,
+    now: Instant,
+) -> bool {
+    if now.saturating_duration_since(*last_sweep) >= TABLE_SWEEP_INTERVAL
+        || table.len() >= MAX_PACKET_BUCKET_ENTRIES
+    {
+        RateWindow::sweep(table, now, PACKET_BUCKET_TTL);
+        *last_sweep = now;
+    }
+    while table.len() >= MAX_PACKET_BUCKET_ENTRIES {
+        let oldest = table
+            .iter()
+            .min_by_key(|(_, (last, _))| *last)
+            .map(|(addr, _)| *addr);
+        match oldest {
+            Some(addr) => {
+                table.remove(&addr);
+            }
+            None => break,
+        }
+    }
+    let entry = table.entry(addr).or_insert((now, TokenBucket::full(now)));
+    entry.0 = now;
+    entry.1.admit(now)
 }
 
 /// Bug №700: a rejection datagram carries the same auth block as everything
@@ -212,7 +546,7 @@ async fn send_reject(
     auth: &Arc<WireAuth>,
     bandwidth: &BandwidthTracker,
 ) -> anyhow::Result<()> {
-    let seq = next_out_seq(&auth.out_seq, addr);
+    let seq = next_out_seq(auth, addr);
     let mac = auth.mac();
     let mut wire = Vec::with_capacity(crate::auth::AUTH_WIRE_LEN + packet_data.len());
     crate::auth::seal_mac(
@@ -227,10 +561,91 @@ async fn send_reject(
     Ok(())
 }
 
+/// Stage II: a command refused at the net layer still owes the sender an
+/// answer. Without it the client's `CommandAck` waiter hangs until its own
+/// timeout and the refusal is indistinguishable from a lost ack. The session
+/// echo has already been checked before this is called, so the ack goes only
+/// to the peer that actually owns the connection.
+#[allow(clippy::too_many_arguments)]
+async fn send_command_rejection(
+    socket: &Arc<UdpSocket>,
+    conn: &Arc<Connection>,
+    bandwidth: &BandwidthTracker,
+    limit_enabled: bool,
+    auth: &Arc<WireAuth>,
+    event_sender: &EventSink,
+    dropped_events: &AtomicU64,
+    command_id: u64,
+    reason: &'static str,
+) -> anyhow::Result<()> {
+    let packets = conn.send_command_ack(command_id, false, Some(reason.to_string()));
+    for packet in packets {
+        NetServer::send_packet(
+            socket,
+            conn,
+            &packet,
+            bandwidth,
+            limit_enabled,
+            auth,
+            event_sender,
+            dropped_events,
+        )
+        .await
+        .map(|_| ())?;
+    }
+    Ok(())
+}
+
 /// One queued datagram awaiting the writer task.
 struct OutboxItem {
     conn: Arc<Connection>,
     packet: OutgoingPacket,
+}
+
+/// What happened to one packet offered to a bounded outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboxAdmission {
+    Queued,
+    Deferred,
+    Dropped,
+    Closed,
+}
+
+/// Stage I: a full outbox no longer means "forget the packet". The item moves
+/// to a bounded overflow deque that the writer drains before it waits for new
+/// channel traffic. Only when the overflow is ALSO full is the packet counted
+/// as dropped — the same measured bound as before, with a recovery path.
+fn offer_outbox_item<T>(
+    tx: &mpsc::Sender<T>,
+    overflow: &Mutex<VecDeque<T>>,
+    dropped: &AtomicU64,
+    item: T,
+) -> OutboxAdmission {
+    match tx.try_send(item) {
+        Ok(()) => OutboxAdmission::Queued,
+        Err(mpsc::error::TrySendError::Full(item)) => {
+            let mut queue = overflow.lock();
+            if queue.len() >= OUTBOX_OVERFLOW_LIMIT {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                return OutboxAdmission::Dropped;
+            }
+            queue.push_back(item);
+            OutboxAdmission::Deferred
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => OutboxAdmission::Closed,
+    }
+}
+
+/// Critical overflow is always drained first; normal overflow never delays an
+/// ack. This is the deferred half of the writer's priority rule.
+fn take_deferred_outbox_item<T>(
+    critical: &Mutex<VecDeque<T>>,
+    normal: &Mutex<VecDeque<T>>,
+) -> Option<T> {
+    critical
+        .lock()
+        .pop_front()
+        .or_else(|| normal.lock().pop_front())
 }
 
 fn is_critical_control_packet(packet_type: u8) -> bool {
@@ -243,16 +658,46 @@ fn is_critical_control_packet(packet_type: u8) -> bool {
     )
 }
 
+/// Stage I: the single allowlist of packet types a client may send after
+/// admission. Handshake types are consumed before the session gate, so they
+/// are deliberately absent here. Everything else on the wire is server-only
+/// (snapshots, acks, events, the map, challenges) and a datagram claiming one
+/// of those FROM a client is refused before it can touch connection state.
+fn is_client_to_server_packet(packet_type: PacketType) -> bool {
+    matches!(
+        packet_type,
+        PacketType::Disconnect
+            | PacketType::Heartbeat
+            | PacketType::HeartbeatAck
+            | PacketType::Input
+            | PacketType::Command
+            | PacketType::Fragment
+            | PacketType::ResyncRequest
+            | PacketType::LayerSync
+    )
+}
+
 /// Bug №613: the event queue is bounded, so "the channel is full" is a real
 /// outcome and not a hypothetical. Every send therefore goes through here: a
 /// full queue drops the event and says so, instead of `let _ = …send()` which
 /// made a dropped event look exactly like a delivered one. A closed channel is
 /// not counted — nothing is waiting to read it any more, so the number would
 /// only ever grow for a server that is already going down.
-fn emit_event(tx: &mpsc::Sender<ServerEvent>, dropped: &AtomicU64, event: ServerEvent) {
-    match tx.try_send(event) {
+fn emit_event(tx: &EventSink, dropped: &AtomicU64, event: ServerEvent) {
+    let lane = server_event_lane(&event);
+    match tx.for_event(&event).try_send(event) {
         Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            // Stage I: a critical event gets one bounded second chance before
+            // it is counted as lost. Telemetry keeps the old drop-on-full
+            // behaviour — it is replaceable by definition.
+            if lane == EventLane::Critical {
+                let mut overflow = tx.critical_overflow.lock();
+                if overflow.len() < CRITICAL_EVENT_OVERFLOW_LIMIT {
+                    overflow.push_back(event);
+                    return;
+                }
+            }
             dropped.fetch_add(1, Ordering::Relaxed);
         }
         Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -494,17 +939,14 @@ fn apply_layer_sync_report(
 /// while the Accept is in flight) never notices; a sprayer is capped.
 const CONNECT_BURST: f64 = 4.0;
 const CONNECT_REFILL_PER_SEC: f64 = 4.0;
-/// Upper bound for the limiter table itself; oldest entries are evicted past it.
-const CONNECT_TABLE_CAP: usize = 4096;
-/// Bug №700: the same shape for the per-peer auth tables — a window entry
-/// or a sequence counter nobody spoke to for a minute is dead and may go.
-const PEER_TABLE_TTL: Duration = Duration::from_secs(60);
+// Upper bound for the limiter table itself; oldest entries are evicted past
+// it. The value now lives in `crate::limits` with the other network bounds.
 
 /// Bug №171: how long a reliable packet may wait for bandwidth tokens before
 /// the send path gives up and returns an error instead of silently discarding
 /// a message that has no retransmit behind it. Bounded so one slow client
 /// cannot stall the whole send loop.
-
+///
 /// Bug №710: how many clients get their FIRST full state built per publish
 /// round. The first full is per client expensive work — `compute_interest`,
 /// a filtered world pass, a full `to_state_packet` serialization and the
@@ -529,12 +971,25 @@ const PENDING_CHALLENGE_CAP: usize = 1024;
 // pin them (they used to live as private numbers inside `new`) and were
 // raised ×4 by the owner's 2026-11-06 buffer order. The №613 property is
 // untouched — a flood is dropped, never buffered into OOM.
+/// Stage I: authoritative lifecycle/command/error events get their own queue.
+/// A telemetry flood (packets, inputs, bandwidth) can no longer evict a
+/// disconnect or a refused command from the consumer's view.
+pub(crate) const CRITICAL_EVENT_QUEUE_LIMIT: usize = 4096;
 pub(crate) const EVENT_QUEUE_LIMIT: usize = 16384;
+/// Stage I: replication, statistics and diagnostics no longer share one lane.
+/// Each keeps the same hard bound; only the priority and the failure policy
+/// differ. The critical second-chance buffer is smaller on purpose: it absorbs
+/// a transient burst, not an endless flood.
+pub(crate) const CRITICAL_EVENT_OVERFLOW_LIMIT: usize = 1024;
 pub(crate) const OUTBOX_QUEUE_LIMIT: usize = 32768;
 /// Bug №901: small dedicated queue for critical control packets (acks/heartbeats
 /// /accept). Keeps them from waiting behind large event/disconnect bursts in the
 /// normal outbox while preserving FIFO within each priority class.
 pub(crate) const CRITICAL_OUTBOX_QUEUE_LIMIT: usize = 4096;
+/// Stage I: when a bounded outbox is briefly full, a packet is moved here
+/// instead of being discarded. The overflow is itself bounded, so the writer
+/// can catch up without turning a slow consumer into an unbounded allocation.
+pub(crate) const OUTBOX_OVERFLOW_LIMIT: usize = 2048;
 /// Bug №216: how long a pending challenge is honored. An honest handshake
 /// completes in three datagrams (Challenge, Confirm, Accept) — well under a
 /// second on anything the game targets.
@@ -733,6 +1188,11 @@ pub struct ServerConfig {
     pub tick_rate: u32,
     pub max_bandwidth_bps: f64,
     pub enable_bandwidth_limit: bool,
+    /// Stage I: global inbound datagram budget, checked before any packet is
+    /// parsed. Disabled by default so existing deployments keep their wire
+    /// behaviour until they opt in.
+    pub max_inbound_bps: f64,
+    pub enable_inbound_limit: bool,
     /// Server-side rate tracker window. Passed down to every connection's
     /// own tracker (bug №671) — before that, `with_window` had no caller at
     /// all and the trackers carried a hardcoded second.
@@ -762,6 +1222,8 @@ impl Default for ServerConfig {
             tick_rate: TICK_RATE,
             max_bandwidth_bps: 1024.0 * 1024.0,
             enable_bandwidth_limit: false,
+            max_inbound_bps: crate::limits::DEFAULT_MAX_INBOUND_BPS,
+            enable_inbound_limit: false,
             bandwidth_window: Duration::from_secs(1),
             auth_token: None,
         }
@@ -773,6 +1235,10 @@ pub enum ServerEvent {
     ClientConnected {
         connection_id: u32,
         addr: SocketAddr,
+        /// PLAYER-01: the name the client put in its `ConnectPacket`. The net
+        /// layer only carries it; the game layer sanitizes and labels the
+        /// crew member with it instead of the hardcoded "player".
+        player_name: String,
     },
     ClientDisconnected {
         connection_id: u32,
@@ -808,13 +1274,248 @@ pub enum ServerEvent {
     },
 }
 
+/// Stage I: four bounded event lanes behind one producer API.
+///
+/// Lifecycle and command events are authoritative: losing one changes what the
+/// game layer believes. Replication traffic (inputs and packet reports) is
+/// high volume but tied to the simulation; bandwidth statistics and diagnostic
+/// errors are replaceable. They used to share one queue, so a flood of inputs
+/// could evict `ClientDisconnected`. Each class now has its own bound and its
+/// own priority at the consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventLane {
+    Critical,
+    Replication,
+    Statistics,
+    Diagnostics,
+}
+
+#[derive(Clone)]
+pub struct EventSink {
+    critical: mpsc::Sender<ServerEvent>,
+    replication: mpsc::Sender<ServerEvent>,
+    statistics: mpsc::Sender<ServerEvent>,
+    diagnostics: mpsc::Sender<ServerEvent>,
+    /// Stage I: a critical event that finds its channel momentarily full is
+    /// deferred here rather than discarded. Bounded, so a consumer that never
+    /// reads still cannot turn this into unbounded growth.
+    critical_overflow: Arc<Mutex<VecDeque<ServerEvent>>>,
+}
+
+impl EventSink {
+    /// Compatibility constructor: every telemetry lane gets the same bound.
+    pub fn new(critical_capacity: usize, telemetry_capacity: usize) -> (Self, ServerEventReceiver) {
+        Self::with_lane_capacities(
+            critical_capacity,
+            telemetry_capacity,
+            telemetry_capacity,
+            telemetry_capacity,
+        )
+    }
+
+    pub fn with_lane_capacities(
+        critical_capacity: usize,
+        replication_capacity: usize,
+        statistics_capacity: usize,
+        diagnostics_capacity: usize,
+    ) -> (Self, ServerEventReceiver) {
+        let (critical, critical_rx) = mpsc::channel(critical_capacity);
+        let (replication, replication_rx) = mpsc::channel(replication_capacity);
+        let (statistics, statistics_rx) = mpsc::channel(statistics_capacity);
+        let (diagnostics, diagnostics_rx) = mpsc::channel(diagnostics_capacity);
+        let critical_overflow = Arc::new(Mutex::new(VecDeque::with_capacity(
+            CRITICAL_EVENT_OVERFLOW_LIMIT,
+        )));
+        (
+            Self {
+                critical,
+                replication,
+                statistics,
+                diagnostics,
+                critical_overflow: critical_overflow.clone(),
+            },
+            ServerEventReceiver {
+                critical: critical_rx,
+                replication: replication_rx,
+                statistics: statistics_rx,
+                diagnostics: diagnostics_rx,
+                critical_overflow,
+                critical_closed: false,
+                replication_closed: false,
+                statistics_closed: false,
+                diagnostics_closed: false,
+            },
+        )
+    }
+
+    fn for_event(&self, event: &ServerEvent) -> &mpsc::Sender<ServerEvent> {
+        match server_event_lane(event) {
+            EventLane::Critical => &self.critical,
+            EventLane::Replication => &self.replication,
+            EventLane::Statistics => &self.statistics,
+            EventLane::Diagnostics => &self.diagnostics,
+        }
+    }
+}
+
+fn server_event_lane(event: &ServerEvent) -> EventLane {
+    match event {
+        ServerEvent::ClientConnected { .. }
+        | ServerEvent::ClientDisconnected { .. }
+        | ServerEvent::ClientTimeout { .. }
+        | ServerEvent::ClientCommand { .. } => EventLane::Critical,
+        ServerEvent::ClientInput { .. }
+        | ServerEvent::PacketReceived { .. }
+        | ServerEvent::PacketSent { .. } => EventLane::Replication,
+        ServerEvent::BandwidthStats { .. } => EventLane::Statistics,
+        ServerEvent::Error { .. } => EventLane::Diagnostics,
+    }
+}
+
+/// The consumer-facing side of all four lanes. `recv`/`try_recv` keep the
+/// priority rule at the read end too: even with work waiting everywhere, a
+/// deferred or queued critical event is always handed over first.
+pub struct ServerEventReceiver {
+    critical: mpsc::Receiver<ServerEvent>,
+    replication: mpsc::Receiver<ServerEvent>,
+    statistics: mpsc::Receiver<ServerEvent>,
+    diagnostics: mpsc::Receiver<ServerEvent>,
+    critical_overflow: Arc<Mutex<VecDeque<ServerEvent>>>,
+    critical_closed: bool,
+    replication_closed: bool,
+    statistics_closed: bool,
+    diagnostics_closed: bool,
+}
+
+impl ServerEventReceiver {
+    fn take_deferred_critical(&mut self) -> Option<ServerEvent> {
+        self.critical_overflow.lock().pop_front()
+    }
+
+    fn all_closed(&self) -> bool {
+        self.critical_closed
+            && self.replication_closed
+            && self.statistics_closed
+            && self.diagnostics_closed
+    }
+
+    pub async fn recv(&mut self) -> Option<ServerEvent> {
+        loop {
+            // FIFO probe of the critical lane: everything still in the channel
+            // predates anything in the overflow, so both must be checked
+            // before any other lane gets a turn.
+            if !self.critical_closed {
+                match self.critical.try_recv() {
+                    Ok(event) => return Some(event),
+                    Err(mpsc::error::TryRecvError::Empty) => {
+                        if let Some(event) = self.take_deferred_critical() {
+                            return Some(event);
+                        }
+                    }
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.critical_closed = true;
+                    }
+                }
+            }
+            // Deferred events outlive a closed channel: the last sender may
+            // have gone away while a burst was still waiting here.
+            if let Some(event) = self.take_deferred_critical() {
+                return Some(event);
+            }
+            tokio::select! {
+                biased;
+                maybe = self.critical.recv(), if !self.critical_closed => {
+                    match maybe {
+                        Some(event) => return Some(event),
+                        None => self.critical_closed = true,
+                    }
+                }
+                maybe = self.replication.recv(), if !self.replication_closed => {
+                    match maybe {
+                        Some(event) => return Some(event),
+                        None => self.replication_closed = true,
+                    }
+                }
+                maybe = self.statistics.recv(), if !self.statistics_closed => {
+                    match maybe {
+                        Some(event) => return Some(event),
+                        None => self.statistics_closed = true,
+                    }
+                }
+                maybe = self.diagnostics.recv(), if !self.diagnostics_closed => {
+                    match maybe {
+                        Some(event) => return Some(event),
+                        None => self.diagnostics_closed = true,
+                    }
+                }
+                else => return None,
+            }
+            if self.all_closed() {
+                return None;
+            }
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<ServerEvent, mpsc::error::TryRecvError> {
+        use mpsc::error::TryRecvError;
+        if !self.critical_closed {
+            match self.critical.try_recv() {
+                Ok(event) => return Ok(event),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.critical_closed = true,
+            }
+        }
+        if let Some(event) = self.take_deferred_critical() {
+            return Ok(event);
+        }
+        if !self.replication_closed {
+            match self.replication.try_recv() {
+                Ok(event) => return Ok(event),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.replication_closed = true,
+            }
+        }
+        if !self.statistics_closed {
+            match self.statistics.try_recv() {
+                Ok(event) => return Ok(event),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.statistics_closed = true,
+            }
+        }
+        if !self.diagnostics_closed {
+            match self.diagnostics.try_recv() {
+                Ok(event) => return Ok(event),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.diagnostics_closed = true,
+            }
+        }
+        if self.all_closed() {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+}
+
 impl NetServer {
     pub async fn new(config: ServerConfig) -> Result<Self, std::io::Error> {
-        let socket = Arc::new(UdpSocket::bind(config.bind_addr).await?);
+        // Bug №879: the client and the server must apply the same configured
+        // OS buffer sizes; a raw `UdpSocket::bind` silently kept platform
+        // defaults and invalidated high-load delivery measurements.
+        let socket = Arc::new(bind_udp_socket(
+            config.bind_addr,
+            config.connection_config.send_buffer_size,
+            config.connection_config.receive_buffer_size,
+        )?);
         // Bug №613: bounded, with a measured cap — the numbers are the
         // module-level №755 constants now; the flood property (drop rather
         // than buffer until the process dies) stays.
-        let (event_sender, event_receiver) = mpsc::channel(EVENT_QUEUE_LIMIT);
+        let (event_sender, event_receiver) = EventSink::with_lane_capacities(
+            CRITICAL_EVENT_QUEUE_LIMIT,
+            EVENT_QUEUE_LIMIT,
+            EVENT_QUEUE_LIMIT,
+            EVENT_QUEUE_LIMIT,
+        );
         // Bug №172: the outbox and the channel holding its receiving end. The
         // receiver is moved into the writer task when the server starts.
         // Bug №901: critical control queue is drained before normal outbox traffic.
@@ -857,14 +1558,22 @@ impl NetServer {
             event_receiver: Mutex::new(Some(event_receiver)),
             match_id,
             connect_limits: Arc::new(Mutex::new(HashMap::with_capacity(CONNECT_TABLE_CAP))),
+            connect_swept: Arc::new(Mutex::new(Instant::now())),
+            peer_replay: Arc::new(Mutex::new(HashMap::with_capacity(CONNECT_TABLE_CAP))),
             outbox,
             outbox_critical,
             outbox_handle: Mutex::new(None),
             outbox_rx: Mutex::new(Some(outbox_rx)),
             outbox_critical_rx: Mutex::new(Some(outbox_critical_rx)),
+            outbox_overflow: Arc::new(Mutex::new(VecDeque::with_capacity(OUTBOX_OVERFLOW_LIMIT))),
+            outbox_critical_overflow: Arc::new(Mutex::new(VecDeque::with_capacity(
+                OUTBOX_OVERFLOW_LIMIT,
+            ))),
+            fragment_budget: Arc::new(FragmentBudget::new(MAX_SERVER_FRAGMENT_BYTES)),
             dropped_events: Arc::new(AtomicU64::new(0)),
             dropped_outbox: Arc::new(AtomicU64::new(0)),
             world_description: Arc::new(RwLock::new(None)),
+            weather: Arc::new(RwLock::new(None)),
             // Bug №216: the token is part of construction, not an afterthought
             // — the receiver that exists the moment this struct does already
             // holds the key, so the unsigned window between "bind" and "apply
@@ -898,6 +1607,17 @@ impl NetServer {
     /// The world description, if one was set.
     pub fn world_description(&self) -> Option<rfs_core::world::MapDescription> {
         self.world_description.read().clone()
+    }
+
+    /// Stage III / 6.4: publish the roll the match was started with. Called
+    /// by the match binary, never by a client: weather is authoritative.
+    pub fn set_weather(&self, weather: rfs_core::weather::WeatherState) {
+        *self.weather.write() = Some(weather.sanitized());
+    }
+
+    /// The weather this server will tell the next client about.
+    pub fn weather(&self) -> Option<rfs_core::weather::WeatherState> {
+        *self.weather.read()
     }
 
     /// Bug №700: the shared secret the server's datagrams are keyed with.
@@ -1027,6 +1747,8 @@ impl NetServer {
         let auth = self.wire_auth.clone();
         let event_sender = self.event_sender.clone();
         let dropped_events = self.dropped_events.clone();
+        let outbox_overflow = self.outbox_overflow.clone();
+        let outbox_critical_overflow = self.outbox_critical_overflow.clone();
 
         let handle = tokio::spawn(async move {
             // Bug №901: critical-first drain prevents control latency, but a
@@ -1035,6 +1757,32 @@ impl NetServer {
             let mut critical_streak: u32 = 0;
             const CRITICAL_FAIRNESS_STREAK: u32 = 64;
             loop {
+                // Stage I: a packet deferred while its channel was full goes
+                // out before we block for new traffic, with the same priority
+                // the two channels use (critical first).
+                if let Some(item) =
+                    take_deferred_outbox_item(&outbox_critical_overflow, &outbox_overflow)
+                {
+                    let OutboxItem { conn, packet } = item;
+                    if let Err(e) = Self::send_packet(
+                        &socket,
+                        &conn,
+                        &packet,
+                        &bandwidth,
+                        limit_enabled,
+                        &auth,
+                        &event_sender,
+                        &dropped_events,
+                    )
+                    .await
+                    {
+                        warn!(
+                            "deferred outbox send failed for connection {}: {e}",
+                            conn.id
+                        );
+                    }
+                    continue;
+                }
                 let force_normal = critical_streak >= CRITICAL_FAIRNESS_STREAK;
                 let item = if force_normal {
                     tokio::select! {
@@ -1107,25 +1855,38 @@ impl NetServer {
     fn enqueue(&self, conn: Arc<Connection>, packets: Vec<OutgoingPacket>) {
         for packet in packets {
             let critical = is_critical_control_packet(packet.header.packet_type);
-            let queue = if critical {
-                &self.outbox_critical
+            let (queue, overflow) = if critical {
+                (&self.outbox_critical, &self.outbox_critical_overflow)
             } else {
-                &self.outbox
+                (&self.outbox, &self.outbox_overflow)
             };
-            match queue.try_send(OutboxItem {
-                conn: conn.clone(),
-                packet,
-            }) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.dropped_outbox.fetch_add(1, Ordering::Relaxed);
-                    warn!(
-                        "outbox {} full; dropping a packet for connection {}",
+            match offer_outbox_item(
+                queue,
+                overflow,
+                &self.dropped_outbox,
+                OutboxItem {
+                    conn: conn.clone(),
+                    packet,
+                },
+            ) {
+                OutboxAdmission::Queued => {}
+                OutboxAdmission::Deferred => {
+                    debug!(
+                        "outbox {} full; deferring a packet for connection {}",
                         if critical { "critical" } else { "normal" },
                         conn.id
                     );
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
+                OutboxAdmission::Dropped => {
+                    // Only the overflow itself being full is a drop now; the
+                    // counter keeps its old meaning for operators.
+                    warn!(
+                        "outbox {} and its overflow are full; dropping a packet for connection {}",
+                        if critical { "critical" } else { "normal" },
+                        conn.id
+                    );
+                }
+                OutboxAdmission::Closed => {
                     warn!("outbox closed; dropping packet for connection {}", conn.id);
                     return;
                 }
@@ -1141,7 +1902,15 @@ impl NetServer {
         let config = self.config.clone();
         let bandwidth_tracker = self.bandwidth_tracker.clone();
         let limit_enabled = self.config.enable_bandwidth_limit;
+        // Stage I: always finite and clamped. "Disabled" now selects the
+        // default finite budget instead of an unbounded receive path.
+        let inbound_cap = effective_inbound_bps(
+            self.config.max_inbound_bps,
+            self.config.enable_inbound_limit,
+        );
+        let fragment_budget = self.fragment_budget.clone();
         let connect_limits = self.connect_limits.clone();
+        let connect_swept = self.connect_swept.clone();
         let running = self.running.clone();
         let event_sender = self.event_sender.clone();
         // Bug №613: the drop counter travels with the sender into the task, or a
@@ -1159,81 +1928,63 @@ impl NetServer {
         // count, no state touched.
         let auth = self.wire_auth.clone();
         // Per-peer replay windows, keyed the same way the handshake rate
-        // table is, bounded with the same TTL sweep shape.
-        let peer_replay: Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        // table is, bounded with the same TTL sweep shape. Shared with the
+        // send loop so their TTL is swept once a second even on a quiet socket.
+        let peer_replay = self.peer_replay.clone();
         let world_description = self.world_description.clone();
+        let weather = self.weather.clone();
         // Bug №216: the challenge table and the spoof counter travel with the
         // loop — the handshake happens inside the receive path itself.
         let pending_challenges = self.pending_challenges.clone();
         let session_rejects = self.session_rejects.clone();
 
         let handle = tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
+            // One byte beyond the hard cap lets `recv_from` report an
+            // oversized datagram instead of silently truncating a legal one.
+            let mut buf = vec![0u8; MAX_DATAGRAM_BYTES + 1];
+            // Pre-auth admission is local to the receive task by design: it
+            // bounds work, never game state, and dies with the socket.
+            let mut preauth: HashMap<IpAddr, (Instant, RateWindow)> =
+                HashMap::with_capacity(MAX_PREAUTH_ENTRIES);
+            let mut global_preauth = RateWindow::new(Instant::now());
+            let mut preauth_swept = Instant::now();
+            // Bug №880: keyed by full source address, bounded like the other
+            // address tables, and local to the receive task.
+            let mut packet_buckets: HashMap<SocketAddr, (Instant, TokenBucket)> =
+                HashMap::with_capacity(MAX_PACKET_BUCKET_ENTRIES);
+            let mut packet_bucket_swept = Instant::now();
+            let mut peer_replay_swept = Instant::now();
 
             while *running.lock() {
                 match socket.recv_from(&mut buf).await {
                     Ok((len, addr)) => {
                         let datagram = &buf[..len];
-                        bandwidth_tracker.record_received(len);
-
-                        // Bug №700: the block is stripped and verified before
-                        // anything else. WITHOUT a key the datagram must still
-                        // carry the 24-byte block — the framing of the wire
-                        // has one shape now, instead of "raw when unsigned".
-                        let mac = auth.mac();
-                        let (seq, data) = match crate::auth::unseal_mac(
-                            mac.as_deref(),
-                            crate::auth::Direction::ClientToServer,
+                        // One ordered pipeline owns every front-door gate. The
+                        // old receive loop restated this order inline, which
+                        // made it easy to add a new gate in the wrong place
+                        // (e.g. charging a forged packet to the byte budget).
+                        let validated = match validate_inbound_datagram(
                             datagram,
+                            addr,
+                            Instant::now(),
+                            &auth,
+                            &mut global_preauth,
+                            &mut preauth,
+                            &mut preauth_swept,
+                            &mut packet_buckets,
+                            &mut packet_bucket_swept,
+                            &bandwidth_tracker,
+                            inbound_cap,
+                            &peer_replay,
+                            &mut peer_replay_swept,
+                            &connection_by_addr,
+                            &pending_challenges,
                         ) {
-                            Some((seq, packet)) => (seq, packet),
-                            None => {
-                                debug!(
-                                    "unauthenticated datagram ({} bytes) from {addr}",
-                                    datagram.len()
-                                );
-                                continue;
-                            }
+                            Ok(validated) => validated,
+                            Err(_) => continue,
                         };
-
-                        // Replay freshness only means anything when a key is
-                        // in play: an unsigned peer emits no sequence.
-                        if mac.is_some() {
-                            let known = connection_by_addr.read().contains_key(&addr)
-                                || pending_challenges.read().contains_key(&addr);
-                            let mut windows = peer_replay.lock();
-                            if known {
-                                let entry = windows.entry(addr).or_insert_with(|| {
-                                    (Instant::now(), crate::auth::ReplayWindow::default())
-                                });
-                                if !entry.1.accept(seq) {
-                                    warn!(
-                                        "replayed datagram from {addr}: sequence {seq} is stale for its peer window"
-                                    );
-                                    continue;
-                                }
-                                entry.0 = Instant::now();
-                            } else if let Some(entry) = windows.get_mut(&addr) {
-                                if !entry.1.accept(seq) {
-                                    warn!(
-                                        "replayed datagram from {addr}: sequence {seq} is stale for its peer window"
-                                    );
-                                    continue;
-                                }
-                                entry.0 = Instant::now();
-                            }
-                            // Bug №942: do not create a replay window for an
-                            // unknown, un-challenged address before
-                            // handle_received_packet validates it. Spoofed
-                            // sealed datagrams must not allocate peer_replay
-                            // entries; legitimate unknown Connect/Confirm
-                            // packets still pass through connect/challenge
-                            // gating and rate limits.
-                            if windows.len() > CONNECT_TABLE_CAP {
-                                windows.retain(|_, (last, _)| last.elapsed() < PEER_TABLE_TTL);
-                            }
-                        }
+                        let data = validated.packet.as_slice();
+                        let wire_seq = validated.seq;
 
                         if let Err(e) = Self::handle_received_packet(
                             &socket,
@@ -1244,6 +1995,7 @@ impl NetServer {
                             &bandwidth_tracker,
                             limit_enabled,
                             &connect_limits,
+                            &connect_swept,
                             &event_sender,
                             &dropped_events,
                             &current_tick,
@@ -1251,10 +2003,14 @@ impl NetServer {
                             match_id,
                             &pending_confirms,
                             &client_layers,
+                            &fragment_budget,
                             &auth,
                             &world_description,
+                            &weather,
                             &pending_challenges,
                             &session_rejects,
+                            &peer_replay,
+                            wire_seq,
                             addr,
                             data,
                         )
@@ -1305,18 +2061,46 @@ impl NetServer {
         *self.recv_handle.lock() = Some(handle);
     }
 
+    /// Stage I: TTL/cap sweep for the Connect token-bucket table. Split out of
+    /// `check_connect_rate` so the send loop can run it on a timer even when no
+    /// Connect arrives; a table that only shrinks on arrival can stay at its
+    /// cap indefinitely under a slow, continuous spray.
+    fn sweep_connect_limits(
+        limits: &mut HashMap<SocketAddr, ConnectLimit>,
+        swept: &mut Instant,
+        now: Instant,
+    ) {
+        if now.saturating_duration_since(*swept) >= TABLE_SWEEP_INTERVAL
+            || limits.len() >= CONNECT_TABLE_CAP
+        {
+            limits.retain(|_, e| now.saturating_duration_since(e.last) < PEER_TABLE_TTL);
+            *swept = now;
+        }
+        while limits.len() >= CONNECT_TABLE_CAP {
+            let oldest = limits
+                .iter()
+                .min_by_key(|(_, e)| e.last)
+                .map(|(addr, _)| *addr);
+            match oldest {
+                Some(addr) => {
+                    limits.remove(&addr);
+                }
+                None => break,
+            }
+        }
+    }
+
     /// Token-bucket admission for inbound Connects (bug №27).
     /// Returns true if this Connect may proceed, false if the sender is over rate.
     fn check_connect_rate(
         limits: &Arc<Mutex<HashMap<SocketAddr, ConnectLimit>>>,
+        swept: &Mutex<Instant>,
         addr: SocketAddr,
     ) -> bool {
         let mut limits = limits.lock();
+        let mut swept = swept.lock();
         let now = Instant::now();
-        // Bound the table itself: evict entries idle > 60 s when over cap.
-        if limits.len() > CONNECT_TABLE_CAP {
-            limits.retain(|_, e| now.duration_since(e.last) < Duration::from_secs(60));
-        }
+        Self::sweep_connect_limits(&mut limits, &mut swept, now);
         let entry = limits.entry(addr).or_insert(ConnectLimit {
             tokens: CONNECT_BURST,
             last: now,
@@ -1346,7 +2130,8 @@ impl NetServer {
         bandwidth: &BandwidthTracker,
         limit_enabled: bool,
         connect_limits: &Arc<Mutex<HashMap<SocketAddr, ConnectLimit>>>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        connect_swept: &Mutex<Instant>,
+        event_sender: &EventSink,
         // Bug №613: the bounded event queue drops what it cannot hold, and
         // this is where that drop is counted.
         dropped_events: &AtomicU64,
@@ -1356,15 +2141,25 @@ impl NetServer {
         // Bug №30 (B): the receive path installs confirmed bases on reports.
         pending_confirms: &Arc<Mutex<HashMap<u32, ClientLayerTrack>>>,
         client_layers: &Arc<RwLock<HashMap<u32, [LayerBase; LAYER_COUNT]>>>,
+        // Stage I: the one fragment byte budget shared by every peer.
+        fragment_budget: &Arc<FragmentBudget>,
         // Bug №700: unsealing happens in the receive loop; what reaches here
         // is an already-verified payload. The auth handle serves the OUTGOING
         // side (rejects) and the world reference serves the №698 connect path.
         auth: &Arc<WireAuth>,
         world_description: &Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+        // Stage III / 6.4: the weather travels with the map at the same door.
+        weather: &Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
         // Bug №216: the challenge table and the gate's counter, both part of
         // the handshake the receive path now owns.
         pending_challenges: &Arc<RwLock<HashMap<SocketAddr, PendingChallenge>>>,
         session_rejects: &Arc<AtomicU64>,
+        // Stage I: the inbound replay windows live here; the matched
+        // Confirm arms them from its authenticated sequence, never a claim.
+        peer_replay: &Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+        // Sequence stripped from the authenticated wire block by the front
+        // door; reused here to seed the new session's replay window.
+        wire_seq: u64,
         addr: SocketAddr,
         data: &[u8],
     ) -> anyhow::Result<()> {
@@ -1430,9 +2225,12 @@ impl NetServer {
                 // The Confirm shares the bucket: its cost is comparable, and
                 // the honest path (Connect + Confirm + retries) stays far
                 // below the burst.
-                if !Self::check_connect_rate(connect_limits, addr) {
+                if !Self::check_connect_rate(connect_limits, connect_swept, addr) {
                     return Ok(());
                 }
+                // Stage I: a Connect does NOT touch the replay
+                // window. Its UDP source address is a claim, not proof; the
+                // window is armed only after a matching Confirm below.
 
                 // Bug �216: a Confirm without a pending challenge, with the
                 // wrong nonce, or long after the challenge left, is refused �
@@ -1470,6 +2268,12 @@ impl NetServer {
                                 }
                             };
                             if let Some(pending) = matched {
+                                // Stage I: the nonce matched, so this
+                                // address really answered OUR challenge. Seed
+                                // the window from the confirmed sequence: a
+                                // reconnect that kept counting is accepted,
+                                // and a replay of the Confirm itself is not.
+                                arm_peer_replay(peer_replay, addr, wire_seq);
                                 Self::admit_connection(
                                     socket,
                                     connections,
@@ -1485,8 +2289,10 @@ impl NetServer {
                                     server_time,
                                     match_id,
                                     world_description,
+                                    weather,
                                     pending_confirms,
                                     client_layers,
+                                    fragment_budget,
                                     pending.connect,
                                     addr,
                                 )
@@ -1526,6 +2332,23 @@ impl NetServer {
                                             )
                                             .await;
                                         }
+                                        // Stage I: a complete retry answer also
+                                        // carries the map. A client that missed
+                                        // the first Accept missed the map with
+                                        // it; sending only the Accept left it
+                                        // connected but blind to the world.
+                                        let _ = Self::send_world_description(
+                                            socket,
+                                            &conn,
+                                            bandwidth,
+                                            limit_enabled,
+                                            auth,
+                                            event_sender,
+                                            dropped_events,
+                                            world_description,
+                                            weather,
+                                        )
+                                        .await;
                                     } else {
                                         debug!(
                                             "ignoring ConnectConfirm from {addr}: no pending challenge and connection not in Connected state"
@@ -1665,6 +2488,8 @@ impl NetServer {
                         }
                     }
                 };
+                // No window reset on a resent or freshly minted challenge:
+                // only the Confirm's nonce can prove this address.
                 send_reject(socket, addr, &challenge_or_reject, auth, bandwidth).await?;
                 return Ok(());
             }
@@ -1679,7 +2504,8 @@ impl NetServer {
             // listener of the claimed address ever received, so a mismatch
             // proves the datagram did not come from that listener. Refused
             // before any state (ack bookkeeping, liveness, ledgers) is touched.
-            if !Self::session_gate(&conn, header.packet_type, payload) {
+            let now_tick = current_tick.lock().0;
+            if !Self::session_gate_with_tick(&conn, header.packet_type, payload, Some(now_tick)) {
                 let rejects = session_rejects.fetch_add(1, Ordering::Relaxed);
                 if rejects.is_multiple_of(SESSION_REJECT_LOG_EVERY) {
                     warn!(
@@ -1691,35 +2517,56 @@ impl NetServer {
                 return Ok(());
             }
 
-            if let Some(packet_type) = PacketType::from_u8(header.packet_type) {
-                emit_event(
-                    event_sender,
-                    dropped_events,
-                    ServerEvent::PacketReceived {
-                        connection_id,
-                        packet_type,
-                    },
+            let Some(packet_type) = PacketType::from_u8(header.packet_type) else {
+                // The session gate already refused unknown values; keep the
+                // invariant local so no future edit can dispatch on a raw u8.
+                return Ok(());
+            };
+            // Stage I: the per-type PPS gate sits AFTER identity verification
+            // and BEFORE any state mutation. A spoofed datagram cannot spend a
+            // real client's allowance, and a legitimate burst is still bounded
+            // per class instead of only by the global byte budget.
+            if !conn.admit_packet_type(packet_type) {
+                debug!(
+                    "packet-type rate gate refused a {packet_type:?} from {addr} on connection {connection_id}"
                 );
+                return Ok(());
             }
+            emit_event(
+                event_sender,
+                dropped_events,
+                ServerEvent::PacketReceived {
+                    connection_id,
+                    packet_type,
+                },
+            );
 
             // Bug №215: the outcome carries both the reply packets and the
             // reliable-arrival verdict the dispatch below needs.
-            let outcome = conn.handle_packet(header, payload)?;
-
-            for packet in outcome.outgoing {
-                Self::send_packet(
-                    socket,
-                    &conn,
-                    &packet,
-                    bandwidth,
-                    limit_enabled,
-                    auth,
-                    event_sender,
-                    dropped_events,
-                )
-                .await
-                .map(|_| ())?;
-            }
+            // Stage I: a Fragment is deferred until its CARRIED message has
+            // passed the session gate. Calling handle_packet here used to
+            // update liveness, both ack fields and the reliable ledgers from
+            // a carrier whose nested session had not been checked at all.
+            let outcome = if packet_type == PacketType::Fragment {
+                None
+            } else {
+                let handled = conn.handle_packet(header, payload)?;
+                for packet in &handled.outgoing {
+                    Self::send_packet(
+                        socket,
+                        &conn,
+                        packet,
+                        bandwidth,
+                        limit_enabled,
+                        auth,
+                        event_sender,
+                        dropped_events,
+                    )
+                    .await
+                    .map(|_| ())?;
+                }
+                Some(handled)
+            };
 
             match PacketType::from_u8(header.packet_type) {
                 Some(PacketType::Input) => {
@@ -1740,18 +2587,40 @@ impl NetServer {
                     // was lost — executing it twice would be manifestly worse
                     // than the answer's delay, which the ledger (№215) now
                     // bounds instead of forever.
-                    if outcome.reliable_arrival != Some(ReliableArrival::New) {
+                    if outcome.as_ref().and_then(|o| o.reliable_arrival)
+                        != Some(ReliableArrival::New)
+                    {
                         return Ok(());
                     }
                     if let Ok(command) = deserialize_limited::<CommandPacket>(payload) {
-                        emit_event(
-                            event_sender,
-                            dropped_events,
-                            ServerEvent::ClientCommand {
-                                connection_id,
-                                command,
-                            },
-                        );
+                        // Stage II: the datagram-level ledger cannot see two
+                        // different datagrams carrying the same `command_id`,
+                        // and a flood of tiny commands was not capped by any
+                        // byte budget. The per-connection gate covers both.
+                        let admission = conn.admit_command(command.command_id);
+                        if let Some(reason) = admission.rejection_reason() {
+                            send_command_rejection(
+                                socket,
+                                &conn,
+                                bandwidth,
+                                limit_enabled,
+                                auth,
+                                event_sender,
+                                dropped_events,
+                                command.command_id,
+                                reason,
+                            )
+                            .await?;
+                        } else {
+                            emit_event(
+                                event_sender,
+                                dropped_events,
+                                ServerEvent::ClientCommand {
+                                    connection_id,
+                                    command,
+                                },
+                            );
+                        }
                     }
                 }
                 Some(PacketType::Connect) => {
@@ -1803,14 +2672,65 @@ impl NetServer {
                     // never told about, and a snapshot that arrives first
                     // would put entities in a void the client has no
                     // description of.
-                    let description = world_description.read().clone();
-                    if let Some(description) = description {
-                        let packets = conn.send_map_description(&description);
-                        for packet in packets {
+                    // Stage I: the map keeps its retry cooldown so a reconnect
+                    // storm cannot become a bandwidth amplifier. Stage III /
+                    // 6.4: weather is a few bytes and MUST be repeated on this
+                    // accept retry — the client stops retransmitting once it
+                    // sees the Accept, so a lost weather datagram is otherwise
+                    // permanent.
+                    let _ = Self::send_world_description(
+                        socket,
+                        &conn,
+                        bandwidth,
+                        limit_enabled,
+                        auth,
+                        event_sender,
+                        dropped_events,
+                        world_description,
+                        weather,
+                    )
+                    .await;
+                }
+                Some(PacketType::Fragment) => {
+                    // Stage I: the carrier's declared type was already limited
+                    // by the session gate; re-read it here to identify the
+                    // group whose budget must be returned on a nested reject.
+                    let Some((declared, msg_id)) = fragment_origin(payload) else {
+                        return Ok(());
+                    };
+                    if !is_client_fragmentable_packet_type(declared) {
+                        return Ok(());
+                    }
+                    if let Some((orig_type, bytes)) = conn.reassemble_fragment(payload) {
+                        // The outer Fragment passed the gate for its own
+                        // session; the carried message carries its own echo.
+                        // Verify it BEFORE handle_packet mutates liveness,
+                        // ack fields or the reliable ledgers.
+                        let now_tick = current_tick.lock().0;
+                        if !Self::session_gate_with_tick(
+                            &conn,
+                            orig_type as u8,
+                            &bytes,
+                            Some(now_tick),
+                        ) {
+                            session_rejects.fetch_add(1, Ordering::Relaxed);
+                            conn.discard_fragment_group(orig_type, msg_id);
+                            return Ok(());
+                        }
+                        // The outer Fragment paid its own gate; the message it
+                        // carried pays the gate of the type it actually is.
+                        if !conn.admit_packet_type(orig_type) {
+                            debug!(
+                                "fragmented {orig_type:?} exceeded its per-type rate gate on connection {connection_id}"
+                            );
+                            return Ok(());
+                        }
+                        let fragment_outcome = conn.handle_packet(header, payload)?;
+                        for packet in &fragment_outcome.outgoing {
                             Self::send_packet(
                                 socket,
                                 &conn,
-                                &packet,
+                                packet,
                                 bandwidth,
                                 limit_enabled,
                                 auth,
@@ -1819,20 +2739,6 @@ impl NetServer {
                             )
                             .await
                             .map(|_| ())?;
-                        }
-                    }
-                }
-                Some(PacketType::Fragment) => {
-                    if let Some((orig_type, bytes)) = conn.reassemble_fragment(payload) {
-                        // Bug №216: the top-level gate validated the FRAGMENT
-                        // datagram itself; identity packets come back here in
-                        // reassembled form, with the session echo inside the
-                        // reassembled bytes. Same gate, actual payload.
-                        if matches!(orig_type, PacketType::Input | PacketType::Command)
-                            && !Self::session_gate(&conn, orig_type as u8, &bytes)
-                        {
-                            session_rejects.fetch_add(1, Ordering::Relaxed);
-                            return Ok(());
                         }
                         match orig_type {
                             PacketType::Input => {
@@ -1848,15 +2754,37 @@ impl NetServer {
                                 }
                             }
                             PacketType::Command => {
+                                // Stage II: reassembly alone used to be enough
+                                // to dispatch, so a retransmitted reliable
+                                // fragment could apply a command twice.
+                                if fragment_outcome.reliable_arrival != Some(ReliableArrival::New) {
+                                    return Ok(());
+                                }
                                 if let Ok(command) = deserialize_limited::<CommandPacket>(&bytes) {
-                                    emit_event(
-                                        event_sender,
-                                        dropped_events,
-                                        ServerEvent::ClientCommand {
-                                            connection_id,
-                                            command,
-                                        },
-                                    );
+                                    let admission = conn.admit_command(command.command_id);
+                                    if let Some(reason) = admission.rejection_reason() {
+                                        send_command_rejection(
+                                            socket,
+                                            &conn,
+                                            bandwidth,
+                                            limit_enabled,
+                                            auth,
+                                            event_sender,
+                                            dropped_events,
+                                            command.command_id,
+                                            reason,
+                                        )
+                                        .await?;
+                                    } else {
+                                        emit_event(
+                                            event_sender,
+                                            dropped_events,
+                                            ServerEvent::ClientCommand {
+                                                connection_id,
+                                                command,
+                                            },
+                                        );
+                                    }
                                 }
                             }
                             _ => {}
@@ -1866,8 +2794,15 @@ impl NetServer {
                 Some(PacketType::ResyncRequest) => {
                     // Bug №267 (A): a stalled layer asks for an immediate
                     // resync. One bit per connection is enough; the snapshot
-                    // pass consumes it on the next tick.
-                    apply_resync_request(&conn, payload);
+                    // pass consumes it on the next tick. Stage I: the request
+                    // is quota-gated BEFORE any flag is set, so a client
+                    // hammering valid packets cannot turn resync into a work
+                    // amplifier.
+                    if conn.admit_resync() {
+                        apply_resync_request(&conn, payload);
+                    } else {
+                        debug!("resync request from {addr} exceeded its per-connection quota");
+                    }
                 }
                 Some(PacketType::LayerSync) => {
                     // Bug №30 (B): the client's applied-layer report — the same
@@ -1925,36 +2860,138 @@ impl NetServer {
     /// accept; every other type is ungated. A payload of a gated type that
     /// fails to deserialize is refused too — an unverifiable claim of
     /// identity is not an identity.
+    #[cfg(test)]
     fn session_gate(conn: &Connection, packet_type: u8, payload: &[u8]) -> bool {
+        Self::session_gate_with_tick(conn, packet_type, payload, None)
+    }
+
+    /// The live gate. `server_tick` is `None` only in unit tests that exercise
+    /// the echo alone; the receive path always supplies the authoritative
+    /// clock so a far-future tick cannot poison a watermark or a layer report.
+    fn session_gate_with_tick(
+        conn: &Connection,
+        packet_type: u8,
+        payload: &[u8],
+        server_tick: Option<u64>,
+    ) -> bool {
+        // Stage I, step 2 before step 4: an unknown type or a type this side
+        // never receives is not "ungated", it is refused outright.
+        let Some(kind) = PacketType::from_u8(packet_type) else {
+            return false;
+        };
+        if !is_client_to_server_packet(kind) {
+            return false;
+        }
         let expected = conn.session();
-        match PacketType::from_u8(packet_type) {
-            Some(PacketType::Heartbeat | PacketType::HeartbeatAck) => {
+        // Stage I: one rule for every gated packet. A connection without a
+        // minted session has no echo that can prove anything, regardless of
+        // the packet type.
+        if expected == crate::connection::SESSION_UNSET {
+            return false;
+        }
+        match kind {
+            PacketType::Heartbeat | PacketType::HeartbeatAck => {
                 deserialize_limited::<HeartbeatPacket>(payload).is_ok_and(|p| p.session == expected)
             }
-            Some(PacketType::Input) => {
-                deserialize_limited::<InputPacket>(payload).is_ok_and(|p| p.session == expected)
-            }
-            Some(PacketType::Command) => {
+            PacketType::Input => deserialize_limited::<InputPacket>(payload).is_ok_and(|p| {
+                p.session == expected
+                    && server_tick
+                        .is_none_or(|now| tick_within_future(p.tick, now, MAX_INPUT_FUTURE_TICKS))
+            }),
+            PacketType::Command => {
                 deserialize_limited::<CommandPacket>(payload).is_ok_and(|p| p.session == expected)
             }
             // Bug №30 (B): the applied report turns into the confirmed base
             // of every layer — it gates exactly like the rest of the set.
-            Some(PacketType::LayerSync) => {
-                deserialize_limited::<LayerSyncPacket>(payload).is_ok_and(|p| p.session == expected)
+            PacketType::LayerSync => {
+                deserialize_limited::<LayerSyncPacket>(payload).is_ok_and(|p| {
+                    p.session == expected
+                        && server_tick.is_none_or(|now| {
+                            applied_ticks_within_future(
+                                &p.applied,
+                                now,
+                                MAX_LAYER_SYNC_FUTURE_TICKS,
+                            )
+                        })
+                })
             }
             // Session-changing controls must not be spoofable by source address.
-            Some(PacketType::Disconnect) => {
-                expected != crate::connection::SESSION_UNSET
-                    && deserialize_limited::<DisconnectPacket>(payload)
-                        .is_ok_and(|p| p.session == expected)
-            }
-            Some(PacketType::ResyncRequest) => {
-                expected != crate::connection::SESSION_UNSET
-                    && deserialize_limited::<ResyncRequestPacket>(payload)
-                        .is_ok_and(|p| p.session == expected)
-            }
-            _ => true,
+            PacketType::Disconnect => deserialize_limited::<DisconnectPacket>(payload)
+                .is_ok_and(|p| p.session == expected),
+            PacketType::ResyncRequest => deserialize_limited::<ResyncRequestPacket>(payload)
+                .is_ok_and(|p| p.session == expected),
+            // Stage I: Fragment carries a client-authored payload, not a
+            // blanket exemption. The declared type must be one a client may
+            // actually send; the reassembled message is gated again with its
+            // own session echo before it is dispatched.
+            PacketType::Fragment => fragment_origin(payload)
+                .is_some_and(|(origin, _)| is_client_fragmentable_packet_type(origin)),
+            _ => false,
         }
+    }
+
+    /// Stage I: the static world is part of a complete handshake answer. The
+    /// initial admission and a retry after a lost ConnectAccept both go
+    /// through here, so a client never has to guess the map it spawned into.
+    /// Stage III / 6.4: weather leaves through the same door, but on its own
+    /// terms — the map's resend cooldown must never suppress it.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_world_description(
+        socket: &Arc<UdpSocket>,
+        conn: &Arc<Connection>,
+        bandwidth: &BandwidthTracker,
+        limit_enabled: bool,
+        auth: &Arc<WireAuth>,
+        event_sender: &EventSink,
+        dropped_events: &AtomicU64,
+        world_description: &Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+        // Stage III / 6.4: weather rides the accept door as its own datagram.
+        // Every retry sends it again; a lost copy cannot be recovered later by
+        // the client, which stops retransmitting once it sees the Accept.
+        weather: &Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
+    ) -> anyhow::Result<()> {
+        // Snapshot first so the parking_lot guard is gone before any await:
+        // the receive loop is a `tokio::spawn` future and must stay `Send`.
+        let weather_snapshot = *weather.read();
+        if conn.admit_map_description(Instant::now()) {
+            let description = world_description.read().clone();
+            if let Some(description) = description {
+                for packet in conn.send_map_description(&description) {
+                    Self::send_packet(
+                        socket,
+                        conn,
+                        &packet,
+                        bandwidth,
+                        limit_enabled,
+                        auth,
+                        event_sender,
+                        dropped_events,
+                    )
+                    .await
+                    .map(|_| ())?;
+                }
+                conn.note_map_description_sent();
+            }
+        }
+        // Weather goes out even when the map is on cooldown or there is no map
+        // to describe: a match in open water still has one shared storm.
+        if let Some(weather) = weather_snapshot {
+            for packet in conn.send_weather(&weather) {
+                Self::send_packet(
+                    socket,
+                    conn,
+                    &packet,
+                    bandwidth,
+                    limit_enabled,
+                    auth,
+                    event_sender,
+                    dropped_events,
+                )
+                .await
+                .map(|_| ())?;
+            }
+        }
+        Ok(())
     }
 
     /// Bug №216: the admission proper, run only after ConnectConfirm proved
@@ -1973,23 +3010,26 @@ impl NetServer {
         bandwidth: &BandwidthTracker,
         limit_enabled: bool,
         auth: &Arc<WireAuth>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        event_sender: &EventSink,
         dropped_events: &AtomicU64,
         current_tick: &Arc<Mutex<Tick>>,
         server_time: &Arc<Mutex<f64>>,
         match_id: Uuid,
         world_description: &Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+        // Stage III / 6.4: forwarded to the accept-time send above.
+        weather: &Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
         // Bug №749: the address claim retires whichever session the maps
         // still believed belonged here — the eviction needs the rings the
         // replaced session owned too.
         pending_confirms: &Arc<Mutex<HashMap<u32, ClientLayerTrack>>>,
         client_layers: &Arc<RwLock<HashMap<u32, [LayerBase; LAYER_COUNT]>>>,
+        // Stage I: the shared fragment budget every admitted peer draws from.
+        fragment_budget: &Arc<FragmentBudget>,
         // The claimed identity, already version-checked at the challenge
         // stage. Kept on the signature so the admit path stays reviewable
-        // as "this connect packet became this connection" — the fields the
-        // game layer consumes (player name) reach it through ClientConnected
-        // handlers, not through here.
-        _connect: ConnectPacket,
+        // as "this connect packet became this connection" — the game layer
+        // consumes the player name through the `ClientConnected` event.
+        connect: ConnectPacket,
         addr: SocketAddr,
     ) -> anyhow::Result<()> {
         // Bug №27: the cap check and the registration run under one
@@ -2017,7 +3057,12 @@ impl NetServer {
                     bandwidth_window: config.bandwidth_window,
                     ..config.connection_config.clone()
                 };
-                let conn = Connection::new(id, addr, conn_config);
+                let conn = Connection::new_with_fragment_budget(
+                    id,
+                    addr,
+                    conn_config,
+                    fragment_budget.clone(),
+                );
                 conn.set_state(ConnectionState::Connected);
                 let conn_arc = Arc::new(conn);
                 conns.insert(id, conn_arc.clone());
@@ -2077,6 +3122,7 @@ impl NetServer {
             ServerEvent::ClientConnected {
                 connection_id: id,
                 addr,
+                player_name: connect.player_name,
             },
         );
 
@@ -2099,28 +3145,23 @@ impl NetServer {
         // snapshot — the №698 order, moved here from the packet-type arm,
         // because a confirmed connect no longer travels as a Connect packet
         // and would never pass that arm again.
-        let description = world_description.read().clone();
-        if let Some(description) = description {
-            let packets = conn_arc.send_map_description(&description);
-            for packet in packets {
-                Self::send_packet(
-                    socket,
-                    &conn_arc,
-                    &packet,
-                    bandwidth,
-                    limit_enabled,
-                    auth,
-                    event_sender,
-                    dropped_events,
-                )
-                .await
-                .map(|_| ())?;
-            }
-        }
+        Self::send_world_description(
+            socket,
+            &conn_arc,
+            bandwidth,
+            limit_enabled,
+            auth,
+            event_sender,
+            dropped_events,
+            world_description,
+            weather,
+        )
+        .await?;
 
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_packet(
         socket: &Arc<UdpSocket>,
         conn: &Connection,
@@ -2128,7 +3169,7 @@ impl NetServer {
         bandwidth: &BandwidthTracker,
         limit_enabled: bool,
         auth: &Arc<WireAuth>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        event_sender: &EventSink,
         dropped_events: &AtomicU64,
     ) -> anyhow::Result<bool> {
         // Bug №700: the wire now also carries the auth block on EVERY
@@ -2173,21 +3214,14 @@ impl NetServer {
         let mut buffer = Vec::with_capacity(total_size);
         // Bug №700: the packet bytes are built first, then the auth block
         // rides in front — this is the one production seal for connected
-        // sends. A reconnect makes a fresh connection with a fresh counter,
-        // and the CLIENT's window remembers the old numbers, so a stale
-        // datagram cannot pass for new at the far end.
+        // sends. Stage I: the counter is shared with the handshake path, so
+        // Challenge seq 1 is followed by ConnectAccept seq 2 rather than
+        // another 1 that the client would reject as a replay.
         // Bug №732: the header is the hand-rolled fixed 24-byte codec
         // (`PacketHeader::to_wire`); nothing here can fail, no `?` needed.
         let mut packet_bytes = packet.header.to_wire();
         packet_bytes.extend_from_slice(&packet.payload);
-        let seq = {
-            let mut seq = conn.wire_seq.lock();
-            *seq = seq.wrapping_add(1);
-            if *seq == 0 {
-                *seq = 1;
-            }
-            *seq
-        };
+        let seq = next_out_seq(auth, conn.addr);
         let mac = auth.mac();
         crate::auth::seal_mac(
             mac.as_deref(),
@@ -2235,6 +3269,13 @@ impl NetServer {
         let bandwidth_tracker = self.bandwidth_tracker.clone();
         let limit_enabled = self.config.enable_bandwidth_limit;
         let auth = self.wire_auth.clone();
+        // Stage I: the timer-driven sweep and the receive loop share these
+        // handles — including the ONE connect sweep clock. The same instant is
+        // advanced by whichever loop sweeps first, so the other never skips a
+        // stale-table pass while it is busy.
+        let connect_limits = self.connect_limits.clone();
+        let connect_swept = self.connect_swept.clone();
+        let peer_replay = self.peer_replay.clone();
         let event_sender = self.event_sender.clone();
         let running = self.running.clone();
         // Bug №710: the join admission queue travels with the send loop; the
@@ -2291,6 +3332,7 @@ impl NetServer {
             // LAYER_RESYNC_TICKS, the confirm self-shield, and lag-forced resync
             // (2x resync threshold) — any tighter pacing is a product decision.
             let mut last_published: Option<Tick> = None;
+            let mut peer_replay_swept = Instant::now();
             // Timeout reaping is wall-clock work, not simulation work: it must
             // keep running at ~1 Hz even when the simulation is far behind.
             // Bug №268: this used to be derived from the tick counter, so a slow
@@ -2313,6 +3355,14 @@ impl NetServer {
                 // snapshot work forever, which is the exact leak the sweep
                 // exists to prevent.
                 if rounds.is_multiple_of(tick_rate as u64) {
+                    Self::sweep_periodic_tables(
+                        &connect_limits,
+                        &connect_swept,
+                        &peer_replay,
+                        &mut peer_replay_swept,
+                        &auth,
+                        &connections,
+                    );
                     Self::sweep_timeouts(
                         &connections,
                         &connection_by_addr,
@@ -2400,6 +3450,40 @@ impl NetServer {
         *self.send_handle.lock() = Some(handle);
     }
 
+    /// Stage I: the once-a-second sweep for the tables that used to be cleaned
+    /// only when a new entry arrived. A slow, quiet spray could keep stale rows
+    /// resident indefinitely; this pass runs on wall-clock time, not on traffic.
+    fn sweep_periodic_tables(
+        connect_limits: &Arc<Mutex<HashMap<SocketAddr, ConnectLimit>>>,
+        connect_swept: &Mutex<Instant>,
+        peer_replay: &Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+        peer_replay_swept: &mut Instant,
+        auth: &WireAuth,
+        connections: &Arc<RwLock<HashMap<u32, Arc<Connection>>>>,
+    ) {
+        let now = Instant::now();
+        {
+            let mut limits = connect_limits.lock();
+            let mut swept = connect_swept.lock();
+            Self::sweep_connect_limits(&mut limits, &mut swept, now);
+        }
+        {
+            let mut windows = peer_replay.lock();
+            sweep_address_table(&mut windows, peer_replay_swept, now);
+        }
+        {
+            let mut out_seq = auth.out_seq.lock();
+            let mut swept = auth.out_seq_swept.lock();
+            sweep_address_table(&mut out_seq, &mut swept, now);
+        }
+        // Half-finished client messages expire even when no further fragment
+        // of them ever arrives, returning their charged bytes to the shared
+        // assembler budget.
+        for conn in connections.read().values() {
+            conn.sweep_fragments();
+        }
+    }
+
     /// Remove every connection that stopped answering (bug №28). Removal and
     /// event emission go through one helper so each timeout is reported
     /// exactly once even if a manual disconnect races it (bug №32).
@@ -2410,7 +3494,7 @@ impl NetServer {
         // where the delta compressor's remove_client used to sit.
         pending_confirms: &Arc<Mutex<HashMap<u32, ClientLayerTrack>>>,
         client_layers: &Arc<RwLock<HashMap<u32, [LayerBase; LAYER_COUNT]>>>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        event_sender: &EventSink,
         // Bug №613: the bounded event queue drops what it cannot hold, and
         // this is where that drop is counted.
         dropped_events: &AtomicU64,
@@ -2604,7 +3688,7 @@ impl NetServer {
         connection_by_addr: &Arc<RwLock<HashMap<SocketAddr, u32>>>,
         pending_confirms: &Arc<Mutex<HashMap<u32, ClientLayerTrack>>>,
         client_layers: &Arc<RwLock<HashMap<u32, [LayerBase; LAYER_COUNT]>>>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        event_sender: &EventSink,
         dropped_events: &AtomicU64,
         addr: SocketAddr,
         new_id: u32,
@@ -2827,7 +3911,7 @@ impl NetServer {
         // (at most `FIRST_FULL_BUDGET_PER_ROUND` builds per round).
         first_full_queue: &Arc<Mutex<FirstFullQueue>>,
         first_fulls_built: &Arc<AtomicU64>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        event_sender: &EventSink,
         dropped_events: &AtomicU64,
     ) {
         // Bug #868: snapshot is already built/written to the ring by the caller;
@@ -3328,6 +4412,7 @@ impl NetServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_heartbeats(
         socket: &Arc<UdpSocket>,
         connections: &Arc<RwLock<HashMap<u32, Arc<Connection>>>>,
@@ -3335,7 +4420,7 @@ impl NetServer {
         limit_enabled: bool,
         auth: &Arc<WireAuth>,
         flush_send_failures: &Arc<AtomicU64>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        event_sender: &EventSink,
         dropped_events: &AtomicU64,
     ) {
         let mut pending_heartbeats: Vec<(Arc<Connection>, OutgoingPacket)> = Vec::new();
@@ -3388,6 +4473,7 @@ impl NetServer {
     /// The ledger clamps each pass itself (`RETRANSMIT_MAX_PER_PASS`), so a
     /// burst of stale entries throttles across rounds instead of spending a
     /// whole tick writing to one socket.
+    #[allow(clippy::too_many_arguments)]
     async fn send_retransmits(
         socket: &Arc<UdpSocket>,
         connections: &Arc<RwLock<HashMap<u32, Arc<Connection>>>>,
@@ -3395,7 +4481,7 @@ impl NetServer {
         limit_enabled: bool,
         auth: &Arc<WireAuth>,
         flush_send_failures: &Arc<AtomicU64>,
-        event_sender: &mpsc::Sender<ServerEvent>,
+        event_sender: &EventSink,
         dropped_events: &AtomicU64,
     ) {
         let mut pending: Vec<(Arc<Connection>, Vec<OutgoingPacket>)> = Vec::new();
@@ -3566,10 +4652,10 @@ impl NetServer {
     /// and fully described by its events.
     ///
     /// The rule now is the one the snapshot path already keeps: a client is told
-    /// about an entity exactly when that entity would be in its snapshot.
-    /// `should_replicate_subject` is permissive on purpose (see there) so an
-    /// event cannot be silenced by an id the manager has never heard of, and an
-    /// event with no subject goes to everyone.
+    /// about an entity exactly when that entity would be in its snapshot. An
+    /// untracked id is not a free pass; it must first be bound to a tracked
+    /// owner through `InterestManager::register_subject_owner`, and an event
+    /// with no subject goes to everyone.
     ///
     /// A viewer that is not tracked yet gets nothing, by the same rule that
     /// holds its first full state back (Bug №164): an event describes a world,
@@ -3763,7 +4849,7 @@ impl NetServer {
         }
     }
 
-    pub fn get_event_receiver(&self) -> Option<mpsc::Receiver<ServerEvent>> {
+    pub fn get_event_receiver(&self) -> Option<ServerEventReceiver> {
         self.event_receiver.lock().take()
     }
 
@@ -3821,11 +4907,9 @@ impl NetServer {
             .collect()
     }
 
-    /// Bug №742: the applied-lag gauge, per connection, ordered by client id.
-    ///
-    /// `tick - reported_applied[layer]` — how far behind the server's clock
-    /// each client's last-mounted state actually is, in ticks, summed over
-
+    // Bug №742's applied-lag gauge used to be exposed here; the metric moved
+    // into `snapshot_totals`/the control status snapshot, so this accessor is
+    // only the manager itself.
     pub fn interest_manager(&self) -> Arc<InterestManager> {
         self.interest_manager.clone()
     }
@@ -3862,7 +4946,7 @@ mod intro_timeout_tests {
             Arc::new(Mutex::new(HashMap::new()));
         let layers = Arc::new(RwLock::new(HashMap::new()));
         let pending_challenges = Arc::new(RwLock::new(HashMap::new()));
-        let (tx, mut rx) = mpsc::channel(64);
+        let (tx, mut rx) = EventSink::new(64, 64);
         let dropped = AtomicU64::new(0);
 
         let fresh_addr: SocketAddr = "127.0.0.1:40001".parse().unwrap();
@@ -3921,8 +5005,10 @@ mod intro_timeout_tests {
             "a registered conn stays"
         );
 
-        // The report names the cause, then the formal pair of lifecycle
-        // events — three events for the reaped connection exactly.
+        // The report names the cause and the formal pair of lifecycle events
+        // — three events for the reaped connection exactly. Stage I puts the
+        // diagnostic report in its own lane, so the authoritative lifecycle
+        // pair is delivered first.
         let mut kinds: Vec<String> = Vec::new();
         while let Ok(ev) = rx.try_recv() {
             match ev {
@@ -3949,7 +5035,7 @@ mod intro_timeout_tests {
         }
         assert_eq!(
             kinds,
-            ["Error", "Disconnected", "Timeout"],
+            ["Disconnected", "Timeout", "Error"],
             "exactly the reaped session's lifecycle must be reported, got {kinds:?}"
         );
     }
@@ -4354,7 +5440,7 @@ mod bounded_queue_tests {
     #[test]
     fn a_full_event_queue_drops_and_counts() {
         let dropped = AtomicU64::new(0);
-        let (tx, rx) = mpsc::channel(2);
+        let (tx, rx) = EventSink::new(2, 2);
 
         // Two fit; the third has nowhere to go.
         for id in 1..=3 {
@@ -4401,6 +5487,166 @@ mod bounded_queue_tests {
         assert!(
             matches!(tx.try_send(2), Err(mpsc::error::TrySendError::Full(_))),
             "a channel of capacity 1 accepted a second item, so it is not bounded"
+        );
+    }
+}
+
+/// Stage I: replication, statistics and diagnostics are high-volume and
+/// replaceable; a lifecycle event is neither. All four lanes stay independent
+/// all the way to the consumer, with the critical lane drained first.
+#[cfg(test)]
+mod event_lane_separation_tests {
+    use super::*;
+
+    fn telemetry(id: u32) -> ServerEvent {
+        ServerEvent::PacketSent {
+            connection_id: id,
+            packet_type: PacketType::Input,
+            bytes: 64,
+        }
+    }
+
+    #[test]
+    fn a_telemetry_flood_cannot_drop_a_critical_event() {
+        let (sink, mut rx) = EventSink::new(1, 1);
+        let dropped = AtomicU64::new(0);
+
+        emit_event(&sink, &dropped, telemetry(1));
+        emit_event(&sink, &dropped, telemetry(2));
+        let after_flood = dropped.load(Ordering::Relaxed);
+        assert_eq!(after_flood, 1, "the telemetry lane was not actually full");
+
+        emit_event(
+            &sink,
+            &dropped,
+            ServerEvent::ClientConnected {
+                connection_id: 9,
+                addr: "127.0.0.1:31801".parse().unwrap(),
+                player_name: "tester".into(),
+            },
+        );
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            after_flood,
+            "a telemetry flood evicted a critical event"
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ServerEvent::ClientConnected { .. }),
+            "the critical lane did not win at the consumer"
+        );
+    }
+
+    #[test]
+    fn the_consumer_drains_critical_before_telemetry() {
+        let (sink, mut rx) = EventSink::new(4, 4);
+        let dropped = AtomicU64::new(0);
+        emit_event(&sink, &dropped, telemetry(1));
+        emit_event(
+            &sink,
+            &dropped,
+            ServerEvent::ClientTimeout { connection_id: 7 },
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ServerEvent::ClientTimeout { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ServerEvent::PacketSent { .. }
+        ));
+    }
+
+    #[test]
+    fn each_event_class_has_its_own_lane_and_bound() {
+        let (sink, mut rx) = EventSink::with_lane_capacities(1, 1, 1, 1);
+        let dropped = AtomicU64::new(0);
+        let classes = [
+            ServerEvent::ClientTimeout { connection_id: 1 }, // critical
+            ServerEvent::ClientInput {
+                connection_id: 1,
+                input: rfs_core::packet::InputPacket {
+                    tick: 1,
+                    delta_time: 0.0,
+                    move_forward: 0.0,
+                    move_right: 0.0,
+                    move_up: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    roll: 0.0,
+                    actions: rfs_core::packet::InputActions::NONE,
+                    station_interaction: None,
+                    session: 7,
+                },
+            }, // replication
+            ServerEvent::BandwidthStats {
+                connection_id: 1,
+                stats: BandwidthStats::default(),
+            }, // statistics
+            ServerEvent::Error {
+                connection_id: None,
+                error: "diagnostic".into(),
+            }, // diagnostics
+        ];
+        for event in classes {
+            emit_event(&sink, &dropped, event);
+        }
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "a full class stole another class's slot"
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ServerEvent::ClientTimeout { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ServerEvent::ClientInput { .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ServerEvent::BandwidthStats { .. }
+        ));
+        assert!(matches!(rx.try_recv().unwrap(), ServerEvent::Error { .. }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_critical_burst_is_deferred_before_it_is_dropped() {
+        let (sink, mut rx) = EventSink::new(1, 1);
+        let dropped = AtomicU64::new(0);
+        for id in 1..=2 {
+            emit_event(
+                &sink,
+                &dropped,
+                ServerEvent::ClientTimeout { connection_id: id },
+            );
+        }
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            0,
+            "a momentarily full critical lane dropped instead of deferring"
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ServerEvent::ClientTimeout { connection_id: 1 }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ServerEvent::ClientTimeout { connection_id: 2 }
+        ));
+
+        // The second chance is bounded: a sustained flood is still counted.
+        for id in 3..=(CRITICAL_EVENT_OVERFLOW_LIMIT + 4) as u32 {
+            emit_event(
+                &sink,
+                &dropped,
+                ServerEvent::ClientTimeout { connection_id: id },
+            );
+        }
+        assert!(
+            dropped.load(Ordering::Relaxed) > 0,
+            "the critical overflow is unbounded"
         );
     }
 }
@@ -4941,31 +6187,39 @@ mod event_interest_tests {
         );
     }
 
-    /// `entity_layers` never holds bulkheads or pumps, so a plain
-    /// `should_replicate_entity` answers `false` for them and the whole
-    /// category goes silent. This is the carve-out that keeps that from
-    /// shipping unnoticed.
+    /// `entity_layers` never holds bulkheads or pumps. They reach a viewer only
+    /// after the emitter registers the hull they hang off — the explicit rule
+    /// that replaces the old "untracked means visible" broadcast.
     #[test]
-    fn an_event_about_an_id_the_manager_does_not_track_is_not_silenced() {
+    fn a_registered_bulkhead_inherits_its_owners_interest() {
         let mgr = world();
+        mgr.register_subject_owner(EntityId::new(BULKHEAD), EntityId::new(VIEWER_SHIP));
         let event = GameEvent::BulkheadStateChanged {
             bulkhead: EntityId::new(BULKHEAD),
             is_sealed: true,
         };
         assert!(
             NetServer::event_reaches(&mgr, VIEWER, &event),
-            "an event about an untracked id was silently dropped"
+            "a registered bulkhead on a visible hull was silently dropped"
         );
     }
 
-    /// The same idea, checked from the other side: the manager must not report
-    /// a bulkhead as invisible just because it does not know it.
+    /// The defect itself: an id nobody registered used to reach every viewer,
+    /// because `should_replicate_subject` treated "unknown" as "visible".
     #[test]
-    fn an_untracked_id_is_not_reported_as_invisible() {
+    fn an_unregistered_subject_is_not_reported_as_visible() {
         let mgr = world();
         assert!(
-            mgr.should_replicate_subject(VIEWER, EntityId::new(BULKHEAD)),
-            "an id the manager has never seen was treated as hidden"
+            !mgr.should_replicate_subject(VIEWER, EntityId::new(BULKHEAD)),
+            "an id the manager has never seen was treated as visible"
+        );
+        let event = GameEvent::PumpStateChanged {
+            pump: EntityId::new(BULKHEAD),
+            is_active: true,
+        };
+        assert!(
+            !NetServer::event_reaches(&mgr, VIEWER, &event),
+            "an unregistered pump reached a viewer"
         );
         assert!(
             !mgr.should_replicate_subject(VIEWER, EntityId::new(FAR_SHIP)),
@@ -5061,19 +6315,23 @@ mod address_reconnect_tests {
         config: ServerConfig,
         bandwidth: BandwidthTracker,
         connect_limits: Arc<Mutex<HashMap<SocketAddr, ConnectLimit>>>,
-        event_tx: mpsc::Sender<ServerEvent>,
+        connect_swept: Arc<Mutex<Instant>>,
+        event_tx: EventSink,
         /// Drained through a lock: `try_recv` takes `&mut`, and the fixture
         /// fields stay individually reachable without moving the receiver out.
-        event_rx: std::sync::Mutex<mpsc::Receiver<ServerEvent>>,
+        event_rx: std::sync::Mutex<ServerEventReceiver>,
         dropped: Arc<AtomicU64>,
         current_tick: Arc<Mutex<Tick>>,
         server_time: Arc<Mutex<f64>>,
         pending_confirms: Arc<Mutex<HashMap<u32, ClientLayerTrack>>>,
         client_layers: Arc<RwLock<HashMap<u32, [LayerBase; LAYER_COUNT]>>>,
+        fragment_budget: Arc<FragmentBudget>,
         auth: Arc<WireAuth>,
         world: Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+        weather: Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
         pending_challenges: Arc<RwLock<HashMap<SocketAddr, PendingChallenge>>>,
         session_rejects: Arc<AtomicU64>,
+        peer_replay: Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
         match_id: Uuid,
     }
 
@@ -5088,6 +6346,7 @@ mod address_reconnect_tests {
                 &self.bandwidth,
                 false,
                 &self.connect_limits,
+                &self.connect_swept,
                 &self.event_tx,
                 &self.dropped,
                 &self.current_tick,
@@ -5095,10 +6354,14 @@ mod address_reconnect_tests {
                 self.match_id,
                 &self.pending_confirms,
                 &self.client_layers,
+                &self.fragment_budget,
                 &self.auth,
                 &self.world,
+                &self.weather,
                 &self.pending_challenges,
                 &self.session_rejects,
+                &self.peer_replay,
+                1, // fixture bypasses the wire; no authenticated sequence
                 addr,
                 data,
             )
@@ -5108,7 +6371,7 @@ mod address_reconnect_tests {
     }
 
     async fn fixture() -> Fixture {
-        let (event_tx, event_rx) = mpsc::channel(1024);
+        let (event_tx, event_rx) = EventSink::new(1024, 1024);
         Fixture {
             socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
             connections: Arc::new(RwLock::new(HashMap::new())),
@@ -5117,6 +6380,7 @@ mod address_reconnect_tests {
             config: ServerConfig::default(),
             bandwidth: BandwidthTracker::new(),
             connect_limits: Arc::new(Mutex::new(HashMap::with_capacity(CONNECT_TABLE_CAP))),
+            connect_swept: Arc::new(Mutex::new(Instant::now())),
             event_tx,
             event_rx: std::sync::Mutex::new(event_rx),
             dropped: Arc::new(AtomicU64::new(0)),
@@ -5124,12 +6388,15 @@ mod address_reconnect_tests {
             server_time: Arc::new(Mutex::new(0.0)),
             pending_confirms: Arc::new(Mutex::new(HashMap::new())),
             client_layers: Arc::new(RwLock::new(HashMap::new())),
+            fragment_budget: Arc::new(FragmentBudget::new(MAX_SERVER_FRAGMENT_BYTES)),
             auth: Arc::new(WireAuth::new()),
             world: Arc::new(RwLock::new(None)),
+            weather: Arc::new(RwLock::new(None)),
             pending_challenges: Arc::new(RwLock::new(HashMap::with_capacity(
                 PENDING_CHALLENGE_CAP,
             ))),
             session_rejects: Arc::new(AtomicU64::new(0)),
+            peer_replay: Arc::new(Mutex::new(HashMap::new())),
             match_id: Uuid::new_v4(),
         }
     }
@@ -5166,6 +6433,66 @@ mod address_reconnect_tests {
         serialize_packet(&ConnectConfirmPacket { nonce }, header).expect("confirm serializes")
     }
 
+    /// Stage III / 6.4: once the client sees ConnectAccept it stops retrying,
+    /// so a lost Weather datagram must be repaired by the accept retry itself.
+    /// The map is still on its resend cooldown at that moment; its cooldown
+    /// must not swallow the few-byte weather packet with it.
+    #[tokio::test]
+    async fn an_accept_retry_resends_weather_even_while_the_map_is_on_cooldown() {
+        let f = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30473".parse().unwrap();
+        let mut counter = 1_u32;
+        *f.world.write() = Some(rfs_core::world::MapDescription {
+            name: "retry-map".into(),
+            bounds_min: rfs_core::math::Vec3f::ZERO,
+            bounds_max: rfs_core::math::Vec3f::new(1.0, 1.0, 1.0),
+            obstacles: Vec::new(),
+        });
+        *f.weather.write() = Some(rfs_core::weather::WeatherState::from_seed(0x5745_5448));
+
+        f.handle(addr, &connect_bytes(&mut counter)).await;
+        let nonce = f
+            .pending_challenges
+            .read()
+            .get(&addr)
+            .expect("the connect was challenged")
+            .nonce;
+        f.handle(addr, &confirm_bytes(nonce, &mut counter)).await;
+        assert_eq!(
+            f.connections.read().len(),
+            1,
+            "the honest handshake admitted a connection"
+        );
+
+        // Drop the first accept's telemetry. Only the retry's sends count.
+        {
+            let mut events = f.event_rx.lock().expect("the event lock is sane");
+            while events.try_recv().is_ok() {}
+        }
+
+        // A duplicate Confirm with a fresh sequence takes the no-pending retry
+        // path immediately after admission — the map cooldown is still live.
+        f.handle(addr, &confirm_bytes(nonce, &mut counter)).await;
+
+        let mut weather_sends = 0;
+        let mut map_sends = 0;
+        let mut events = f.event_rx.lock().expect("the event lock is sane");
+        while let Ok(event) = events.try_recv() {
+            if let ServerEvent::PacketSent { packet_type, .. } = event {
+                match packet_type {
+                    PacketType::Weather => weather_sends += 1,
+                    PacketType::MapDescription => map_sends += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(map_sends, 0, "the map's retry cooldown was bypassed");
+        assert_eq!(
+            weather_sends, 1,
+            "the accept retry did not repair a lost weather datagram"
+        );
+    }
+
     #[test]
     fn the_claimed_address_retires_its_old_session_with_one_timeout_event() {
         let addr: SocketAddr = "127.0.0.1:30472".parse().unwrap();
@@ -5184,7 +6511,7 @@ mod address_reconnect_tests {
             .insert(5, ClientLayerTrack::default());
         let client_layers = Arc::new(RwLock::new(HashMap::new()));
         client_layers.write().insert(5, Default::default());
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = EventSink::new(8, 8);
         let dropped = Arc::new(AtomicU64::new(0));
 
         let replaced = NetServer::claim_addr_and_evict_replaced_session(
@@ -5353,5 +6680,1334 @@ mod buffer_expansion_tests {
         assert_eq!(OUTBOX_QUEUE_LIMIT, 32768);
         assert_eq!(CRITICAL_OUTBOX_QUEUE_LIMIT, 4096);
         assert_eq!(MAX_PENDING_CONFIRMS, 16);
+    }
+
+    /// Bug №879: the sizes in `ConnectionConfig` are not documentation — they
+    /// have to reach the OS socket the server actually receives on. The client
+    /// already does this; this test fails if the server keeps binding a raw
+    /// `UdpSocket` with the platform defaults.
+    #[tokio::test]
+    async fn the_server_socket_honours_the_configured_udp_buffer_sizes() {
+        let requested = 2 * 1024 * 1024;
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            connection_config: ConnectionConfig {
+                send_buffer_size: requested,
+                receive_buffer_size: requested,
+                ..ConnectionConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        let server = NetServer::new(config).await.expect("the server must bind");
+        let socket = socket2::SockRef::from(&*server.socket);
+        let send = socket.send_buffer_size().expect("SO_SNDBUF is readable");
+        let recv = socket.recv_buffer_size().expect("SO_RCVBUF is readable");
+        assert!(
+            send >= requested,
+            "SO_SNDBUF was not applied to the server socket: {send} < {requested}"
+        );
+        assert!(
+            recv >= requested,
+            "SO_RCVBUF was not applied to the server socket: {recv} < {requested}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stage_one_sequence_tests {
+    use super::*;
+
+    #[test]
+    fn challenge_and_first_admission_share_one_sequence_namespace() {
+        let auth = WireAuth::new();
+        let addr: SocketAddr = "127.0.0.1:4242".parse().unwrap();
+        let challenge = next_out_seq(&auth, addr);
+        let accept = next_out_seq(&auth, addr);
+        assert_eq!((challenge, accept), (1, 2));
+
+        let mut client_window = crate::auth::ReplayWindow::default();
+        assert!(client_window.accept(challenge));
+        assert!(
+            client_window.accept(accept),
+            "the first ConnectAccept follows the Challenge; it must not look like a replay"
+        );
+        assert!(
+            !client_window.accept(accept),
+            "a repeated Accept still refuses"
+        );
+    }
+
+    #[test]
+    fn outbound_sequence_table_is_pruned_once_it_grows_past_the_cap() {
+        let auth = WireAuth::new();
+        let stale: SocketAddr = "127.0.0.1:4300".parse().unwrap();
+        auth.out_seq.lock().insert(
+            stale,
+            (Instant::now() - PEER_TABLE_TTL - Duration::from_secs(1), 7),
+        );
+        for i in 0..=CONNECT_TABLE_CAP {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 4400 + i).parse().unwrap();
+            next_out_seq(&auth, addr);
+        }
+        assert!(
+            !auth.out_seq.lock().contains_key(&stale),
+            "an idle outbound counter is bounded by the same TTL as peer_replay"
+        );
+    }
+
+    #[test]
+    fn server_only_packet_types_are_refused_at_the_session_gate() {
+        let addr: SocketAddr = "127.0.0.1:4301".parse().unwrap();
+        let conn = Connection::new(1, addr, ConnectionConfig::default());
+        assert_ne!(conn.session(), crate::connection::SESSION_UNSET);
+
+        for kind in [
+            PacketType::ConnectAccept,
+            PacketType::ConnectChallenge,
+            PacketType::ConnectReject,
+            PacketType::EventAck,
+            PacketType::CommandAck,
+            PacketType::InputAck,
+            PacketType::MapDescription,
+            PacketType::Weather,
+            PacketType::State,
+            PacketType::StateDelta,
+            PacketType::StateFull,
+            PacketType::Event,
+            PacketType::Rpc,
+            PacketType::RpcResponse,
+        ] {
+            assert!(
+                !NetServer::session_gate(&conn, kind as u8, &[]),
+                "{kind:?} is a server-only type and must never pass a client gate"
+            );
+        }
+        assert!(!NetServer::session_gate(&conn, 0xff, &[]));
+
+        // Stage I: a Fragment is a real client type, but only when it declares
+        // a client-authored origin. The assembled message is gated again.
+        fn carrier(origin: PacketType) -> Vec<u8> {
+            let mut payload = vec![origin as u8];
+            payload.extend_from_slice(&1u16.to_le_bytes()); // total_chunks
+            payload.extend_from_slice(&0u16.to_le_bytes()); // index
+            payload.extend_from_slice(&4u32.to_le_bytes()); // total_len
+            payload.extend_from_slice(&1u32.to_le_bytes()); // msg_id
+            payload.extend_from_slice(&[1, 2, 3, 4]);
+            payload
+        }
+        assert!(
+            NetServer::session_gate(
+                &conn,
+                PacketType::Fragment as u8,
+                &carrier(PacketType::Input)
+            ),
+            "a Fragment with a client origin must pass the carrier gate"
+        );
+        assert!(
+            !NetServer::session_gate(&conn, PacketType::Fragment as u8, &[]),
+            "a headerless Fragment cannot prove its origin"
+        );
+        assert!(
+            !NetServer::session_gate(
+                &conn,
+                PacketType::Fragment as u8,
+                &carrier(PacketType::State)
+            ),
+            "a server-only payload must not ride inside a client Fragment"
+        );
+    }
+
+    fn input_bytes(session: u128, tick: u32) -> Vec<u8> {
+        rfs_core::packet::encode(&InputPacket {
+            tick,
+            delta_time: FIXED_DT,
+            move_forward: 0.0,
+            move_right: 0.0,
+            move_up: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            actions: InputActions::NONE,
+            station_interaction: None,
+            session,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_poisoned_input_tick_is_refused_at_the_session_gate() {
+        let addr: SocketAddr = "127.0.0.1:4302".parse().unwrap();
+        let conn = Connection::new(1, addr, ConnectionConfig::default());
+        let session = conn.session();
+        let kind = PacketType::Input as u8;
+
+        assert!(NetServer::session_gate_with_tick(
+            &conn,
+            kind,
+            &input_bytes(session, 40),
+            Some(41)
+        ));
+        assert!(
+            !NetServer::session_gate_with_tick(
+                &conn,
+                kind,
+                &input_bytes(session, u32::MAX),
+                Some(41)
+            ),
+            "u32::MAX would pin the connection's watermark forever"
+        );
+        assert!(!NetServer::session_gate_with_tick(
+            &conn,
+            kind,
+            &input_bytes(session, 100),
+            Some(41)
+        ));
+    }
+
+    #[test]
+    fn a_far_future_layer_report_is_refused_at_the_session_gate() {
+        let addr: SocketAddr = "127.0.0.1:4303".parse().unwrap();
+        let conn = Connection::new(1, addr, ConnectionConfig::default());
+        let session = conn.session();
+        let kind = PacketType::LayerSync as u8;
+        let encode_report = |applied: [u32; 4]| {
+            rfs_core::packet::encode(&LayerSyncPacket { applied, session }).unwrap()
+        };
+
+        assert!(NetServer::session_gate_with_tick(
+            &conn,
+            kind,
+            &encode_report([40, 41, 39, 0]),
+            Some(41)
+        ));
+        assert!(!NetServer::session_gate_with_tick(
+            &conn,
+            kind,
+            &encode_report([40, u32::MAX, 39, 0]),
+            Some(41)
+        ));
+        assert!(!NetServer::session_gate_with_tick(
+            &conn,
+            kind,
+            &encode_report([40, 41, 39, 9_000]),
+            Some(41)
+        ));
+    }
+
+    #[test]
+    fn the_replay_table_is_swept_without_a_replay_checked_datagram() {
+        let windows: Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let stale: SocketAddr = "127.0.0.1:4400".parse().unwrap();
+        windows.lock().insert(
+            stale,
+            (
+                Instant::now() - PEER_TABLE_TTL - Duration::from_secs(1),
+                crate::auth::ReplayWindow::default(),
+            ),
+        );
+        for i in 0..=CONNECT_TABLE_CAP {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 4500 + i).parse().unwrap();
+            windows
+                .lock()
+                .insert(addr, (Instant::now(), crate::auth::ReplayWindow::default()));
+        }
+
+        let mut swept = Instant::now();
+        sweep_peer_replay(&windows, &mut swept);
+        assert!(
+            !windows.lock().contains_key(&stale),
+            "a sweep must not depend on the current packet being replay-checked"
+        );
+    }
+}
+
+#[cfg(test)]
+mod stage_two_command_tests {
+    use super::*;
+    use crate::command::CommandAdmission;
+    use crate::fragment::make_fragments;
+    use rfs_core::spatial::EntityId;
+    use tokio::time::timeout;
+
+    struct Fixture {
+        socket: Arc<UdpSocket>,
+        connections: Arc<RwLock<HashMap<u32, Arc<Connection>>>>,
+        by_addr: Arc<RwLock<HashMap<SocketAddr, u32>>>,
+        next_id: Arc<Mutex<u32>>,
+        bandwidth: BandwidthTracker,
+        connect_limits: Arc<Mutex<HashMap<SocketAddr, ConnectLimit>>>,
+        connect_swept: Arc<Mutex<Instant>>,
+        event_tx: EventSink,
+        event_rx: std::sync::Mutex<ServerEventReceiver>,
+        dropped: Arc<AtomicU64>,
+        current_tick: Arc<Mutex<Tick>>,
+        server_time: Arc<Mutex<f64>>,
+        pending_confirms: Arc<Mutex<HashMap<u32, ClientLayerTrack>>>,
+        client_layers: Arc<RwLock<HashMap<u32, [LayerBase; LAYER_COUNT]>>>,
+        fragment_budget: Arc<FragmentBudget>,
+        auth: Arc<WireAuth>,
+        world: Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+        weather: Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
+        pending_challenges: Arc<RwLock<HashMap<SocketAddr, PendingChallenge>>>,
+        session_rejects: Arc<AtomicU64>,
+        peer_replay: Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+        match_id: Uuid,
+    }
+
+    impl Fixture {
+        async fn handle(&self, addr: SocketAddr, data: &[u8]) {
+            self.handle_seq(addr, data, 1).await;
+        }
+
+        /// As `handle`, but with the sequence the authenticated wire block
+        /// would have carried. Handshake arming must use THIS number.
+        async fn handle_seq(&self, addr: SocketAddr, data: &[u8], wire_seq: u64) {
+            NetServer::handle_received_packet(
+                &self.socket,
+                &self.connections,
+                &self.by_addr,
+                &self.next_id,
+                &ServerConfig::default(),
+                &self.bandwidth,
+                false,
+                &self.connect_limits,
+                &self.connect_swept,
+                &self.event_tx,
+                &self.dropped,
+                &self.current_tick,
+                &self.server_time,
+                self.match_id,
+                &self.pending_confirms,
+                &self.client_layers,
+                &self.fragment_budget,
+                &self.auth,
+                &self.world,
+                &self.weather,
+                &self.pending_challenges,
+                &self.session_rejects,
+                &self.peer_replay,
+                wire_seq,
+                addr,
+                data,
+            )
+            .await
+            .expect("the packet reaches the receive path");
+        }
+
+        fn commands(&self) -> Vec<ServerEvent> {
+            let mut events = self.event_rx.lock().expect("the event lock is sane");
+            let mut commands = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if matches!(event, ServerEvent::ClientCommand { .. }) {
+                    commands.push(event);
+                }
+            }
+            commands
+        }
+
+        /// Complete the challenge flow and return the admitted connection.
+        async fn admit(&self, addr: SocketAddr, counter: &mut u32) -> Arc<Connection> {
+            self.handle(addr, &connect_bytes(counter)).await;
+            let nonce = self
+                .pending_challenges
+                .read()
+                .get(&addr)
+                .expect("the Connect was challenged")
+                .nonce;
+            self.handle(addr, &confirm_bytes(nonce, counter)).await;
+            self.connections
+                .read()
+                .get(&1)
+                .cloned()
+                .expect("the handshake admitted a connection")
+        }
+    }
+
+    async fn fixture() -> Fixture {
+        let (event_tx, event_rx) = EventSink::new(1024, 1024);
+        Fixture {
+            socket: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            connections: Arc::new(RwLock::new(HashMap::new())),
+            by_addr: Arc::new(RwLock::new(HashMap::new())),
+            next_id: Arc::new(Mutex::new(1)),
+            bandwidth: BandwidthTracker::new(),
+            connect_limits: Arc::new(Mutex::new(HashMap::with_capacity(CONNECT_TABLE_CAP))),
+            connect_swept: Arc::new(Mutex::new(Instant::now())),
+            event_tx,
+            event_rx: std::sync::Mutex::new(event_rx),
+            dropped: Arc::new(AtomicU64::new(0)),
+            current_tick: Arc::new(Mutex::new(Tick(0))),
+            server_time: Arc::new(Mutex::new(0.0)),
+            pending_confirms: Arc::new(Mutex::new(HashMap::new())),
+            client_layers: Arc::new(RwLock::new(HashMap::new())),
+            fragment_budget: Arc::new(FragmentBudget::new(MAX_SERVER_FRAGMENT_BYTES)),
+            auth: Arc::new(WireAuth::new()),
+            world: Arc::new(RwLock::new(None)),
+            weather: Arc::new(RwLock::new(None)),
+            pending_challenges: Arc::new(RwLock::new(HashMap::with_capacity(
+                PENDING_CHALLENGE_CAP,
+            ))),
+            session_rejects: Arc::new(AtomicU64::new(0)),
+            peer_replay: Arc::new(Mutex::new(HashMap::new())),
+            match_id: Uuid::new_v4(),
+        }
+    }
+
+    fn connect_bytes(counter: &mut u32) -> Vec<u8> {
+        let connect = ConnectPacket {
+            client_id: Uuid::new_v4(),
+            protocol_version: PROTOCOL_VERSION,
+            player_name: "stage-two-bot".into(),
+            build_version: "test".into(),
+        };
+        let header = PacketHeader::new(
+            PacketType::Connect,
+            ChannelType::ReliableOrdered,
+            *counter,
+            0,
+            0,
+            0,
+        );
+        *counter += 1;
+        serialize_packet(&connect, header).expect("connect serializes")
+    }
+
+    fn confirm_bytes(nonce: u128, counter: &mut u32) -> Vec<u8> {
+        let header = PacketHeader::new(
+            PacketType::ConnectConfirm,
+            ChannelType::ReliableOrdered,
+            *counter,
+            0,
+            0,
+            0,
+        );
+        *counter += 1;
+        serialize_packet(&ConnectConfirmPacket { nonce }, header).expect("confirm serializes")
+    }
+
+    fn payload(id: u64, session: u128) -> Vec<u8> {
+        rfs_core::packet::encode(&CommandPacket {
+            command_id: id,
+            command: ServerCommand::SealBulkhead {
+                bulkhead: EntityId(7),
+            },
+            session,
+        })
+        .expect("command payload serializes")
+    }
+
+    fn command_bytes(id: u64, session: u128, channel: ChannelType, counter: &mut u32) -> Vec<u8> {
+        let header = PacketHeader::new(PacketType::Command, channel, *counter, 0, 0, 0);
+        *counter += 1;
+        serialize_packet(
+            &CommandPacket {
+                command_id: id,
+                command: ServerCommand::SealBulkhead {
+                    bulkhead: EntityId(7),
+                },
+                session,
+            },
+            header,
+        )
+        .expect("command serializes")
+    }
+
+    fn fragment_bytes(
+        id: u64,
+        session: u128,
+        msg_id: u32,
+        channel: ChannelType,
+        counter: &mut u32,
+    ) -> Vec<Vec<u8>> {
+        let pieces = make_fragments(PacketType::Command, &payload(id, session), msg_id, 64);
+        assert!(
+            !pieces.is_empty(),
+            "the command must actually be fragmented"
+        );
+        pieces
+            .into_iter()
+            .map(|piece| {
+                let mut header =
+                    PacketHeader::new(PacketType::Fragment, channel, *counter, 0, 0, 0);
+                header.payload_size = piece.len() as u16;
+                *counter += 1;
+                let mut bytes = Vec::with_capacity(HEADER_SIZE + piece.len());
+                header.encode_into(&mut bytes);
+                bytes.extend_from_slice(&piece);
+                bytes
+            })
+            .collect()
+    }
+
+    #[test]
+    fn trailing_bytes_after_a_decoded_payload_are_refused() {
+        let clean = payload(11, 99);
+        let mut dirty = clean.clone();
+        dirty.push(0xAB);
+        assert!(deserialize_limited::<CommandPacket>(&clean).is_ok());
+        assert!(
+            deserialize_limited::<CommandPacket>(&dirty).is_err(),
+            "postcard ignores trailing bytes on its own; the strict gate must not"
+        );
+
+        let addr: SocketAddr = "127.0.0.1:4304".parse().unwrap();
+        let conn = Connection::new(1, addr, ConnectionConfig::default());
+        let encoded = payload(12, conn.session());
+        let mut tampered = encoded.clone();
+        // No fixed offset: `session` is a varint, so the encoded length moves
+        // with its value. One trailing byte is the whole defect under test.
+        tampered.push(0xCD);
+        assert!(NetServer::session_gate_with_tick(
+            &conn,
+            PacketType::Command as u8,
+            &encoded,
+            None
+        ));
+        assert!(!NetServer::session_gate_with_tick(
+            &conn,
+            PacketType::Command as u8,
+            &tampered,
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_retransmitted_reliable_command_emits_exactly_one_event() {
+        let f = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30510".parse().unwrap();
+        let mut counter = 1;
+        let conn = f.admit(addr, &mut counter).await;
+        let session = conn.session();
+        let bytes = command_bytes(21, session, ChannelType::ReliableOrdered, &mut counter);
+
+        f.handle(addr, &bytes).await;
+        f.handle(addr, &bytes).await;
+
+        assert_eq!(
+            f.commands().len(),
+            1,
+            "the reliable ledger must suppress the retransmission"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_datagram_with_the_same_command_id_is_refused_and_acked() {
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:30511").await.unwrap());
+        let f = fixture().await;
+        let addr = receiver.local_addr().unwrap();
+        let mut counter = 1;
+        let conn = f.admit(addr, &mut counter).await;
+        let session = conn.session();
+
+        // Handshake datagrams are transport acks and challenges, not command
+        // acks. Drain them before the command pair so the collected set below
+        // belongs to the commands alone.
+        let _ = collect_command_acks(&receiver).await;
+
+        f.handle(
+            addr,
+            &command_bytes(31, session, ChannelType::ReliableOrdered, &mut counter),
+        )
+        .await;
+        f.handle(
+            addr,
+            &command_bytes(31, session, ChannelType::ReliableOrdered, &mut counter),
+        )
+        .await;
+
+        assert_eq!(f.commands().len(), 1, "the command gate deduplicated by id");
+        let acks = collect_command_acks(&receiver).await;
+        assert_eq!(
+            acks.len(),
+            1,
+            "exactly one refusal, for the rejected command"
+        );
+        assert_eq!(acks[0].command_id, 31);
+        assert!(!acks[0].success);
+        assert_eq!(acks[0].error.as_deref(), Some("duplicate command id"));
+    }
+
+    async fn collect_command_acks(receiver: &UdpSocket) -> Vec<CommandAckPacket> {
+        let mut acks = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match timeout(Duration::from_millis(40), receiver.recv(&mut buf)).await {
+                Ok(Ok(len)) if len >= crate::auth::AUTH_WIRE_LEN => {
+                    let body = &buf[crate::auth::AUTH_WIRE_LEN..len];
+                    if let Ok((header, payload)) = deserialize_packet(body) {
+                        if header.packet_type == PacketType::CommandAck as u8 {
+                            if let Ok(ack) = deserialize_limited::<CommandAckPacket>(payload) {
+                                acks.push(ack);
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        acks
+    }
+
+    #[tokio::test]
+    async fn an_unreliable_fragmented_command_is_not_dispatched() {
+        let f = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30512".parse().unwrap();
+        let mut counter = 1;
+        let conn = f.admit(addr, &mut counter).await;
+        let session = conn.session();
+
+        for fragment in fragment_bytes(41, session, 1, ChannelType::Unreliable, &mut counter) {
+            f.handle(addr, &fragment).await;
+        }
+        assert!(
+            f.commands().is_empty(),
+            "a fragmented command on an unreliable channel has no delivery guarantee"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_fragmented_messages_with_one_command_id_emit_one_event() {
+        let f = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30513".parse().unwrap();
+        let mut counter = 1;
+        let conn = f.admit(addr, &mut counter).await;
+        let session = conn.session();
+
+        for msg_id in 1..=2 {
+            for fragment in fragment_bytes(
+                42,
+                session,
+                msg_id,
+                ChannelType::ReliableOrdered,
+                &mut counter,
+            ) {
+                f.handle(addr, &fragment).await;
+            }
+        }
+        assert_eq!(
+            f.commands().len(),
+            1,
+            "the command gate sees through two different fragment message ids"
+        );
+    }
+
+    #[test]
+    fn command_rejection_reasons_are_distinct() {
+        assert_eq!(CommandAdmission::Accepted.rejection_reason(), None);
+        assert_ne!(
+            CommandAdmission::Duplicate.rejection_reason(),
+            CommandAdmission::RateLimited.rejection_reason()
+        );
+    }
+
+    fn window_accepts(
+        windows: &Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+        addr: SocketAddr,
+        seq: u64,
+    ) -> bool {
+        // Clone: a probe must not consume the sequence from the live window.
+        let mut window = windows
+            .lock()
+            .get(&addr)
+            .expect("the peer has a replay window")
+            .1
+            .clone();
+        window.accept(seq)
+    }
+
+    async fn fresh_challenge(f: &Fixture, addr: SocketAddr, counter: &mut u32) -> u128 {
+        f.handle(addr, &connect_bytes(counter)).await;
+        f.pending_challenges
+            .read()
+            .get(&addr)
+            .expect("the Connect was challenged")
+            .nonce
+    }
+
+    #[tokio::test]
+    async fn a_matched_confirm_arms_the_window_from_the_authenticated_sequence() {
+        let f = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30521".parse().unwrap();
+        let mut counter = 1;
+        let seed = 9_000;
+        f.peer_replay.lock().insert(
+            addr,
+            (Instant::now(), crate::auth::ReplayWindow::starting_at(seed)),
+        );
+
+        // A bare Connect carries only a claimed source address: the stale
+        // window of whoever used this UDP port before must survive it.
+        let nonce = fresh_challenge(&f, addr, &mut counter).await;
+        assert!(
+            !window_accepts(&f.peer_replay, addr, seed),
+            "the pre-existing session's sequence is still consumed"
+        );
+        assert!(window_accepts(&f.peer_replay, addr, seed + 1));
+
+        // The matched Confirm proves ownership. Its AUTHENTICATED wire
+        // sequence, not a value from the packet body, seeds the new window.
+        let confirmed = seed + crate::limits::MAX_REPLAY_JUMP + 1;
+        f.handle_seq(addr, &confirm_bytes(nonce, &mut counter), confirmed)
+            .await;
+        assert!(
+            !window_accepts(&f.peer_replay, addr, seed + 1),
+            "the old session's window must not survive a successful reconnect"
+        );
+        assert!(
+            !window_accepts(&f.peer_replay, addr, confirmed),
+            "replaying the Confirm itself must be refused"
+        );
+        assert!(window_accepts(&f.peer_replay, addr, confirmed + 1));
+    }
+
+    #[tokio::test]
+    async fn a_forged_connect_and_wrong_nonce_leave_the_window_alone() {
+        let f = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30522".parse().unwrap();
+        let mut counter = 1;
+        let nonce = fresh_challenge(&f, addr, &mut counter).await;
+        f.handle_seq(addr, &confirm_bytes(nonce, &mut counter), 40)
+            .await;
+
+        let before = f.peer_replay.lock().get(&addr).unwrap().1.clone();
+        // A stranger replaying a Connect from the victim's address must not
+        // hand itself a fresh window at a far-future sequence.
+        f.handle_seq(addr, &connect_bytes(&mut counter), 9_000)
+            .await;
+        // Neither may a Confirm that did not answer our challenge.
+        f.handle_seq(
+            addr,
+            &confirm_bytes(nonce.wrapping_add(1), &mut counter),
+            9_001,
+        )
+        .await;
+
+        let mut after = f.peer_replay.lock().get(&addr).unwrap().1.clone();
+        let mut before = before;
+        for seq in [40, 41, 9_001, 9_002] {
+            assert_eq!(
+                before.accept(seq),
+                after.accept(seq),
+                "an unproven handshake packet changed the replay window"
+            );
+        }
+        assert!(
+            !after.accept(9_002),
+            "the window was not reset to a forgery"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_server_instance_starts_a_new_window_for_the_same_address() {
+        let first = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30523".parse().unwrap();
+        let mut counter = 1;
+        let old_nonce = fresh_challenge(&first, addr, &mut counter).await;
+        first
+            .handle_seq(addr, &confirm_bytes(old_nonce, &mut counter), 800)
+            .await;
+
+        let second = fixture().await;
+        assert!(
+            !second.peer_replay.lock().contains_key(&addr),
+            "a different server instance must not inherit a previous match's window"
+        );
+        let mut second_counter = 1;
+        let new_nonce = fresh_challenge(&second, addr, &mut second_counter).await;
+        second
+            .handle_seq(addr, &confirm_bytes(new_nonce, &mut second_counter), 5)
+            .await;
+        assert!(!window_accepts(&second.peer_replay, addr, 5));
+        assert!(window_accepts(&second.peer_replay, addr, 6));
+    }
+
+    #[tokio::test]
+    async fn a_fragment_with_a_forged_nested_session_mutates_no_connection_state() {
+        let f = fixture().await;
+        let addr: SocketAddr = "127.0.0.1:30524".parse().unwrap();
+        let mut counter = 1;
+        let conn = f.admit(addr, &mut counter).await;
+        let forged_session = conn.session().wrapping_add(0x1234_5678);
+        let pieces = fragment_bytes(
+            77,
+            forged_session,
+            31,
+            ChannelType::ReliableOrdered,
+            &mut counter,
+        );
+        assert!(
+            !pieces.is_empty(),
+            "the forged command must really be fragmented"
+        );
+
+        let before_time = *conn.last_received.lock();
+        let before_ack = conn.ack_info();
+        let before_budget = f.fragment_budget.used();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        for piece in pieces {
+            f.handle(addr, &piece).await;
+        }
+
+        assert_eq!(
+            *conn.last_received.lock(),
+            before_time,
+            "a rejected fragment kept the connection alive"
+        );
+        assert_eq!(
+            conn.ack_info(),
+            before_ack,
+            "a rejected fragment moved the reliable ledger"
+        );
+        assert_eq!(
+            f.fragment_budget.used(),
+            before_budget,
+            "a rejected group kept its reserved bytes"
+        );
+        assert!(f.commands().is_empty(), "a forged command was dispatched");
+    }
+}
+
+#[cfg(test)]
+mod stage_one_transport_gate_tests {
+    use super::*;
+
+    fn ip(value: &str) -> IpAddr {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn preauth_gate_stops_a_flood_from_one_ip_but_opens_a_new_window() {
+        let now = Instant::now();
+        let mut table: HashMap<IpAddr, (Instant, RateWindow)> = HashMap::new();
+        let mut swept = now;
+        let attacker = ip("10.0.0.1");
+        for _ in 0..MAX_PREAUTH_PACKETS_PER_SECOND_PER_IP {
+            assert!(admit_preauth(&mut table, &mut swept, attacker, now));
+        }
+        assert!(!admit_preauth(&mut table, &mut swept, attacker, now));
+        // A different IP has its own budget: one attacker cannot spend it.
+        assert!(admit_preauth(&mut table, &mut swept, ip("10.0.0.2"), now));
+        let later = now + PREAUTH_WINDOW + Duration::from_millis(1);
+        assert!(admit_preauth(&mut table, &mut swept, attacker, later));
+    }
+
+    #[test]
+    fn address_table_is_hard_capped_even_with_every_entry_active() {
+        let now = Instant::now();
+        let mut table: HashMap<SocketAddr, (Instant, u64)> = HashMap::new();
+        let mut swept = now;
+        for i in 0..(CONNECT_TABLE_CAP + 16) {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 20000 + i).parse().unwrap();
+            table.insert(addr, (now, i as u64));
+            sweep_address_table(&mut table, &mut swept, now);
+            assert!(
+                table.len() <= CONNECT_TABLE_CAP,
+                "the table must never grow past its hard cap"
+            );
+        }
+    }
+
+    #[test]
+    fn a_global_preauth_window_stops_a_distributed_spray() {
+        let mut window = RateWindow::new(Instant::now());
+        for _ in 0..MAX_PREAUTH_PACKETS_PER_SECOND_GLOBAL {
+            assert!(admit_global_preauth(&mut window, Instant::now()));
+        }
+        assert!(
+            !admit_global_preauth(&mut window, Instant::now()),
+            "the global HMAC budget must refuse the next datagram"
+        );
+    }
+
+    #[test]
+    fn the_connect_table_is_swept_by_time_and_hard_capped_by_age() {
+        let now = Instant::now();
+        let mut limits = HashMap::new();
+        let mut swept = now - TABLE_SWEEP_INTERVAL - Duration::from_secs(1);
+        let stale: SocketAddr = "127.0.0.1:30700".parse().unwrap();
+        limits.insert(
+            stale,
+            ConnectLimit {
+                tokens: CONNECT_BURST,
+                last: now - PEER_TABLE_TTL - Duration::from_secs(1),
+            },
+        );
+        NetServer::sweep_connect_limits(&mut limits, &mut swept, now);
+        assert!(
+            !limits.contains_key(&stale),
+            "a stale bucket survived a timer sweep"
+        );
+
+        let fresh: SocketAddr = "127.0.0.1:30701".parse().unwrap();
+        limits.insert(
+            fresh,
+            ConnectLimit {
+                tokens: CONNECT_BURST,
+                last: now,
+            },
+        );
+        NetServer::sweep_connect_limits(&mut limits, &mut swept, now);
+        assert!(limits.contains_key(&fresh), "a live bucket was evicted");
+    }
+
+    #[test]
+    fn a_resync_request_burst_cannot_spend_unlimited_resync_work() {
+        let addr: SocketAddr = "127.0.0.1:30601".parse().unwrap();
+        let conn = Connection::new(1, addr, ConnectionConfig::default());
+        assert!(conn.admit_resync());
+        assert!(conn.admit_resync());
+        assert!(
+            !conn.admit_resync(),
+            "a third request in the window must not set another resync flag"
+        );
+    }
+
+    #[test]
+    fn repeated_connect_does_not_rebuild_the_world_every_time() {
+        let addr: SocketAddr = "127.0.0.1:30602".parse().unwrap();
+        let conn = Connection::new(2, addr, ConnectionConfig::default());
+        let now = Instant::now();
+        assert!(conn.admit_map_description(now));
+        conn.note_map_description_sent();
+        assert!(!conn.admit_map_description(now));
+        assert!(conn.admit_map_description(
+            now + crate::limits::MAP_DESCRIPTION_RESEND_COOLDOWN + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn inbound_budget_is_never_infinite() {
+        let cfg = ServerConfig::default();
+        let cap = effective_inbound_bps(cfg.max_inbound_bps, cfg.enable_inbound_limit);
+        assert!(cap.is_finite() && cap > 0.0);
+        assert_eq!(effective_inbound_bps(f64::INFINITY, true), cap);
+    }
+
+    const TEST_KEY: &str = "stage-one-transport-gate-key";
+
+    fn test_server() -> ServerConfig {
+        ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            auth_token: Some(TEST_KEY.to_owned()),
+            ..ServerConfig::default()
+        }
+    }
+
+    /// A packet whose SEALED form is exactly the requested length. The receive
+    /// buffer is one byte past the cap, so the oversized case must be exactly
+    /// one byte past it: a larger datagram would be truncated by `recv_from`
+    /// and fail authentication for the wrong reason.
+    fn packet_for_sealed_len(total_len: usize) -> Vec<u8> {
+        let target = total_len - crate::auth::AUTH_WIRE_LEN;
+        let mut payload_len = target.saturating_sub(HEADER_SIZE);
+        for _ in 0..8 {
+            let packet = serialize_packet(
+                &vec![0xA5u8; payload_len],
+                PacketHeader::new(PacketType::Input, ChannelType::Unreliable, 1, 0, 0, 0),
+            )
+            .expect("test packet serializes");
+            match packet.len().cmp(&target) {
+                std::cmp::Ordering::Equal => return packet,
+                std::cmp::Ordering::Less => payload_len += target - packet.len(),
+                std::cmp::Ordering::Greater => payload_len -= packet.len() - target,
+            }
+        }
+        panic!("could not build a {total_len}-byte sealed test datagram");
+    }
+
+    fn sealed(seq: u64, packet: &[u8], corrupt_tag: bool) -> Vec<u8> {
+        let mut datagram = Vec::with_capacity(crate::auth::AUTH_WIRE_LEN + packet.len());
+        crate::auth::seal(
+            Some(TEST_KEY.as_bytes()),
+            crate::auth::Direction::ClientToServer,
+            seq,
+            packet,
+            &mut datagram,
+        );
+        if corrupt_tag {
+            datagram[0] ^= 0xFF;
+        }
+        datagram
+    }
+
+    fn marker(seq: u64) -> Vec<u8> {
+        sealed(
+            seq,
+            &serialize_packet(
+                &vec![7u8; 8],
+                PacketHeader::new(
+                    PacketType::Input,
+                    ChannelType::Unreliable,
+                    seq as u32,
+                    0,
+                    0,
+                    0,
+                ),
+            )
+            .expect("marker serializes"),
+            false,
+        )
+    }
+
+    async fn wait_for_bytes(server: &NetServer, minimum: u64) {
+        for _ in 0..100 {
+            if server.bandwidth_stats().received_bytes_total >= minimum {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "the receive loop never charged {minimum} bytes; it stopped at {}",
+            server.bandwidth_stats().received_bytes_total
+        );
+    }
+
+    /// The wire cap is enforced before authentication. A validly sealed
+    /// datagram one byte past the cap must never spend the authenticated byte
+    /// budget. A marker first proves the receive loop and the accounting are
+    /// live, so the assertion cannot pass because the server never ran.
+    #[tokio::test]
+    async fn an_oversized_datagram_is_refused_before_it_spends_any_byte_budget() {
+        let server = NetServer::new(test_server()).await.expect("server binds");
+        let addr = server.local_addr().expect("local address");
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("client binds");
+        server.start();
+
+        let first = marker(1);
+        socket.send_to(&first, addr).await.expect("marker sent");
+        wait_for_bytes(&server, first.len() as u64).await;
+        let baseline = server.bandwidth_stats().received_bytes_total;
+
+        let oversized = sealed(2, &packet_for_sealed_len(MAX_DATAGRAM_BYTES + 1), false);
+        assert_eq!(oversized.len(), MAX_DATAGRAM_BYTES + 1);
+        socket
+            .send_to(&oversized, addr)
+            .await
+            .expect("oversized datagram sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            server.bandwidth_stats().received_bytes_total,
+            baseline,
+            "a datagram past the wire cap was charged to the byte budget"
+        );
+
+        // The server is still listening: a legal datagram after the refused
+        // one must be charged, so "nothing arrived" cannot fake a pass.
+        let last = marker(3);
+        socket.send_to(&last, addr).await.expect("marker sent");
+        wait_for_bytes(&server, baseline + last.len() as u64).await;
+        server.stop();
+    }
+
+    /// Ordering is part of the guarantee: a forged tag is dropped at `unseal`,
+    /// BEFORE `admit_received`. Otherwise one unauthenticated sprayer could
+    /// consume the global budget and starve every real peer.
+    #[tokio::test]
+    async fn a_forged_datagram_cannot_spend_the_authenticated_byte_budget() {
+        let server = NetServer::new(test_server()).await.expect("server binds");
+        let addr = server.local_addr().expect("local address");
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("client binds");
+        server.start();
+
+        let first = marker(1);
+        socket.send_to(&first, addr).await.expect("marker sent");
+        wait_for_bytes(&server, first.len() as u64).await;
+        let baseline = server.bandwidth_stats().received_bytes_total;
+
+        let forged = sealed(2, &packet_for_sealed_len(128), true);
+        socket.send_to(&forged, addr).await.expect("forgery sent");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            server.bandwidth_stats().received_bytes_total,
+            baseline,
+            "an unauthenticated datagram was charged to the byte budget"
+        );
+
+        let last = marker(3);
+        socket.send_to(&last, addr).await.expect("marker sent");
+        wait_for_bytes(&server, baseline + last.len() as u64).await;
+        server.stop();
+    }
+
+    /// The receive loop's ordered front door, without a socket. Each test can
+    /// name the gate that refused a datagram instead of guessing from a drop.
+    struct PipelineFixture {
+        now: Instant,
+        auth: Arc<WireAuth>,
+        global_preauth: RateWindow,
+        preauth: HashMap<IpAddr, (Instant, RateWindow)>,
+        preauth_swept: Instant,
+        packet_buckets: HashMap<SocketAddr, (Instant, TokenBucket)>,
+        packet_bucket_swept: Instant,
+        bandwidth: BandwidthTracker,
+        peer_replay: Arc<Mutex<HashMap<SocketAddr, (Instant, crate::auth::ReplayWindow)>>>,
+        peer_replay_swept: Instant,
+        connections: Arc<RwLock<HashMap<SocketAddr, u32>>>,
+        pending: Arc<RwLock<HashMap<SocketAddr, PendingChallenge>>>,
+    }
+
+    impl PipelineFixture {
+        fn new() -> Self {
+            let now = Instant::now();
+            let auth = Arc::new(WireAuth::new());
+            auth.set_token(Some(TEST_KEY.to_owned()));
+            Self {
+                now,
+                auth,
+                global_preauth: RateWindow::new(now),
+                preauth: HashMap::new(),
+                preauth_swept: now,
+                packet_buckets: HashMap::new(),
+                packet_bucket_swept: now,
+                bandwidth: BandwidthTracker::with_window(Duration::from_secs(1)),
+                peer_replay: Arc::new(Mutex::new(HashMap::new())),
+                peer_replay_swept: now,
+                connections: Arc::new(RwLock::new(HashMap::new())),
+                pending: Arc::new(RwLock::new(HashMap::new())),
+            }
+        }
+
+        fn admit(
+            &mut self,
+            datagram: &[u8],
+            addr: SocketAddr,
+            cap: f64,
+        ) -> Result<ValidatedDatagram, InboundRejection> {
+            validate_inbound_datagram(
+                datagram,
+                addr,
+                self.now,
+                &self.auth,
+                &mut self.global_preauth,
+                &mut self.preauth,
+                &mut self.preauth_swept,
+                &mut self.packet_buckets,
+                &mut self.packet_bucket_swept,
+                &self.bandwidth,
+                cap,
+                &self.peer_replay,
+                &mut self.peer_replay_swept,
+                &self.connections,
+                &self.pending,
+            )
+        }
+    }
+
+    #[test]
+    fn the_pipeline_names_oversized_forged_and_valid_datagrams() {
+        let addr: SocketAddr = "127.0.0.1:31701".parse().unwrap();
+        let mut fixture = PipelineFixture::new();
+
+        let oversized = sealed(1, &packet_for_sealed_len(MAX_DATAGRAM_BYTES + 1), false);
+        assert_eq!(
+            fixture.admit(&oversized, addr, f64::INFINITY).unwrap_err(),
+            InboundRejection::Oversized
+        );
+        let forged = sealed(2, &packet_for_sealed_len(128), true);
+        assert_eq!(
+            fixture.admit(&forged, addr, f64::INFINITY).unwrap_err(),
+            InboundRejection::Authentication
+        );
+        assert_eq!(
+            fixture.bandwidth.stats().received_bytes_total,
+            0,
+            "a rejected datagram spent the authenticated byte budget"
+        );
+
+        let valid = marker(3);
+        let opened = fixture
+            .admit(&valid, addr, f64::INFINITY)
+            .expect("a valid datagram must pass the one pipeline");
+        assert_eq!(opened.seq, 3);
+        assert_eq!(
+            opened.packet.len(),
+            valid.len() - crate::auth::AUTH_WIRE_LEN
+        );
+    }
+
+    /// Bug №880: a source that spends its 600-packet burst is refused at the
+    /// socket boundary, before HMAC and before the shared byte budget. A
+    /// different source must remain admissible.
+    #[test]
+    fn the_pipeline_bounds_a_flooding_source_before_authentication() {
+        let addr: SocketAddr = "127.0.0.1:31711".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:31712".parse().unwrap();
+        let mut fixture = PipelineFixture::new();
+        let datagram = marker(1);
+
+        for _ in 0..crate::limits::PACKET_BURST {
+            fixture
+                .admit(&datagram, addr, f64::INFINITY)
+                .expect("the configured burst must be spendable");
+        }
+        assert_eq!(
+            fixture.admit(&datagram, addr, f64::INFINITY).unwrap_err(),
+            InboundRejection::PacketRate
+        );
+        assert_eq!(
+            fixture.bandwidth.stats().received_bytes_total,
+            crate::limits::PACKET_BURST as u64 * datagram.len() as u64,
+            "a packet-rate refusal reached the authenticated byte budget"
+        );
+        assert!(
+            fixture.admit(&datagram, other, f64::INFINITY).is_ok(),
+            "one flooding source must not starve a different source"
+        );
+    }
+
+    #[test]
+    fn the_packet_bucket_table_is_bounded_and_sweeps_idle_sources() {
+        let now = Instant::now();
+        let mut table: HashMap<SocketAddr, (Instant, TokenBucket)> = HashMap::new();
+        let mut swept = now;
+        for offset in 0..(MAX_PACKET_BUCKET_ENTRIES + 10) {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 20000 + offset).parse().unwrap();
+            assert!(admit_packet_bucket(&mut table, &mut swept, addr, now));
+        }
+        assert_eq!(table.len(), MAX_PACKET_BUCKET_ENTRIES);
+
+        let mut idle_table: HashMap<SocketAddr, (Instant, TokenBucket)> = HashMap::new();
+        let idle: SocketAddr = "127.0.0.1:31720".parse().unwrap();
+        let fresh: SocketAddr = "127.0.0.1:31721".parse().unwrap();
+        let old = now - (PACKET_BUCKET_TTL + Duration::from_secs(1));
+        idle_table.insert(idle, (old, TokenBucket::full(old)));
+        let later = now + TABLE_SWEEP_INTERVAL;
+        assert!(admit_packet_bucket(
+            &mut idle_table,
+            &mut swept,
+            fresh,
+            later
+        ));
+        assert!(
+            !idle_table.contains_key(&idle),
+            "an idle bucket was never swept"
+        );
+        assert!(idle_table.contains_key(&fresh));
+    }
+
+    /// Ordering under pressure: with an exhausted byte budget a forged packet
+    /// must still be refused as unauthenticated. If the budget were checked
+    /// first, one sprayer could spend the shared allowance with garbage.
+    #[test]
+    fn the_pipeline_authenticates_before_it_charges_the_budget() {
+        let addr: SocketAddr = "127.0.0.1:31704".parse().unwrap();
+        let mut fixture = PipelineFixture::new();
+        let forged = sealed(1, &packet_for_sealed_len(128), true);
+        assert_eq!(
+            fixture.admit(&forged, addr, 1.0).unwrap_err(),
+            InboundRejection::Authentication,
+            "a forged datagram was charged to the byte budget before it was opened"
+        );
+        assert_eq!(fixture.bandwidth.stats().received_bytes_total, 0);
+    }
+
+    #[test]
+    fn the_pipeline_refuses_a_replayed_sequence_after_the_byte_gate() {
+        let addr: SocketAddr = "127.0.0.1:31702".parse().unwrap();
+        let mut fixture = PipelineFixture::new();
+        // A high-water mark alone is not proof of a replay: sequence 5 may be
+        // a legitimate reorder behind 10. Mark 5 as already seen, then move
+        // the window forward to 10 — the state a genuine duplicate arrives in.
+        let mut window = crate::auth::ReplayWindow::default();
+        assert!(window.accept(5));
+        assert!(window.accept(10));
+        fixture
+            .peer_replay
+            .lock()
+            .insert(addr, (Instant::now(), window));
+
+        let replayed = marker(5);
+        assert_eq!(
+            fixture.admit(&replayed, addr, f64::INFINITY).unwrap_err(),
+            InboundRejection::Replay
+        );
+        assert_eq!(
+            fixture.bandwidth.stats().received_bytes_total,
+            replayed.len() as u64,
+            "an authenticated replay was not charged to the byte budget"
+        );
+    }
+
+    #[test]
+    fn the_pipeline_reports_a_budget_refusal_only_after_authentication() {
+        let addr: SocketAddr = "127.0.0.1:31703".parse().unwrap();
+        let mut fixture = PipelineFixture::new();
+        let datagram = marker(1);
+        assert_eq!(
+            fixture.admit(&datagram, addr, 1.0).unwrap_err(),
+            InboundRejection::Bandwidth
+        );
+        // One byte is not enough for a real datagram, but it IS enough to
+        // prove the packet was opened before the budget was consulted.
+        assert_eq!(
+            fixture.bandwidth.stats().received_bytes_total,
+            0,
+            "a budget refusal was charged"
+        );
+    }
+}
+
+/// Stage I: a bounded outbox is allowed to say "not right now", but it is not
+/// allowed to lose a packet just because the writer was briefly behind.
+#[cfg(test)]
+mod outbox_overflow_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_channel_defers_the_packet_instead_of_dropping_it() {
+        let (tx, mut rx) = mpsc::channel::<u8>(1);
+        let overflow = Mutex::new(VecDeque::new());
+        let dropped = AtomicU64::new(0);
+
+        assert_eq!(
+            offer_outbox_item(&tx, &overflow, &dropped, 1),
+            OutboxAdmission::Queued
+        );
+        assert_eq!(
+            offer_outbox_item(&tx, &overflow, &dropped, 2),
+            OutboxAdmission::Deferred,
+            "a full outbox discarded a packet instead of recovering it"
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            take_deferred_outbox_item(&overflow, &Mutex::new(VecDeque::new())),
+            Some(2)
+        );
+        assert_eq!(rx.try_recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn critical_overflow_is_drained_before_normal_overflow() {
+        let critical = Mutex::new(VecDeque::from(vec![10u8, 11]));
+        let normal = Mutex::new(VecDeque::from(vec![20u8]));
+        assert_eq!(take_deferred_outbox_item(&critical, &normal), Some(10));
+        assert_eq!(take_deferred_outbox_item(&critical, &normal), Some(11));
+        assert_eq!(take_deferred_outbox_item(&critical, &normal), Some(20));
+        assert_eq!(take_deferred_outbox_item(&critical, &normal), None);
+    }
+
+    #[test]
+    fn the_recovery_queue_is_itself_bounded() {
+        let (tx, _rx) = mpsc::channel::<u8>(1);
+        let overflow = Mutex::new(VecDeque::new());
+        let dropped = AtomicU64::new(0);
+        assert_eq!(
+            offer_outbox_item(&tx, &overflow, &dropped, 0),
+            OutboxAdmission::Queued
+        );
+        for _ in 0..OUTBOX_OVERFLOW_LIMIT {
+            assert_eq!(
+                offer_outbox_item(&tx, &overflow, &dropped, 7u8),
+                OutboxAdmission::Deferred
+            );
+        }
+        assert_eq!(
+            offer_outbox_item(&tx, &overflow, &dropped, 255),
+            OutboxAdmission::Dropped,
+            "the overflow grew without a bound"
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
     }
 }

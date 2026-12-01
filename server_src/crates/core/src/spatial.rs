@@ -63,7 +63,7 @@ impl CellCoord {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntityId(pub u64);
 
 impl EntityId {
@@ -77,6 +77,25 @@ impl EntityId {
 
     pub fn is_nil(&self) -> bool {
         self.0 == 0
+    }
+
+    /// Stage II / 5.2: build an id the entity registry can generation-check.
+    ///
+    /// The low 32 bits are the slot, the high 32 bits the generation. Raw ids
+    /// made by [`Self::new`] keep generation 0 only while the value fits in 32
+    /// bits; a larger raw id encodes its high half as a generation and is
+    /// rejected by a registry that has no such live slot. This constructor
+    /// changes no wire layout: the packet still carries the whole `u64`.
+    pub const fn from_parts(index: u32, generation: u32) -> Self {
+        Self(((generation as u64) << 32) | index as u64)
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0 as u32
+    }
+
+    pub const fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
     }
 }
 
@@ -1068,5 +1087,20 @@ mod bounds_scan_tests {
             27,
             "a 27-cell request walks 27 cells, no more and no fewer"
         );
+    }
+}
+
+#[cfg(test)]
+mod entity_id_layout_tests {
+    use super::EntityId;
+
+    #[test]
+    fn a_raw_id_beyond_32_bits_is_read_as_a_generation() {
+        let small = EntityId::new(77);
+        assert_eq!((small.index(), small.generation()), (77, 0));
+
+        let large = EntityId::new((2_u64 << 32) | 7);
+        assert_eq!((large.index(), large.generation()), (7, 2));
+        assert_eq!(large, EntityId::from_parts(7, 2));
     }
 }

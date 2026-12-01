@@ -721,6 +721,21 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        // A window can deliver several resize events with the same size (DPI
+        // changes, fullscreen hand-off, a parent layout pass). Rebuilding on
+        // each one bumps the swapchain generation, throws away every cached
+        // framebuffer and prints a warning, while the presentation itself is
+        // already correct. Out-of-date chains are still rebuilt from the
+        // surface by `rebuild_presentation`, so skipping an equal-extent resize
+        // does not leave a stale chain in place.
+        if swapchain_extent_matches(
+            self.presentation.as_ref().map(|p| p.swapchain.extent()),
+            width,
+            height,
+        ) {
+            self.refresh_presentation_state();
+            return;
+        }
         if let Some(presentation) = self.presentation.as_mut() {
             let request = crate::rhi::present::SwapchainRequest {
                 width,
@@ -957,7 +972,7 @@ impl Renderer {
                     // describe the image wrong, and the view would then disagree with
                     // the render pass — better to publish nothing and let the caller
                     // fall back to the raw handles.
-                    format: format,
+                    format,
                     usage: crate::rhi::TextureUsage::COLOR_ATTACHMENT,
                     sample_count: crate::rhi::SampleCount::X1,
                     dimensions: crate::rhi::TextureDimensions::D2,
@@ -1147,7 +1162,7 @@ impl Renderer {
         // Normalize to RGBA8 for PNG output.
         match format {
             crate::rhi::Format::B8G8R8A8_UNORM | crate::rhi::Format::B8G8R8A8_SRGB => {
-                for px in bytes.chunks_exact_mut(4) {
+                for px in bytes.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
             }
@@ -1213,5 +1228,47 @@ impl Drop for Renderer {
         // Relying on field order would be the same bug waiting for the next
         // reordering, so the order is stated instead of inherited.
         self.presentation = None;
+    }
+}
+
+/// Whether a resize request would change the presented image size.
+///
+/// `None` means there is no presentation chain yet, so even a request that
+/// matches the context's desired size has to create one.
+fn swapchain_extent_matches(
+    current: Option<crate::rhi::types::Extent2D>,
+    width: u32,
+    height: u32,
+) -> bool {
+    current.is_some_and(|extent| extent.width == width && extent.height == height)
+}
+
+#[cfg(test)]
+mod swapchain_resize_tests {
+    use crate::rhi::types::Extent2D;
+
+    use super::swapchain_extent_matches;
+
+    #[test]
+    fn a_repeated_resize_at_the_same_size_needs_no_swapchain_rebuild() {
+        assert!(swapchain_extent_matches(
+            Some(Extent2D::new(1600, 900)),
+            1600,
+            900
+        ));
+        assert!(
+            !swapchain_extent_matches(None, 1600, 900),
+            "no chain exists yet; a resize must create one"
+        );
+        assert!(!swapchain_extent_matches(
+            Some(Extent2D::new(1600, 900)),
+            1601,
+            900
+        ));
+        assert!(!swapchain_extent_matches(
+            Some(Extent2D::new(1600, 900)),
+            1600,
+            901
+        ));
     }
 }

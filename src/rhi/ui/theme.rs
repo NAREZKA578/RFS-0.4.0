@@ -184,10 +184,11 @@ pub struct UiTheme {
 }
 
 /// Animation easing functions
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AnimationEasing {
     Linear,
     EaseInQuad,
+    #[default]
     EaseOutQuad,
     EaseInOutQuad,
     EaseInCubic,
@@ -227,12 +228,6 @@ impl AnimationEasing {
             AnimationEasing::EaseOutSine => (t * std::f32::consts::PI / 2.0).sin(),
             AnimationEasing::EaseInOutSine => (std::f32::consts::PI * t / 2.0).sin(),
         }
-    }
-}
-
-impl Default for AnimationEasing {
-    fn default() -> Self {
-        Self::EaseOutQuad
     }
 }
 

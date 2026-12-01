@@ -305,9 +305,9 @@ impl PostProcessBloomPass {
         state.output_view.is_some()
     }
 
-    fn resolve_source_view<'a>(
-        resources: &'a HashMap<String, GraphResource>,
-    ) -> Option<(&'a str, TextureView)> {
+    fn resolve_source_view(
+        resources: &HashMap<String, GraphResource>,
+    ) -> Option<(&str, TextureView)> {
         // Prefer explicit composed scene color, then swapchain/final fallbacks.
         for name in ["scene_color", "swapchain", "final"] {
             if let Some(res) = resources.get(name) {

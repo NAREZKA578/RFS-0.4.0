@@ -32,10 +32,22 @@ type Store struct {
 
 // NewStore opens a profile store in dir, creating it if needed.
 func NewStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// SEC-03: profiles carry binary paths and control settings — private data.
+	// A directory created for them is owner-only (0700), and an existing one
+	// opened by the supervisor is tightened to the same rule.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, err
 	}
 	return &Store{dir: dir}, nil
+}
+
+// ValidateProfileName is the single name rule every path builder uses. It is
+// exported so the runtime PID/log helpers cannot grow a second, weaker check.
+func ValidateProfileName(name string) error {
+	return validateProfileName(name)
 }
 
 func validateProfileName(name string) error {
@@ -81,7 +93,7 @@ func (s *Store) Save(p Profile) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
@@ -111,6 +123,15 @@ func (s *Store) Load(name string) (Profile, error) {
 	if err := json.Unmarshal(data, &p); err != nil {
 		return p, err
 	}
+	// A file named `alpha.json` that claims to be profile `../../beta` is a
+	// traversal attempt waiting for the next Save. The file name is the key;
+	// the inner name must agree, or the whole record is refused.
+	if p.Name != "" && p.Name != name {
+		return Profile{}, fmt.Errorf("profile file %q names profile %q", path, p.Name)
+	}
+	if err := ValidateProfileName(p.Name); err != nil {
+		return Profile{}, err
+	}
 	return p, nil
 }
 
@@ -126,7 +147,12 @@ func (s *Store) List() ([]string, error) {
 			continue
 		}
 		if ext := filepath.Ext(e.Name()); ext == ".json" {
-			names = append(names, strings.TrimSuffix(e.Name(), ext))
+			name := strings.TrimSuffix(e.Name(), ext)
+			// Never let a stray `../evil.json` in the directory become a
+			// selectable profile by listing it.
+			if ValidateProfileName(name) == nil {
+				names = append(names, name)
+			}
 		}
 	}
 	return names, nil

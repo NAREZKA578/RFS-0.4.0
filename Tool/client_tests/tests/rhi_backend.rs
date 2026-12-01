@@ -33,10 +33,11 @@ use rhi::types::{
     BufferUsage, Format, MemoryPropertyFlags, SampleCount, ShaderStage, SharingMode,
     TextureAspectFlags,
 };
-use rhi::types::{ClearValue, Extent2D, IndexType, Offset2D, Rect2D, Viewport};
+use rhi::types::{ClearValue, Extent2D, Offset2D, Rect2D, Viewport};
 use rhi::types::{Features, Limits, TextureDimensions, TextureUsage};
 use rhi::{MemoryProperties, RhiError};
 
+#[allow(dead_code)] // kept as a fixture builder for backend tests that need a device
 fn fake_physical_device() -> PhysicalDevice {
     PhysicalDevice {
         name: "Fake GPU".into(),

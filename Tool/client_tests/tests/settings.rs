@@ -67,7 +67,8 @@ fn post_process_settings_defaults() {
     assert_eq!(post.bloom.radius, 0.5);
     assert_eq!(post.bloom.iterations, 4);
 
-    assert!(post.motion_blur.enabled);
+    // RHI-06: approved decision — motion blur default is off.
+    assert!(!post.motion_blur.enabled);
     assert_eq!(post.motion_blur.intensity, 0.5);
     assert_eq!(post.motion_blur.sample_count, 8);
     assert_eq!(post.motion_blur.max_velocity, 100.0);
@@ -204,9 +205,9 @@ fn manager_save_load_roundtrip() {
     assert_eq!(current.max_lights, 128);
     assert_eq!(current.post_process.bloom.iterations, 6);
     // resolution and shadow_resolution are #[serde(skip)].
-    // resolution stays zero after deserialization; shadow_resolution is restored
-    // by load() to a value consistent with shadow_quality.
-    assert_eq!(current.resolution, Vec2::ZERO);
+    // load() keeps the manager's live runtime resolution instead of serde's
+    // zero default (#1013); shadow_resolution is restored from shadow_quality.
+    assert_eq!(current.resolution, Vec2::new(1920.0, 1080.0));
     assert_eq!(current.shadow_resolution, Vec2::new(2048.0, 2048.0));
     assert!(restored.has_changes());
 }
@@ -341,7 +342,8 @@ fn renderer_settings_defaults() {
 #[test]
 fn nested_settings_construct_independently() {
     assert!(BloomSettings::default().enabled);
-    assert!(MotionBlurSettings::default().enabled);
+    // RHI-06: approved decision — motion blur defaults to off.
+    assert!(!MotionBlurSettings::default().enabled);
     assert!(DepthOfFieldSettings::default().enabled);
     assert!(HdrSettings::default().enabled);
     assert!(FxaaSettings::default().enabled);

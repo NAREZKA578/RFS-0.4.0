@@ -27,6 +27,8 @@ const OUTLINE_THICKNESS: f32 = 2.0;
 const TITLE_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const ITEM_TEXT_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const TRACK_COLOR: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
+/// The selected-item marker on a [`MenuItemType::Nav`] row.
+const NAV_BAR_WIDTH: f32 = 3.0;
 
 /// A full-screen dim layer drawn behind a menu panel.
 ///
@@ -57,6 +59,12 @@ pub enum MenuType {
     /// the server and waits for the world (the Squad-style takeover, not a
     /// floating panel).
     Loading,
+    /// The server list reached from Play: a table on the left, the selected
+    /// server's details on the right, one join control.
+    ServerBrowser,
+    /// The modal shown when a connection attempt fails or a live link dies:
+    /// the reason and one way back to the server browser.
+    ConnectionFailed,
 }
 
 /// Menu
@@ -76,71 +84,7 @@ pub struct Menu {
 
 impl Menu {
     pub fn new(menu_type: MenuType) -> Self {
-        let (title, items) = match menu_type {
-            MenuType::Main => (
-                "Main Menu".to_string(),
-                vec![
-                    MenuItem::new("Single Player", MenuItemType::Button),
-                    MenuItem::new("Multiplayer", MenuItemType::Button),
-                    MenuItem::new("Settings", MenuItemType::Button),
-                    MenuItem::new("Quit", MenuItemType::Button),
-                ],
-            ),
-            MenuType::Settings => (
-                "Settings".to_string(),
-                vec![
-                    MenuItem::new("Graphics", MenuItemType::Slider),
-                    MenuItem::new("Audio", MenuItemType::Slider),
-                    MenuItem::new("Controls", MenuItemType::Button),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::ShipSelection => (
-                "Ship Selection".to_string(),
-                vec![
-                    MenuItem::new("Frigate", MenuItemType::Button),
-                    MenuItem::new("Destroyer", MenuItemType::Button),
-                    MenuItem::new("Battleship", MenuItemType::Button),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::LoadoutSelection => (
-                "Loadout Selection".to_string(),
-                vec![
-                    MenuItem::new("Primary Weapon", MenuItemType::Dropdown),
-                    MenuItem::new("Secondary Weapon", MenuItemType::Dropdown),
-                    MenuItem::new("Armor", MenuItemType::Slider),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::Pause => (
-                "Pause".to_string(),
-                vec![
-                    MenuItem::new("Resume", MenuItemType::Button),
-                    MenuItem::new("Settings", MenuItemType::Button),
-                    MenuItem::new("Quit to Menu", MenuItemType::Button),
-                    MenuItem::new("Quit Game", MenuItemType::Button),
-                ],
-            ),
-            MenuType::InGame => (
-                "".to_string(),
-                vec![
-                    MenuItem::new("Objective", MenuItemType::Label),
-                    MenuItem::new("Score: 0", MenuItemType::Label),
-                    MenuItem::new("Time: 00:00", MenuItemType::Label),
-                ],
-            ),
-            MenuType::Scoreboard => (
-                "Scoreboard".to_string(),
-                vec![
-                    MenuItem::new("Player 1 - 100", MenuItemType::Label),
-                    MenuItem::new("Player 2 - 80", MenuItemType::Label),
-                    MenuItem::new("Player 3 - 60", MenuItemType::Label),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::Loading => ("Loading".to_string(), vec![]),
-        };
+        let (title, items) = default_content(menu_type);
 
         Self {
             menu_type,
@@ -163,72 +107,7 @@ impl Menu {
     pub fn set_menu_type(&mut self, menu_type: MenuType) {
         self.menu_type = menu_type;
         // Rebuild menu items for the new type
-        let (title, items) = match menu_type {
-            MenuType::Main => (
-                "Main Menu".to_string(),
-                vec![
-                    MenuItem::new("Single Player", MenuItemType::Button),
-                    MenuItem::new("Multiplayer", MenuItemType::Button),
-                    MenuItem::new("Settings", MenuItemType::Button),
-                    MenuItem::new("Quit", MenuItemType::Button),
-                ],
-            ),
-            MenuType::Settings => (
-                "Settings".to_string(),
-                vec![
-                    MenuItem::new("Graphics", MenuItemType::Slider),
-                    MenuItem::new("Audio", MenuItemType::Slider),
-                    MenuItem::new("Controls", MenuItemType::Button),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::ShipSelection => (
-                "Ship Selection".to_string(),
-                vec![
-                    MenuItem::new("Frigate", MenuItemType::Button),
-                    MenuItem::new("Destroyer", MenuItemType::Button),
-                    MenuItem::new("Battleship", MenuItemType::Button),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::LoadoutSelection => (
-                "Loadout Selection".to_string(),
-                vec![
-                    MenuItem::new("Primary Weapon", MenuItemType::Dropdown),
-                    MenuItem::new("Secondary Weapon", MenuItemType::Dropdown),
-                    MenuItem::new("Armor", MenuItemType::Slider),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::Pause => (
-                "Pause".to_string(),
-                vec![
-                    MenuItem::new("Resume", MenuItemType::Button),
-                    MenuItem::new("Settings", MenuItemType::Button),
-                    MenuItem::new("Quit to Menu", MenuItemType::Button),
-                    MenuItem::new("Quit Game", MenuItemType::Button),
-                ],
-            ),
-            MenuType::InGame => (
-                "".to_string(),
-                vec![
-                    MenuItem::new("Objective", MenuItemType::Label),
-                    MenuItem::new("Score: 0", MenuItemType::Label),
-                    MenuItem::new("Time: 00:00", MenuItemType::Label),
-                ],
-            ),
-            MenuType::Scoreboard => (
-                "Scoreboard".to_string(),
-                vec![
-                    MenuItem::new("Player 1 - 100", MenuItemType::Label),
-                    MenuItem::new("Player 2 - 80", MenuItemType::Label),
-                    MenuItem::new("Player 3 - 60", MenuItemType::Label),
-                    MenuItem::new("Back", MenuItemType::Button),
-                ],
-            ),
-            MenuType::Loading => ("Loading".to_string(), vec![]),
-        };
-
+        let (title, items) = default_content(menu_type);
         self.title = title;
         self.items = items;
         self.selected_index = 0;
@@ -382,7 +261,8 @@ impl Menu {
             } else {
                 item.position
             };
-            let color = if index == self.selected_index && item.enabled {
+            let selected = index == self.selected_index && item.enabled;
+            let color = if selected {
                 rgba(item.selected_color)
             } else {
                 rgba(item.color())
@@ -390,9 +270,35 @@ impl Menu {
             match item.item_type {
                 MenuItemType::Button | MenuItemType::Dropdown => {
                     batch.commands.push(rect(at, item.size, color));
-                    push_item_text(batch, item, at);
+                    push_item_text(batch, item, at, selected);
                 }
-                MenuItemType::Label => push_item_text(batch, item, at),
+                MenuItemType::Label => push_item_text(batch, item, at, selected),
+                MenuItemType::Panel => {
+                    batch.commands.push(rect(at, item.size, color));
+                }
+                MenuItemType::Outline => {
+                    batch.commands.push(UiCommand::RectangleOutline {
+                        x: at.x,
+                        y: at.y,
+                        width: item.size.x,
+                        height: item.size.y,
+                        color,
+                        thickness: OUTLINE_THICKNESS,
+                        corner_radius: 0.0,
+                    });
+                    push_item_text(batch, item, at, selected);
+                }
+                MenuItemType::Nav => {
+                    // A nav row is type, not a box: the selected row gets the
+                    // accent marker the reference puts beside its active
+                    // entry, and the text itself carries the emphasis.
+                    if selected {
+                        batch
+                            .commands
+                            .push(rect(at, Vec2::new(NAV_BAR_WIDTH, item.size.y), color));
+                    }
+                    push_item_text(batch, item, at, selected);
+                }
                 MenuItemType::Slider => {
                     batch.commands.push(UiCommand::ProgressBar {
                         x: at.x,
@@ -404,7 +310,7 @@ impl Menu {
                         fill_color: color,
                         corner_radius: 0.0,
                     });
-                    push_item_text(batch, item, at);
+                    push_item_text(batch, item, at, selected);
                 }
                 MenuItemType::Checkbox => {
                     // The square is vertically centred in the item row, the
@@ -430,7 +336,7 @@ impl Menu {
                         });
                     }
                     let text_at = Vec2::new(at.x + CHECKBOX_BOX, at.y);
-                    push_item_text(batch, item, text_at);
+                    push_item_text(batch, item, text_at, selected);
                 }
                 MenuItemType::TextInput => {
                     batch.commands.push(UiCommand::RectangleOutline {
@@ -442,7 +348,7 @@ impl Menu {
                         thickness: OUTLINE_THICKNESS,
                         corner_radius: 0.0,
                     });
-                    push_item_text(batch, item, at);
+                    push_item_text(batch, item, at, selected);
                 }
             }
         }
@@ -486,27 +392,140 @@ fn rect(at: Vec2, size: Vec2, color: [f32; 4]) -> UiCommand {
 /// An item's label, centred vertically inside its own row height. The size
 /// and colour default to the shared values every menu got before the
 /// per-item overrides existed.
-fn push_item_text(batch: &mut UiBatch, item: &MenuItem, at: Vec2) {
+///
+/// Horizontal alignment is resolved here rather than in the renderer: a
+/// `UiCommand::Text` carries no alignment field, so the model measures the
+/// run with [`text_width`] and places its left edge. The estimate is close
+/// enough for menu labels, and it keeps the command stream the same shape it
+/// has always had.
+fn push_item_text(batch: &mut UiBatch, item: &MenuItem, at: Vec2, selected: bool) {
     let content = Menu::item_content(item);
     if content.is_empty() {
         return;
     }
     let size = item.text_size.unwrap_or(ITEM_TEXT_SIZE);
+    let base_color = item.text_color.unwrap_or(Vec4::from(ITEM_TEXT_COLOR));
+    let color = if selected {
+        item.selected_text_color.unwrap_or(base_color)
+    } else {
+        base_color
+    };
+    let pad = item.text_pad.unwrap_or(BOX_PAD);
+    let width = text_width(&content, size);
+    let x = match item.text_align {
+        MenuTextAlign::Left => at.x + pad,
+        MenuTextAlign::Center => at.x + ((item.size.x - width) * 0.5).max(pad),
+        MenuTextAlign::Right => (at.x + item.size.x - pad - width).max(at.x + pad),
+    };
     batch.commands.push(UiCommand::Text {
         content,
-        x: at.x + BOX_PAD,
+        x,
         y: at.y + (item.size.y - size) * 0.5,
         size,
-        color: rgba(item.text_color.unwrap_or(Vec4::from(ITEM_TEXT_COLOR))),
+        color: rgba(color),
         // The item's own face, or the renderer default (the placeholder)
         // when the menu did not opt into the real one.
         font: item.font.clone(),
     });
 }
 
+/// A cheap, deterministic advance estimate for menu layout. The renderer has
+/// the real metrics; the model only needs to decide where a centred or
+/// right-aligned run starts, and an error of a few pixels there is invisible.
+/// The class table is tuned to Inter's proportions, not to the placeholder.
+pub(crate) fn text_width(text: &str, size: f32) -> f32 {
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let factor = match ch {
+            ' ' => 0.28,
+            'i' | 'l' | 'j' | 't' | 'f' | 'r' | 'I' | '1' | '.' | ',' | ':' | ';' | '|' | '\''
+            | '!' => 0.31,
+            'm' | 'w' | 'M' | 'W' => 0.86,
+            '0'..='9' => 0.56,
+            'A'..='Z' => 0.64,
+            _ => 0.53,
+        };
+        width += factor * size;
+    }
+    width
+}
+
 impl Default for Menu {
     fn default() -> Self {
         Self::new(MenuType::Main)
+    }
+}
+
+/// The stock contents of each menu type. `MenuScreen` replaces the items with
+/// its own layout, but keeping the defaults here preserves the public
+/// `Menu::new(MenuType::…)` contract every other caller and test relies on.
+fn default_content(menu_type: MenuType) -> (String, Vec<MenuItem>) {
+    match menu_type {
+        MenuType::Main => (
+            "Main Menu".to_string(),
+            vec![
+                MenuItem::new("Single Player", MenuItemType::Button),
+                MenuItem::new("Multiplayer", MenuItemType::Button),
+                MenuItem::new("Settings", MenuItemType::Button),
+                MenuItem::new("Quit", MenuItemType::Button),
+            ],
+        ),
+        MenuType::Settings => (
+            "Settings".to_string(),
+            vec![
+                MenuItem::new("Graphics", MenuItemType::Slider),
+                MenuItem::new("Audio", MenuItemType::Slider),
+                MenuItem::new("Controls", MenuItemType::Button),
+                MenuItem::new("Back", MenuItemType::Button),
+            ],
+        ),
+        MenuType::ShipSelection => (
+            "Ship Selection".to_string(),
+            vec![
+                MenuItem::new("Frigate", MenuItemType::Button),
+                MenuItem::new("Destroyer", MenuItemType::Button),
+                MenuItem::new("Battleship", MenuItemType::Button),
+                MenuItem::new("Back", MenuItemType::Button),
+            ],
+        ),
+        MenuType::LoadoutSelection => (
+            "Loadout Selection".to_string(),
+            vec![
+                MenuItem::new("Primary Weapon", MenuItemType::Dropdown),
+                MenuItem::new("Secondary Weapon", MenuItemType::Dropdown),
+                MenuItem::new("Armor", MenuItemType::Slider),
+                MenuItem::new("Back", MenuItemType::Button),
+            ],
+        ),
+        MenuType::Pause => (
+            "Pause".to_string(),
+            vec![
+                MenuItem::new("Resume", MenuItemType::Button),
+                MenuItem::new("Settings", MenuItemType::Button),
+                MenuItem::new("Quit to Menu", MenuItemType::Button),
+                MenuItem::new("Quit Game", MenuItemType::Button),
+            ],
+        ),
+        MenuType::InGame => (
+            "".to_string(),
+            vec![
+                MenuItem::new("Objective", MenuItemType::Label),
+                MenuItem::new("Score: 0", MenuItemType::Label),
+                MenuItem::new("Time: 00:00", MenuItemType::Label),
+            ],
+        ),
+        MenuType::Scoreboard => (
+            "Scoreboard".to_string(),
+            vec![
+                MenuItem::new("Player 1 - 100", MenuItemType::Label),
+                MenuItem::new("Player 2 - 80", MenuItemType::Label),
+                MenuItem::new("Player 3 - 60", MenuItemType::Label),
+                MenuItem::new("Back", MenuItemType::Button),
+            ],
+        ),
+        MenuType::Loading | MenuType::ServerBrowser | MenuType::ConnectionFailed => {
+            (String::new(), Vec::new())
+        }
     }
 }
 
@@ -520,6 +539,22 @@ pub enum MenuItemType {
     Dropdown,
     Checkbox,
     TextInput,
+    /// A text row with no box. When selected it grows a thin accent bar at
+    /// its left edge — the vertical-menu idiom the reference uses.
+    Nav,
+    /// A plain filled rectangle: background bands, dividers, previews.
+    Panel,
+    /// A rectangular outline with a label, for secondary controls.
+    Outline,
+}
+
+/// Horizontal placement of an item's text inside its own rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MenuTextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
 }
 
 /// Menu item
@@ -535,6 +570,10 @@ pub struct MenuItem {
     pub disabled_color: Vec4,
     pub enabled: bool,
     pub selected: bool,
+    /// Whether arrow keys and the pointer may land on this item. Static
+    /// panels and read-only labels set this to `false`; otherwise the
+    /// highlight would walk across text that cannot be activated.
+    pub focusable: bool,
     /// Per-item text size. `None` is the shared `ITEM_TEXT_SIZE` every
     /// caller got before this field existed, so the default keeps every
     /// existing menu pixel-identical; the loading screen's logo and map
@@ -543,6 +582,13 @@ pub struct MenuItem {
     /// Per-item text colour. `None` is the shared white; the loading
     /// screen's sub-line is the muted case.
     pub text_color: Option<Vec4>,
+    /// Text colour while this item is selected. `None` keeps `text_color`,
+    /// which is what every pre-existing menu expects.
+    pub selected_text_color: Option<Vec4>,
+    /// Horizontal placement inside the item rectangle.
+    pub text_align: MenuTextAlign,
+    /// Left/right inset for the text. `None` is [`BOX_PAD`].
+    pub text_pad: Option<f32>,
     /// Per-item typeface, by registered name (`src/render/ui/fonts.rs`
     /// registers the real faces). `None` keeps the renderer's default —
     /// the 8×8 placeholder — so every menu that does not opt in stays
@@ -575,8 +621,12 @@ impl MenuItem {
             disabled_color: Vec4::new(0.5, 0.5, 0.5, 0.5),
             enabled: true,
             selected: false,
+            focusable: true,
             text_size: None,
             text_color: None,
+            selected_text_color: None,
+            text_align: MenuTextAlign::Left,
+            text_pad: None,
             font: None,
             value: 0.5,
             min_value: 0.0,
@@ -616,6 +666,12 @@ impl MenuItem {
         self
     }
 
+    /// Make this item part of (or exempt from) keyboard and pointer focus.
+    pub fn with_focusable(mut self, focusable: bool) -> Self {
+        self.focusable = focusable;
+        self
+    }
+
     /// Override this item's text size (see [`MenuItem::text_size`]).
     pub fn with_text_size(mut self, size: f32) -> Self {
         self.text_size = Some(size.max(1.0));
@@ -625,6 +681,24 @@ impl MenuItem {
     /// Override this item's text colour (see [`MenuItem::text_color`]).
     pub fn with_text_color(mut self, color: Vec4) -> Self {
         self.text_color = Some(color);
+        self
+    }
+
+    /// Set the colour the label takes while this item is selected.
+    pub fn with_selected_text_color(mut self, color: Vec4) -> Self {
+        self.selected_text_color = Some(color);
+        self
+    }
+
+    /// Place the label left, centred or right inside the item rectangle.
+    pub fn with_text_align(mut self, align: MenuTextAlign) -> Self {
+        self.text_align = align;
+        self
+    }
+
+    /// Override the label's left/right inset (see [`MenuItem::text_pad`]).
+    pub fn with_text_pad(mut self, pad: f32) -> Self {
+        self.text_pad = Some(pad.max(0.0));
         self
     }
 

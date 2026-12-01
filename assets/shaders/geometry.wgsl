@@ -9,11 +9,13 @@
 // built from the render layer's `Vertex`:
 //   0 position  vec3   offset 0
 //   1 normal    vec3   offset 12
-//   2 tangent   vec4   offset 24  (provided by pipeline; unused by this shader)
+//   2 tangent   vec4   offset 24  (in Vertex, omitted by THIS pipeline)
 //   3 tex_coord vec2   offset 40
 //   4 color     vec4   offset 48
-// The offsets are implied by `from_formats`, which sums the format sizes in
-// order, so the order below is load-bearing.
+// The geometry pipeline declares only the locations this shader consumes:
+// declaring the unused tangent makes validation report location 2 as
+// unconsumed. The other pipelines keep the full five-attribute layout. Offsets
+// still come from `Vertex`, so the gaps are real and load-bearing.
 
 struct Uniforms {
     // Column-major, matching glam's Mat4 memory layout.

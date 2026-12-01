@@ -11,6 +11,7 @@ use rfs_sim::collision::{
     CollisionConfig, CollisionObject, CollisionShape, CollisionShapeType, CollisionSystem,
 };
 use rfs_sim::tick::{segment_intersects_bounds, GameEvent, Projectile, TickSystem};
+use rfs_sim::world_position::WorldPosition;
 use std::sync::Arc;
 
 fn thin_box() -> Bounds {
@@ -62,6 +63,8 @@ fn make_shell(x: f32, vx: f32) -> Projectile {
         projectile_type: ProjectileType::Cannonball,
         position: Vec3f::new(x, 0.0, 0.0),
         prev_position: Vec3f::new(x, 0.0, 0.0),
+        position_exact: WorldPosition::from_vec3(Vec3f::new(x, 0.0, 0.0)),
+        prev_position_exact: WorldPosition::from_vec3(Vec3f::new(x, 0.0, 0.0)),
         velocity: Vec3f::new(vx, 0.0, 0.0),
         spawn_tick: Tick(0),
         lifetime: 0.0,
@@ -137,6 +140,8 @@ fn make_free_shell(x: f32, y: f32, vx: f32) -> Projectile {
     let mut shell = make_shell(x, vx);
     shell.position = Vec3f::new(x, y, 0.0);
     shell.prev_position = Vec3f::new(x, y, 0.0);
+    shell.position_exact = WorldPosition::from_vec3(shell.position);
+    shell.prev_position_exact = WorldPosition::from_vec3(shell.prev_position);
     shell
 }
 

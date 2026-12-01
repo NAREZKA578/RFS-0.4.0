@@ -24,10 +24,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use glam::{Vec2, Vec3, Vec4};
+use rfs_core::ocean::OceanSpec;
+use rfs_core::weather::WeatherState;
 
 use crate::render::meshes::mesh::{Mesh, Vertex};
 use crate::render::scene::culling::Aabb;
-use crate::render::water::waves::{WaveMethod, WaveSystem};
+use crate::render::water::waves::WaveSystem;
 use crate::rhi::{Buffer, BufferUsage, Device, RhiResult};
 
 /// Side length of the ocean plane, in world units.
@@ -68,7 +70,14 @@ impl Ocean {
     /// Build a sea of `size` x `size` world units, `segments` cells per side,
     /// whose calm surface is at `level`.
     pub fn new(size: f32, segments: u32, level: f32) -> Self {
-        let waves = WaveSystem::new(WaveMethod::Gerstner);
+        Self::from_spec(&OceanSpec::default(), size, segments, level)
+    }
+
+    /// Build a drawn sea from the server's authored spectrum. The mesh and the
+    /// ship's buoyancy queries then read the same four waves the integrator
+    /// uses, instead of a separate client-only wave table.
+    pub fn from_spec(spec: &OceanSpec, size: f32, segments: u32, level: f32) -> Self {
+        let waves = WaveSystem::from_spec(spec);
         Self {
             size: size.max(1.0),
             segments: segments.max(1),
@@ -146,8 +155,31 @@ impl Ocean {
         &mut self.waves
     }
 
+    /// Stage III / 6.4: install the match weather on the drawn surface. The
+    /// authored spectrum is kept; the visible waves are re-derived from it.
+    pub fn set_weather(&mut self, weather: Option<WeatherState>) {
+        self.waves.set_weather(weather);
+    }
+
+    pub fn weather(&self) -> Option<WeatherState> {
+        self.waves.weather()
+    }
+
     pub fn update(&mut self, delta_time: Duration) {
         self.waves.update(delta_time);
+    }
+
+    /// Stamp the surface from an external clock without advancing it a second
+    /// time. A connected client calls this with the server's simulation time
+    /// before asking the mesh to rebuild.
+    pub fn set_time(&mut self, seconds: f64) {
+        self.waves.set_time(seconds);
+    }
+
+    /// Advance the shared surface from the frame dt, or put it on the server's
+    /// clock. There is one clock source per frame, never two added together.
+    pub fn advance_or_stamp(&mut self, delta_time: Duration, server_time: Option<f64>) {
+        self.waves.advance_or_stamp(delta_time, server_time);
     }
 
     /// World-space surface height at `(x, z)`, including [`Self::level`].
@@ -286,6 +318,15 @@ pub struct OceanMesh {
     vertex_buffer: Arc<Buffer>,
     vertices: Vec<Vertex>,
     last_center: Vec2,
+    /// Last wave clock used for the uploaded vertices. A connected client can
+    /// receive several frames inside one server tick; rebuilding those frames
+    /// would upload identical vertices, so the time is compared just like the
+    /// centre.
+    last_time: f64,
+    /// Stage III / 6.4: the weather the uploaded vertices were built with. A
+    /// mid-frame storm must rebuild the grid even when the server clock has
+    /// not advanced — otherwise the hull floats on the old sea for a tick.
+    last_weather: Option<rfs_core::weather::WeatherState>,
 }
 
 impl OceanMesh {
@@ -316,38 +357,68 @@ impl OceanMesh {
         mesh.vertex_buffer = Some(Arc::new(vertex_buffer.clone()));
 
         let last_center = ocean.center;
+        let last_time = ocean.waves().time() as f64;
+        let last_weather = ocean.waves().weather();
         Ok(Self {
             ocean,
             mesh: Arc::new(mesh),
             vertex_buffer: Arc::new(vertex_buffer),
             vertices,
             last_center,
+            last_time,
+            last_weather,
         })
     }
 
-    /// Advance the waves and push the new grid into the GPU buffer.
+    /// Push the current wave field into the GPU buffer.
     ///
-    /// The mesh's CPU vertices and bounding box are kept in sync every frame (#807):
-    /// Gerstner displacement moves vertices each frame, so stale bounds can cull a
-    /// visible ocean patch. Bounds are computed during the vertex fill, avoiding a
-    /// second pass over the grid.
+    /// Time is advanced by `Ocean::advance_or_stamp` before this call, so the
+    /// mesh never owns a second clock. The CPU vertices and bounding box are
+    /// kept in sync every frame (#807): Gerstner displacement moves vertices
+    /// each frame, so stale bounds can cull a visible ocean patch.
     ///
     /// The two CPU-side vertex vectors (scratch and mesh) are ping-ponged instead of
     /// copied, so each frame rewrites vertices in place and swaps handles rather than
     /// cloning ~50k vertices into the mesh.
-    pub fn update(&mut self, device: &Device, delta_time: Duration) -> RhiResult<()> {
+    pub fn update(&mut self, device: &Device) -> RhiResult<()> {
         let center_changed = self.ocean.center() != self.last_center;
-        if delta_time.is_zero() && !center_changed {
+        let weather = self.ocean.waves().weather();
+        let weather_changed = weather != self.last_weather;
+        let time = self.ocean.waves().time() as f64;
+        if !center_changed && !weather_changed && time == self.last_time {
             return Ok(());
         }
-        self.ocean.update(delta_time);
         let bounds = self.ocean.fill_vertices(&mut self.vertices);
         self.last_center = self.ocean.center;
+        self.last_time = time;
+        self.last_weather = weather;
         let mesh = Arc::make_mut(&mut self.mesh);
         std::mem::swap(&mut mesh.vertices, &mut self.vertices);
         mesh.bounding_box = bounds;
         mesh.bounding_sphere_radius = (bounds.max - bounds.min).length() / 2.0;
         device.upload_buffer(&self.vertex_buffer, &mesh.vertices)
+    }
+
+    /// Stamp the sea from the server's clock. The next `update` rebuilds the
+    /// vertices because the time changed.
+    pub fn set_time(&mut self, seconds: f64) {
+        self.ocean.set_time(seconds);
+    }
+
+    /// One clock door for the frame loop: the server stamp replaces the frame
+    /// dt; an offline scene advances locally. `update` below only uploads.
+    pub fn advance_or_stamp(&mut self, delta_time: Duration, server_time: Option<f64>) {
+        self.ocean.advance_or_stamp(delta_time, server_time);
+    }
+
+    /// Stage III / 6.4: the next `update` rebuilds the vertices when this
+    /// differs from the weather the buffer was filled with.
+    pub fn set_weather(&mut self, weather: Option<WeatherState>) {
+        self.ocean.set_weather(weather);
+    }
+
+    pub fn weather(&self) -> Option<WeatherState> {
+        self.ocean.weather()
     }
 
     pub fn ocean(&self) -> &Ocean {
@@ -416,6 +487,50 @@ mod tests {
         ocean.waves_mut().clear_waves();
         assert_eq!(ocean.height_at(12.0, -7.0), -0.9);
         assert_eq!(ocean.normal_at(12.0, -7.0), Vec3::Y);
+    }
+
+    /// Stage III / 6.3: the drawn ocean is built from the shared spec and can
+    /// be stamped from the server clock without advancing a local frame dt.
+    #[test]
+    fn an_authoritative_ocean_carries_the_shared_spec_and_clock() {
+        let mut spec = OceanSpec::default();
+        spec.time_phase = 0.4;
+        let mut ocean = Ocean::from_spec(&spec, 40.0, 4, -0.9);
+        assert_eq!(ocean.waves().spec(), Some(&spec));
+
+        ocean.set_time(2.0);
+        let expected = rfs_core::ocean::ocean_time(2.4) as f32;
+        assert!((ocean.waves().time() - expected).abs() < 1e-6);
+        let calm = Ocean::from_spec(&OceanSpec::calm(), 40.0, 4, -0.9);
+        assert_eq!(calm.height_at(3.0, 7.0), -0.9);
+    }
+
+    /// Stage III / 6.4: a storm reaches the drawn sea through the one wave
+    /// system; `None` is the negative control that restores 6.3 exactly.
+    #[test]
+    fn a_match_weather_changes_the_drawn_surface_and_can_be_removed() {
+        use rfs_core::weather::WeatherState;
+
+        let spec = OceanSpec::default();
+        let mut ocean = Ocean::from_spec(&spec, 40.0, 4, -0.9);
+        ocean.set_time(3.0);
+        let before = ocean.height_at(11.0, -6.0);
+        let authored = ocean.waves().shader_waves();
+
+        let storm = WeatherState {
+            storm_force: 0.9,
+            ..WeatherState::calm()
+        }
+        .sanitized();
+        ocean.set_weather(Some(storm));
+        assert_eq!(ocean.weather(), Some(storm));
+        assert_eq!(ocean.waves().spec(), Some(&spec));
+        assert_ne!(ocean.waves().shader_waves(), authored);
+
+        ocean.set_weather(None);
+        assert_eq!(ocean.weather(), None);
+        assert!((ocean.height_at(11.0, -6.0) - before).abs() < 1e-5);
+        assert_eq!(ocean.waves().shader_waves(), authored);
     }
 
     #[test]

@@ -12,13 +12,16 @@
 //!    silently break every tool that read the last one. A file that cannot be
 //!    read back as a usable token is refused with its path named, the same
 //!    way a broken config is refused (config.rs: "nothing here guesses").
+//!
+//! SEC-02/03/04 (2026-12): the old "hash of clocks and pid" generator is gone.
+//! The token now comes straight from the OS CSPRNG, is written atomically with
+//! `0600` permissions (`0700` for directories this module creates), and can be
+//! rotated in a running server (`rotate_token_file`) without a restart.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::RandomState;
-use std::fs;
-use std::hash::BuildHasher;
-use std::hash::Hasher;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -46,43 +49,28 @@ pub const DEFAULT_TOKEN_FILE_NAME: &str = "control_token.json";
 pub const MIN_TOKEN_LEN: usize = 32;
 
 /// The generated token's length in hex characters (32 bytes of entropy).
-const TOKEN_HEX_LEN: usize = 64;
+const TOKEN_BYTES: usize = 32;
+const TOKEN_HEX_LEN: usize = TOKEN_BYTES * 2;
 
 /// Reads the token file, or creates it on first start. Either way the answer
 /// is the token to demand at the hello. The log line this path emits names
 /// the file, nothing else.
 pub fn ensure_token_file(path: &Path) -> Result<String> {
     if path.exists() {
-        let text = fs::read_to_string(path)
-            .with_context(|| format!("reading the control token from {}", path.display()))?;
-        let parsed: TokenFile = serde_json::from_str(&text)
-            .with_context(|| format!("parsing the control token file {}", path.display()))?;
-        if parsed.token.len() < MIN_TOKEN_LEN
-            || !parsed.token.chars().all(|c| c.is_ascii_hexdigit())
-        {
-            bail!(
-                "the control token in {} is shorter than {MIN_TOKEN_LEN} hex characters or not hex",
-                path.display()
-            );
-        }
+        let parsed = read_token_file(path)?;
+        // SEC-03: an old file written by a build without perms hardening is
+        // tightened on every start. The operator's token value is unchanged.
+        tighten_file_permissions(path)?;
         return Ok(parsed.token);
     }
     let token = generate_token();
-    let created = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let file = TokenFile {
-        token: token.clone(),
-        created_unix_s: created,
-    };
-    let text = serde_json::to_string_pretty(&file).context("serializing the token file")?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        }
-    }
-    fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    write_token_file(
+        path,
+        &TokenFile {
+            token: token.clone(),
+            created_unix_s: unix_seconds(),
+        },
+    )?;
     // The one log line the door emits about the token: where the file lives,
     // never what it holds.
     tracing::info!(
@@ -92,59 +80,168 @@ pub fn ensure_token_file(path: &Path) -> Result<String> {
     Ok(token)
 }
 
-/// 32 bytes of OS-seeded entropy as hex — **without new dependencies**.
-///
-/// Honest about the ingredients, because a token is a security primitive:
-/// the workspace carries no `rand`, and adding one is not this feature's to
-/// do. What std provides is a per-process random seed for its hash state
-/// (`RandomState`) — SipHash-1-3 keyed from the OS — plus high-resolution
-/// clocks and the process id. This mixes them through a `DefaultHasher`
-/// chain: each round hashes the running state (plus fresh clock nanos) under
-/// the process-random keys, and the outputs are the token's bytes.
-///
-/// What this is: unpredictable to an attacker who does not already know the
-/// process's scheduling — which is the outside-of-process adversary the
-/// loopback-only door with its bad-token lock is built against. What this is
-/// NOT: a CSPRNG promise; if the door ever leaves 127.0.0.1, the plan
-/// (section 5, item 7) routes remote access through the supervisor's secure
-/// channel, and token generation should move to the OS CSPRNG that day.
-fn generate_token() -> String {
-    let mut state: u64 = std::process::id() as u64;
-    let mut out = String::with_capacity(TOKEN_HEX_LEN);
-    for _ in 0..4u32 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        // Per-round keys: a fresh `RandomState` each round. The first one is
-        // OS-seeded; the later ones are advanced from it deterministically
-        // *within the thread*, different from round one — plus the fresh
-        // clock input — no two rounds of one token share both keys and input.
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write(&state.to_le_bytes());
-        hasher.write(&now.to_le_bytes());
-        let next = hasher.finish();
-        // Fold the fresh hash in so consecutive rounds cannot be unwound by
-        // knowing one of them.
-        state = mix(state ^ next, now);
-        write_hex_round(&mut out, state);
+/// SEC-04/CTRL-05: replace the live token with fresh CSPRNG output and leave
+/// the new value in the file. The caller (control server) swaps its in-memory
+/// copy with the returned string *after* this succeeds; a failed write leaves
+/// the old token valid, so a partial rotation can never lock the operator out.
+pub fn rotate_token_file(path: &Path) -> Result<String> {
+    let token = generate_token();
+    write_token_file(
+        path,
+        &TokenFile {
+            token: token.clone(),
+            created_unix_s: unix_seconds(),
+        },
+    )?;
+    tracing::info!(
+        "control: token rotated at {}; the previous value is no longer accepted",
+        path.display()
+    );
+    Ok(token)
+}
+
+fn read_token_file(path: &Path) -> Result<TokenFile> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading the control token from {}", path.display()))?;
+    let parsed: TokenFile = serde_json::from_str(&text)
+        .with_context(|| format!("parsing the control token file {}", path.display()))?;
+    validate_token(&parsed.token, path)?;
+    Ok(parsed)
+}
+
+fn validate_token(token: &str, path: &Path) -> Result<()> {
+    if token.len() < MIN_TOKEN_LEN || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!(
+            "the control token in {} is shorter than {MIN_TOKEN_LEN} hex characters or not hex",
+            path.display()
+        );
     }
+    Ok(())
+}
+
+/// SEC-02: 32 bytes straight from the operating system's CSPRNG, hex encoded.
+/// No clocks, no process id, no hash-state mixing — those were the old
+/// generator's ingredients, and none of them is a secret.
+fn generate_token() -> String {
+    let mut bytes = [0u8; TOKEN_BYTES];
+    // `getrandom` fills the whole buffer or returns an error; a short read is
+    // not acceptable for a key. A panic here is deliberate: starting a server
+    // with a predictable control token is worse than not starting it.
+    getrandom::getrandom(&mut bytes).expect("the OS CSPRNG must supply the control token");
+    let mut out = String::with_capacity(TOKEN_HEX_LEN);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    debug_assert_eq!(out.len(), TOKEN_HEX_LEN);
     out
 }
 
-/// SplitMix64: a plain 1-1 mixing step over the best available u64 source —
-/// it maps every input bit across the machine word, which is what makes the
-/// hex output look uncorrelated with the clock it came from.
-fn mix(mut z: u64, extra: u64) -> u64 {
-    z = z.wrapping_add(extra).wrapping_mul(0x9E3779B97F4A7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-    z ^ (z >> 31)
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-fn write_hex_round(out: &mut String, word: u64) {
-    use std::fmt::Write;
-    let _ = write!(out, "{word:016x}");
+/// Atomic, private write: temp file in the same directory, restrictive mode
+/// from the moment it is created, then a rename. Nobody ever observes a
+/// half-written token file, and no archive step can pick up the temp file
+/// because it is removed on every failure path.
+fn write_token_file(path: &Path, file: &TokenFile) -> Result<()> {
+    validate_token(&file.token, path)?;
+    let text = serde_json::to_string_pretty(file).context("serializing the token file")?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            // Only directories created here are tightened. chmod-ing an
+            // existing config directory would break unrelated files the
+            // operator owns.
+            set_dir_private(parent)?;
+        }
+    }
+
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("the control token path must name a file")?;
+    let temp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+
+    let write_result = (|| -> Result<()> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut handle = options
+            .open(&temp)
+            .with_context(|| format!("creating {}", temp.display()))?;
+        handle
+            .write_all(text.as_bytes())
+            .with_context(|| format!("writing {}", temp.display()))?;
+        handle
+            .sync_all()
+            .with_context(|| format!("flushing {}", temp.display()))?;
+        drop(handle);
+        set_file_private(&temp)?;
+
+        // Unix `rename` replaces atomically. Windows refuses to rename over an
+        // existing file, so remove first — the temp file is already complete
+        // and private, and a failed rename leaves the old token untouched.
+        if path.exists() && fs::rename(&temp, path).is_err() {
+            fs::remove_file(path)
+                .with_context(|| format!("removing the old {}", path.display()))?;
+            fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
+        } else if !path.exists() {
+            fs::rename(&temp, path).with_context(|| format!("placing {}", path.display()))?;
+        }
+        set_file_private(path)?;
+        Ok(())
+    })();
+
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    write_result
+}
+
+#[cfg(unix)]
+fn set_file_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restricting permissions on {}", path.display()))
+}
+
+#[cfg(unix)]
+fn set_dir_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("restricting permissions on {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_file_private(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_dir_private(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Tighten a token file written by an older build. Never change its value.
+fn tighten_file_permissions(path: &Path) -> Result<()> {
+    set_file_private(path)
 }
 
 #[cfg(test)]
@@ -165,7 +262,7 @@ mod token_tests {
     }
 
     #[test]
-    fn the_token_is_long_hex() {
+    fn the_token_is_32_bytes_of_csprng_entropy_as_hex() {
         let token = generate_token();
         assert_eq!(token.len(), TOKEN_HEX_LEN);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
@@ -173,7 +270,7 @@ mod token_tests {
         // output would be a file every install leaves next to its config
         // queued for guesswork.
         let other = generate_token();
-        assert_ne!(token, other, "entropy sources must move between calls");
+        assert_ne!(token, other, "the OS CSPRNG must move between calls");
     }
 
     #[test]
@@ -226,5 +323,49 @@ mod token_tests {
             ensure_token_file(&path).is_err(),
             "a six-character token must not silently become the door's key"
         );
+    }
+
+    #[test]
+    fn rotation_replaces_the_token_and_leaves_no_temp_files() {
+        let path = temp_file("rotate");
+        let old = ensure_token_file(&path).expect("first start creates the file");
+        let new = rotate_token_file(&path).expect("rotation rewrites the file");
+        assert_ne!(new, old, "a rotated token must be a different secret");
+        assert_eq!(
+            ensure_token_file(&path).expect("the new file is readable"),
+            new,
+            "the new token must be the one the server now demands"
+        );
+        let dir = path.parent().expect("the token file has a directory");
+        let leftovers: Vec<_> = fs::read_dir(dir)
+            .expect("the directory is readable")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp token files may be left behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_token_file_and_its_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_file("perms");
+        let _ = ensure_token_file(&path).expect("first start creates the file");
+        let mode = fs::metadata(&path)
+            .expect("the file exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the token must be readable only by its owner");
+        let parent = path.parent().expect("the token file has a directory");
+        let dir_mode = fs::metadata(parent)
+            .expect("the directory exists")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "a token directory must be private");
     }
 }

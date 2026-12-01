@@ -28,11 +28,12 @@ pub fn clamp_axis(v: f32) -> f32 {
 }
 
 pub fn apply_input(sim: &TickSystem, ship: &Ship, player_id: EntityId, input: &InputPacket) {
-    // Bug №59: steering is arbitrated — whoever ended up at a Helm seat, and
-    // only that player, may drive. With nobody at the helm, anyone may (the
-    // ship is un-manned). This replaces "last packet of the tick wins".
+    // Bug №59 → STATION-02: steering is arbitrated — whoever ended up at a
+    // Helm seat, and only that player, may drive. "With nobody at the helm,
+    // anyone may" was the audit's finding: an unattended telegraph is not an
+    // invitation, it is an unattended telegraph.
     let helm = current_helm_occupant(ship);
-    if helm.is_none() || helm == Some(player_id) {
+    if helm == Some(player_id) {
         // Bug №783: the flap hunt needs the wire value to name its writer.
         // Change-only: a steady helm is silent, every flip is one line with
         // the previous value, the new one and the input's own tick.
@@ -66,17 +67,24 @@ pub fn spawn_projectile(
     result: FireResult,
 ) -> Result<(), rfs_sim::tick::ProjectileRejected> {
     let world_pos = ship.local_to_world(result.position);
-    let world_vel = ship.transform().rotation.mul_vec3(result.velocity);
-    // Bug №193: damage, penetration and blast radius now come from the
-    // projectile type's own config instead of a hardcoded 100/50 in the station
-    // and a hardcoded 5.0 here. Those two answers disagreed with the config,
-    // and with each other, and the config was the one nobody read.
+    // Bug №193: damage, penetration and blast radius come from the projectile
+    // type's own config. Stage II closes the last half of the same gap: the
+    // station's `FireResult.velocity` carried a station-class muzzle speed
+    // (400/200) that did not match the ammo's declared speed. The DIRECTION is
+    // the station's aim; the SPEED is the round's, from the one config the
+    // fire-control solver also reads.
     let config = ProjectileConfig::for_type(result.projectile_type);
+    let direction = result.velocity.normalize();
+    let world_vel = ship.transform().rotation.mul_vec3(direction) * config.initial_velocity;
     sim.fire_projectile(Projectile {
         entity_id: new_projectile_id(),
         projectile_type: result.projectile_type,
         position: world_pos,
         prev_position: world_pos,
+        // The sim re-ingests the f32 pose at `fire_projectile`; these are
+        // placeholders for a struct that owns its f64 authority internally.
+        position_exact: rfs_sim::WorldPosition::from_vec3(world_pos),
+        prev_position_exact: rfs_sim::WorldPosition::from_vec3(world_pos),
         velocity: world_vel,
         spawn_tick: sim.current_tick(),
         lifetime: 0.0,
@@ -159,22 +167,23 @@ pub fn ballistic_aim(
         return fallback;
     }
 
-    let Some(solution) = ballistics.solve_ballistic_arc(muzzle_world, target, projectile_type)
-    else {
+    let solutions = ballistics.solve_ballistic_arcs(muzzle_world, target, projectile_type);
+    if solutions.is_empty() {
         return fallback;
-    };
+    }
 
-    // The paper solution tunes itself to the ideal formula, so it is already
-    // aimed at the target on paper; the question is only how far short the
-    // real drag lands it. Ladder up while the measured answer improves.
-    let yaw_world = solution.yaw;
+    // The paper solutions tune themselves to the ideal formula, so each is
+    // already aimed at the target on paper; the question is only how far short
+    // the real drag lands it. Price BOTH arcs with the real integrator. The
+    // old code could only see the low root, so a target the low arc could not
+    // reach under drag had no answer even when the high arc did.
     let target_horizontal = (to_target.x * to_target.x + to_target.z * to_target.z).sqrt();
 
-    let landing_at = |pitch: f32| -> f32 {
+    let landing_at = |pitch: f32, yaw: f32| -> f32 {
         let dir = Vec3f::new(
-            pitch.cos() * yaw_world.sin(),
+            pitch.cos() * yaw.sin(),
             pitch.sin(),
-            pitch.cos() * yaw_world.cos(),
+            pitch.cos() * yaw.cos(),
         );
         let points =
             ballistics.calculate_trajectory(muzzle_world, dir, projectile_type, 30.0, 0.05);
@@ -199,23 +208,32 @@ pub fn ballistic_aim(
         points.last().map(horizontal).unwrap_or(target_horizontal)
     };
 
-    let mut best_pitch = solution.pitch;
-    let mut best_error = (landing_at(solution.pitch) - target_horizontal).abs();
-    // Drag steals range, so the search direction is strictly up; 1.55 rad
-    // (~89°) is where a barrel stops being a barrel.
-    for scale in [1.08_f32, 1.16, 1.24] {
-        let candidate = solution.pitch * scale;
-        if candidate >= 1.55 {
-            break;
+    // (error, pitch, yaw). Strict `<` keeps the low arc on an exact tie: the
+    // flatter shot is the cheaper one to make and to line up.
+    let mut best = (f32::INFINITY, 0.0_f32, 0.0_f32);
+    for solution in solutions {
+        let mut best_pitch = solution.pitch;
+        let mut best_error = (landing_at(solution.pitch, solution.yaw) - target_horizontal).abs();
+        // Drag steals range, so the search direction is strictly up; 1.55 rad
+        // (~89°) is where a barrel stops being a barrel.
+        for scale in [1.08_f32, 1.16, 1.24] {
+            let candidate = solution.pitch * scale;
+            if candidate.abs() >= 1.55 {
+                break;
+            }
+            let error = (landing_at(candidate, solution.yaw) - target_horizontal).abs();
+            if error < best_error {
+                best_pitch = candidate;
+                best_error = error;
+            } else {
+                break;
+            }
         }
-        let error = (landing_at(candidate) - target_horizontal).abs();
-        if error < best_error {
-            best_pitch = candidate;
-            best_error = error;
-        } else {
-            break;
+        if best_error < best.0 {
+            best = (best_error, best_pitch, solution.yaw);
         }
     }
+    let (_, best_pitch, yaw_world) = best;
 
     // Back to ship-local angles for `set_station_target_angles`. The formal
     // conversion — not the assumption that pitch is frame-invariant — keeps
@@ -534,6 +552,151 @@ mod deferred_shot_tests {
         assert!(
             sim.get_active_projectiles().is_empty(),
             "a refused shot must not have fired"
+        );
+    }
+
+    /// Stage II: the station names the aim DIRECTION, the round's own config
+    /// names the SPEED. The old path took `FireResult.velocity` verbatim, so a
+    /// gun class could launch a cannonball at its own 400 m/s while the config
+    /// and the ballistic solver both said something else.
+    #[test]
+    fn a_spawned_shell_uses_the_rounds_muzzle_velocity_not_the_stations() {
+        let sim = TickSystem::new();
+        let ship = frigate();
+        let station = the_gun(&ship);
+        let result = FireResult {
+            station_id: station,
+            position: Vec3f::ZERO,
+            direction: Vec3f::new(1.0, 0.0, 0.0),
+            // Deliberately unlike any declared muzzle speed: only the direction
+            // may survive into the spawned shell.
+            velocity: Vec3f::new(2.0, 0.0, 0.0),
+            projectile_type: ProjectileType::Cannonball,
+        };
+
+        spawn_projectile(&sim, &ship, station, result).expect("the shell was spawned");
+        let projectiles = sim.get_active_projectiles();
+        assert_eq!(projectiles.len(), 1, "expected exactly one shell");
+        let config = ProjectileConfig::for_type(ProjectileType::Cannonball);
+        assert!(
+            (projectiles[0].velocity.length() - config.initial_velocity).abs() < 1e-3,
+            "shell speed {} != declared {} m/s",
+            projectiles[0].velocity.length(),
+            config.initial_velocity
+        );
+        let expected_direction = ship
+            .transform()
+            .rotation
+            .mul_vec3(Vec3f::new(1.0, 0.0, 0.0));
+        assert!(
+            projectiles[0].velocity.normalize().dot(expected_direction) > 0.999,
+            "the station's aim direction was lost: {:?}",
+            projectiles[0].velocity
+        );
+    }
+}
+
+#[cfg(test)]
+mod steering_authority_tests {
+    //! STATION-02: throttle and rudder belong to the helm occupant. The old
+    //! arbitration let anyone steer when the helm was empty, so a gunner — or
+    //! a client that never entered a post — commanded the ship. These tests
+    //! pin all three cases: empty helm, someone else's helm, and the
+    //! helm occupant's own input.
+
+    use super::*;
+    use rfs_core::entity::StationType;
+    use rfs_core::packet::InputActions;
+    use rfs_damage::damage::DamageSystem;
+    use rfs_ship::loader::create_default_frigate;
+    use rfs_ship::ship::ShipConfig;
+    use std::sync::Arc;
+
+    use crate::match_::SHIP_ID;
+
+    fn frigate() -> Ship {
+        let ship_config: ShipConfig = create_default_frigate().into();
+        Ship::new(
+            ship_config,
+            EntityId::new(SHIP_ID),
+            Arc::new(DamageSystem::new()),
+        )
+    }
+
+    fn the_helm(ship: &Ship) -> EntityId {
+        ship.get_state()
+            .station_states
+            .iter()
+            .find(|(_, s)| s.station_type == StationType::Helm)
+            .map(|(id, _)| *id)
+            .expect("the default frigate has a helm station")
+    }
+
+    fn input(forward: f32, right: f32) -> InputPacket {
+        InputPacket {
+            tick: 1,
+            delta_time: 1.0 / 30.0,
+            move_forward: forward,
+            move_right: right,
+            move_up: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            actions: InputActions::NONE,
+            station_interaction: None,
+            session: 0,
+        }
+    }
+
+    #[test]
+    fn with_nobody_at_the_helm_the_telegraph_does_not_move() {
+        let sim = TickSystem::new();
+        let ship = frigate();
+        apply_input(&sim, &ship, EntityId::new(42), &input(1.0, 1.0));
+
+        assert_eq!(
+            ship.throttle(),
+            0.0,
+            "an empty helm must not accept another player's throttle"
+        );
+        assert_eq!(
+            ship.rudder_angle(),
+            0.0,
+            "an empty helm must not accept another player's rudder"
+        );
+    }
+
+    #[test]
+    fn a_non_helmsman_cannot_steer_someone_elses_ship() {
+        let sim = TickSystem::new();
+        let ship = frigate();
+        let helm = the_helm(&ship);
+        let helmsman = EntityId::new(7);
+        assert!(ship.occupy_station(helm, helmsman));
+
+        apply_input(&sim, &ship, EntityId::new(42), &input(1.0, 1.0));
+
+        assert_eq!(ship.throttle(), 0.0, "a passenger moved the telegraph");
+        assert_eq!(ship.rudder_angle(), 0.0, "a passenger moved the wheel");
+    }
+
+    #[test]
+    fn the_helm_occupant_steers() {
+        let sim = TickSystem::new();
+        let ship = frigate();
+        let helm = the_helm(&ship);
+        let helmsman = EntityId::new(7);
+        assert!(ship.occupy_station(helm, helmsman));
+
+        apply_input(&sim, &ship, helmsman, &input(0.5, 0.25));
+
+        assert!(
+            (ship.throttle() - 0.5).abs() < 1e-6,
+            "the helmsman's throttle was dropped"
+        );
+        assert!(
+            (ship.rudder_angle() - 0.25).abs() < 1e-6,
+            "the helmsman's rudder was dropped"
         );
     }
 }

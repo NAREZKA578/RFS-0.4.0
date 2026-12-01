@@ -32,6 +32,14 @@ pub const MAX_REPAIR_PER_ACTION: f32 = 25.0;
 /// sentence, well under the round-trip budget of anything the ack waits for.
 pub const MAX_CHAT_MESSAGE_LEN: usize = 200;
 
+/// STATION-02: whether `station_id` is a helm seat. Used by the continuous
+/// input path, where `SetThrottle`/`SetRudder` used to be accepted from any
+/// occupied post.
+fn at_helm(ship: &Ship, station_id: EntityId) -> bool {
+    ship.get_station(station_id)
+        .is_some_and(|station| station.station_type() == StationType::Helm)
+}
+
 /// Applies a station action, returning a reason if the shot was refused.
 pub fn handle_station_interaction(
     sim: &TickSystem,
@@ -69,9 +77,18 @@ pub fn handle_station_interaction(
             }
         }
         StationAction::SetThrottle => {
+            // STATION-02: the continuous input path reaches these actions
+            // directly, so occupancy alone was not enough — a gunner could
+            // drive. Only the helm seat owns throttle and rudder.
+            if !at_helm(ship, interaction.station_id) {
+                return Some("steering is a helm action".into());
+            }
             ship.set_throttle(clamp_axis(interaction.value));
         }
         StationAction::SetRudder => {
+            if !at_helm(ship, interaction.station_id) {
+                return Some("steering is a helm action".into());
+            }
             ship.set_rudder(clamp_axis(interaction.value));
         }
         StationAction::Fire => {
@@ -259,11 +276,11 @@ pub fn translate_command(
             .and_then(|s| s.occupant)
             == Some(player_id)
     };
-    // Bug №59: steering follows the same helm arbitration as inputs.
-    let stance = || {
-        let helm = current_helm_occupant(ship);
-        helm.is_none() || helm == Some(player_id)
-    };
+    // Bug №59 → STATION-02: steering belongs to the helm occupant and nobody
+    // else. The old rule also let *anyone* steer an un-manned ship, which is
+    // exactly the unauthorised control the audit flagged: with no one at the
+    // helm, the ship's telegraph is unattended, not free for all.
+    let stance = || current_helm_occupant(ship) == Some(player_id);
     // Bug №604 (analysis 3.1.2 + 3.1.4): the six engineering commands checked
     // nothing — not occupancy, not the type of the station the player sat at,
     // so the helmsman could seal bulkheads, run pumps and repair the ship. Each
@@ -502,10 +519,53 @@ pub fn translate_command(
         ServerCommand::EnterStation { station, .. } => {
             // Auth: station is occupied by the authenticated connection player,
             // never by the client-supplied `player` field (spoofable).
-            if ship.occupy_station(*station, player_id) {
-                (true, None)
-            } else {
-                (false, Some("cannot occupy station".into()))
+            //
+            // STATION-01: `occupy_station` only knew "operational and free".
+            // The audit's list — exists / ship / role / occupancy / player
+            // state / permission — is answered here with a refusal that names
+            // which check failed, so the client can tell a missing post from
+            // a destroyed one from a seat someone else is holding. `role` is
+            // the station's own `StationType` (a seat is a seat; the action
+            // permissions are enforced per type in `translate_command`), and
+            // distance is blocked on PLAYER-01: the server still has no
+            // on-foot position to measure from.
+            let Some(station_meta) = ship.get_station(*station) else {
+                return (false, Some("station not found".into()));
+            };
+            if station_meta.ship_id() != ship.entity_id() {
+                return (false, Some("station belongs to another ship".into()));
+            }
+            // The host player's own crew membership is implicit: `ship` is the
+            // hull their connection is bound to, and the station map belongs to
+            // that hull. The state read is cloned, so the `occupy_station`
+            // write lock below cannot deadlock against it.
+            let state = ship.get_state();
+            match state.station_states.get(station) {
+                None => (false, Some("station not found".into())),
+                // Idempotent: asking for the seat you already hold is not an
+                // error, and the one-player-one-station invariant must not
+                // turn it into one.
+                Some(s) if s.occupant == Some(player_id) => (true, None),
+                Some(s) if s.occupant.is_some() => (false, Some("station is occupied".into())),
+                Some(s) if s.health <= 0.0 || !s.is_operational => {
+                    (false, Some("station is not operational".into()))
+                }
+                Some(_)
+                    if state
+                        .station_states
+                        .values()
+                        .any(|s| s.occupant == Some(player_id)) =>
+                {
+                    (false, Some("player is already at a station".into()))
+                }
+                Some(_) => {
+                    drop(state);
+                    if ship.occupy_station(*station, player_id) {
+                        (true, None)
+                    } else {
+                        (false, Some("cannot occupy station".into()))
+                    }
+                }
             }
         }
         ServerCommand::ExitStation { .. } => {
@@ -1389,5 +1449,218 @@ mod engineering_command_tests {
         );
         assert!(!ok, "an unknown compartment was acked");
         assert_eq!(reason.as_deref(), Some("compartment not found"));
+    }
+}
+
+#[cfg(test)]
+mod station_authority_tests {
+    //! STATION-01 / STATION-02 / SEC-06: a post may only be taken by the
+    //! authenticated player, from the ship they are on, while it is alive and
+    //! free; its type decides what it can do, and steering belongs to the
+    //! helm alone. Before these checks `EnterStation` only asked "operational
+    //! and free", and the continuous path let any seated gunner drive.
+
+    use super::*;
+    use rfs_core::math::Vec3f;
+    use rfs_damage::damage::{DamageSystem, DamageTarget};
+    use rfs_ship::loader::create_default_frigate;
+    use rfs_ship::ship::ShipConfig;
+    use std::sync::Arc;
+
+    use crate::match_::SHIP_ID;
+
+    fn ship() -> Ship {
+        let ship_config: ShipConfig = create_default_frigate().into();
+        Ship::new(
+            ship_config,
+            EntityId::new(SHIP_ID),
+            Arc::new(DamageSystem::new()),
+        )
+    }
+
+    fn station_of(ship: &Ship, kind: StationType) -> EntityId {
+        ship.get_state()
+            .station_states
+            .iter()
+            .find(|(_, s)| s.station_type == kind)
+            .map(|(id, _)| *id)
+            .expect("the default frigate has one of each type")
+    }
+
+    fn enter(ship: &Ship, station: EntityId, player: EntityId) -> (bool, Option<String>) {
+        translate_command(
+            &TickSystem::new(),
+            ship,
+            player,
+            &mut Vec::new(),
+            &ServerCommand::EnterStation {
+                // The claimed field is deliberately wrong: the connection's
+                // authenticated player must win.
+                player: EntityId::new(999_999),
+                station,
+            },
+        )
+    }
+
+    #[test]
+    fn entering_a_missing_station_names_the_missing_post() {
+        let ship = ship();
+        let (ok, reason) = enter(&ship, EntityId::new(999_999), EntityId::new(42));
+        assert!(!ok, "an unknown station was acked");
+        assert_eq!(reason.as_deref(), Some("station not found"));
+    }
+
+    #[test]
+    fn the_authenticated_player_takes_a_free_station() {
+        let ship = ship();
+        let helm = station_of(&ship, StationType::Helm);
+        let player = EntityId::new(42);
+        let (ok, reason) = enter(&ship, helm, player);
+        assert!(ok, "a free station refused its own crew member: {reason:?}");
+        assert_eq!(
+            ship.get_state().station_states[&helm].occupant,
+            Some(player),
+            "the client-supplied `player` field won over the connection"
+        );
+    }
+
+    #[test]
+    fn a_station_someone_else_holds_is_refused_by_name() {
+        let ship = ship();
+        let helm = station_of(&ship, StationType::Helm);
+        assert!(ship.occupy_station(helm, EntityId::new(7)));
+        let (ok, reason) = enter(&ship, helm, EntityId::new(42));
+        assert!(!ok, "an occupied station accepted a second occupant");
+        assert_eq!(reason.as_deref(), Some("station is occupied"));
+        assert_eq!(
+            ship.get_state().station_states[&helm].occupant,
+            Some(EntityId::new(7)),
+            "the refused entry stole the seat"
+        );
+    }
+
+    #[test]
+    fn a_destroyed_station_cannot_be_taken() {
+        let ship = ship();
+        let helm = station_of(&ship, StationType::Helm);
+        ship.apply_station_damage(helm, 10_000.0, Vec3f::ZERO);
+        let (ok, reason) = enter(&ship, helm, EntityId::new(42));
+        assert!(!ok, "a destroyed station was occupied");
+        assert_eq!(reason.as_deref(), Some("station is not operational"));
+    }
+
+    #[test]
+    fn one_player_cannot_hold_two_posts() {
+        let ship = ship();
+        let helm = station_of(&ship, StationType::Helm);
+        let gun = station_of(&ship, StationType::Gun);
+        let player = EntityId::new(42);
+        assert!(ship.occupy_station(helm, player));
+        let (ok, reason) = enter(&ship, gun, player);
+        assert!(!ok, "a player held a second post");
+        assert_eq!(reason.as_deref(), Some("player is already at a station"));
+    }
+
+    #[test]
+    fn re_entering_the_same_post_is_idempotent() {
+        let ship = ship();
+        let helm = station_of(&ship, StationType::Helm);
+        let player = EntityId::new(42);
+        assert!(ship.occupy_station(helm, player));
+        let (ok, reason) = enter(&ship, helm, player);
+        assert!(ok, "re-entering the held post failed: {reason:?}");
+    }
+
+    #[test]
+    fn steering_through_the_input_path_needs_the_helm() {
+        let sim = TickSystem::new();
+        let ship = ship();
+        let helm = station_of(&ship, StationType::Helm);
+        let gun = station_of(&ship, StationType::Gun);
+        let player = EntityId::new(42);
+
+        // The gunner is the occupant of the gun, so the occupant check passes;
+        // the type check is what has to stop the throttle.
+        assert!(ship.occupy_station(gun, player));
+        let interaction = StationInteraction {
+            station_id: gun,
+            action: StationAction::SetThrottle,
+            value: 1.0,
+        };
+        let reason = handle_station_interaction(&sim, &ship, player, &interaction);
+        assert_eq!(reason.as_deref(), Some("steering is a helm action"));
+        assert_eq!(ship.throttle(), 0.0, "the gunner moved the telegraph");
+
+        // The helm occupant can.
+        assert!(ship.vacate_station(gun).is_some());
+        assert!(ship.occupy_station(helm, player));
+        let interaction = StationInteraction {
+            station_id: helm,
+            action: StationAction::SetThrottle,
+            value: 0.75,
+        };
+        assert_eq!(
+            handle_station_interaction(&sim, &ship, player, &interaction),
+            None
+        );
+        assert!((ship.throttle() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn steering_commands_need_the_helm_occupant() {
+        let sim = TickSystem::new();
+        let ship = ship();
+        let helm = station_of(&ship, StationType::Helm);
+        let gun = station_of(&ship, StationType::Gun);
+        let player = EntityId::new(42);
+
+        assert!(ship.occupy_station(gun, player));
+        let (ok, reason) = translate_command(
+            &sim,
+            &ship,
+            player,
+            &mut Vec::new(),
+            &ServerCommand::SetShipThrottle {
+                ship: ship.entity_id(),
+                throttle: 1.0,
+            },
+        );
+        assert!(!ok, "a gunner commanded the ship's telegraph");
+        assert_eq!(reason.as_deref(), Some("not at the helm"));
+        assert_eq!(ship.throttle(), 0.0);
+
+        assert!(ship.vacate_station(gun).is_some());
+        assert!(ship.occupy_station(helm, player));
+        let (ok, reason) = translate_command(
+            &sim,
+            &ship,
+            player,
+            &mut Vec::new(),
+            &ServerCommand::SetShipThrottle {
+                ship: ship.entity_id(),
+                throttle: 0.5,
+            },
+        );
+        assert!(ok, "the helmsman was refused: {reason:?}");
+        assert!((ship.throttle() - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_empty_helm_refuses_every_steering_command() {
+        let sim = TickSystem::new();
+        let ship = ship();
+        let (ok, reason) = translate_command(
+            &sim,
+            &ship,
+            EntityId::new(42),
+            &mut Vec::new(),
+            &ServerCommand::SetShipRudder {
+                ship: ship.entity_id(),
+                rudder: 1.0,
+            },
+        );
+        assert!(!ok, "an empty helm accepted a steering command");
+        assert_eq!(reason.as_deref(), Some("not at the helm"));
+        assert_eq!(ship.rudder_angle(), 0.0);
     }
 }

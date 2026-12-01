@@ -23,7 +23,11 @@ impl MotionBlurEffect {
     pub fn new(config: MotionBlurConfig) -> Self {
         Self {
             config,
-            enabled: true,
+            // RHI-06: the approved decision is "motion blur off". The effect is
+            // still constructible (and the setting still exists), but nothing
+            // may spend a pass on it until the owner of the visual target
+            // changes that decision explicitly.
+            enabled: false,
         }
     }
 

@@ -10,7 +10,7 @@ pub mod model;
 pub mod screen;
 
 pub use hud::{HUDAlignment, HUD};
-pub use menu::{Menu, MenuItem, MenuItemType, MenuScrim, MenuType};
+pub use menu::{Menu, MenuItem, MenuItemType, MenuScrim, MenuTextAlign, MenuType};
 pub use minimap::Minimap;
 pub use model::{UiBatch, UiGates, UiModel};
-pub use screen::{MenuCommand, MenuInput, MenuScreen, Screen};
+pub use screen::{MenuCommand, MenuInput, MenuScreen, Screen, ServerEntry};

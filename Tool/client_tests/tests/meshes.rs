@@ -268,8 +268,8 @@ fn cylinder_caps_use_their_own_ring() {
 
     for tri in mesh.indices.chunks_exact(3) {
         let verts = [tri[0], tri[1], tri[2]];
-        let has_top_center = verts.iter().any(|&i| i == 0);
-        let has_bottom_center = verts.iter().any(|&i| i == 1);
+        let has_top_center = verts.contains(&0);
+        let has_bottom_center = verts.contains(&1);
 
         if has_top_center {
             let normal = (pos(tri[1]) - pos(tri[0])).cross(pos(tri[2]) - pos(tri[0]));

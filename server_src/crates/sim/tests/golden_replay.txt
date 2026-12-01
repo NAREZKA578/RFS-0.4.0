@@ -1,0 +1,6 @@
+# RFS-0.4.0 Stage II golden replay.
+# Script: 3 hulls (ids 4, 1, 9), 3 shells (100/101/102), 60 ticks,
+# canonical named schedule, f64 sim-local position authority.
+# The digest is FNV-1a over the schedule fingerprint and every published
+# TickResult debug string, one line per tick.
+digest=dc718813fc91b6dc

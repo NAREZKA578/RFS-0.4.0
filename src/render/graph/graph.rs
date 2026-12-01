@@ -539,10 +539,11 @@ impl RenderGraph {
         }
         // scene_color/scene_depth: demand-driven (created when a pass wants them).
         // Keeping them in catalog allows env-gated composition to wire them by name.
-        if wanted.iter().any(|n| n == "scene_color") && !wanted.iter().any(|n| n == "scene_depth") {
-            if self.resources.contains_key("scene_depth") {
-                wanted.push("scene_depth".to_string());
-            }
+        if wanted.iter().any(|n| n == "scene_color")
+            && !wanted.iter().any(|n| n == "scene_depth")
+            && self.resources.contains_key("scene_depth")
+        {
+            wanted.push("scene_depth".to_string());
         }
 
         for name in wanted {

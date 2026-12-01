@@ -87,9 +87,9 @@ impl TickCadence {
 #[cfg(test)]
 mod tick_cadence_tests {
     use super::*;
-    use rfs_core::time::TICK_DURATION_MS;
+    use rfs_core::time::TICK_DURATION;
 
-    const PERIOD: Duration = Duration::from_millis(TICK_DURATION_MS);
+    const PERIOD: Duration = TICK_DURATION;
 
     /// The headline case: a loop that keeps up skips nothing, and the counter
     /// saying otherwise would send someone hunting a bug that is not there.

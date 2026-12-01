@@ -40,3 +40,11 @@ control_actions.jsonl
 control_bans.json
 server_config.local.json
 
+
+# Packaging output (scripts/package.ps1) and operator key material. The
+# archive script excludes these by name too, but they should never be staged.
+dist/
+*.key
+*.pem
+*.p12
+*.pfx

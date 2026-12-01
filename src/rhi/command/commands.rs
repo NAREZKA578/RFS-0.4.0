@@ -285,9 +285,9 @@ impl Command {
                         ));
                     }
                     let src_end = checked_add_u64(r.src_offset, r.size, "copy src_offset+size")
-                        .and_then(|_| Ok(r.src_offset.checked_add(r.size).unwrap()))?;
+                        .map(|_| r.src_offset.checked_add(r.size).unwrap())?;
                     let dst_end = checked_add_u64(r.dst_offset, r.size, "copy dst_offset+size")
-                        .and_then(|_| Ok(r.dst_offset.checked_add(r.size).unwrap()))?;
+                        .map(|_| r.dst_offset.checked_add(r.size).unwrap())?;
                     if src_end > src.desc().size {
                         return Err(RhiError::ValidationError(format!(
                             "buffer copy src range {}..{} exceeds src size {}",

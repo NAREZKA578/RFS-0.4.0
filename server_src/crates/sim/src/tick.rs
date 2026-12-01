@@ -1,9 +1,11 @@
 use rayon::prelude::*;
 use rfs_core::entity::EntityId;
 use rfs_core::math::{Quatf, Transform, Vec3f};
+use rfs_core::ocean::OceanSpec;
 use rfs_core::packet::ProjectileType;
-use rfs_core::time::{Tick, FIXED_DT};
-use rfs_ship::ship::{Ship, ShipState};
+use rfs_core::time::{GameTime, Tick, FIXED_DT};
+use rfs_core::weather::WeatherState;
+use rfs_ship::ship::{state_mobility_factors, FloodingLoad, Ship, ShipState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -12,7 +14,11 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use crate::ballistics::{BallisticsCalculator, BallisticsConfig, RICOCHET_ELASTICITY};
+use crate::ecs::{ComponentMask, ComponentStorage, EntityRegistry};
 use crate::physics::{yaw_heading, ShipPhysics, ShipPhysicsConfig, ShipPhysicsState};
+use crate::schedule::{canonical_scheduler, Schedule, TickStage};
+use crate::world::CommandBuffer;
+use crate::world_position::WorldPosition;
 
 /// How much of the kinetic energy of a ram becomes hull damage.
 ///
@@ -116,9 +122,14 @@ fn aabb_penetration(
 }
 
 pub struct TickSystem {
-    ships: RwLock<HashMap<EntityId, Arc<Ship>>>,
+    /// Stage II / 5.2: identities outlive any one component table. Hulls,
+    /// integrators and shells are now sparse-set component rows keyed by these
+    /// generation-protected ids, so a stale handle cannot address a recycled
+    /// entity's components.
+    registry: RwLock<EntityRegistry>,
+    ships: RwLock<ComponentStorage<Arc<Ship>>>,
     current_tick: Tick,
-    projectiles: RwLock<Vec<Projectile>>,
+    projectiles: RwLock<ComponentStorage<Projectile>>,
     collisions: RwLock<Vec<CollisionEvent>>,
     /// Damage found by last tick's collision pass, applied at this tick's
     /// boundary (plan §5.1: stage-2 results never touch half-computed state).
@@ -148,9 +159,20 @@ pub struct TickSystem {
     /// rpm and hydro bookkeeping persist tick to tick, and each tick it is
     /// handed the ship record's pose (`set_pose`) — the ship state stays the
     /// single source of truth, the integrator never runs two steps ahead or
-    /// behind. Lock order everywhere: `ships` first, this second; the
-    /// add/remove pair below never holds both.
-    ship_physics: RwLock<HashMap<EntityId, ShipPhysics>>,
+    /// behind. When both are held, `ships` comes first and this table second;
+    /// the add/remove pair below never holds both at once. Retirement takes
+    /// the registry before these tables, never while a table guard is live.
+    ship_physics: RwLock<ComponentStorage<ShipPhysics>>,
+    /// Stage II / 5.2: the named read/write contract for the schedule above.
+    scheduler: crate::ecs::SystemScheduler,
+    /// Stage III / 6.3: the shared sea installed by the match. `None` keeps
+    /// the old replay-frozen sine; `new()` deliberately stays in that state so
+    /// the persisted digest keeps describing the same run.
+    ocean: Option<OceanSpec>,
+    /// Stage III / 6.4: the match's one weather roll. Also `None` in `new()`:
+    /// a golden replay must not inherit weather from a live match. When set,
+    /// every hull sees the same storm on the same tick.
+    weather: Option<WeatherState>,
 }
 
 /// One installed world: the map, plus the broadphase grid built over it
@@ -176,6 +198,9 @@ pub enum ProjectileRejected {
     NonFiniteBallistics,
     /// The server already holds `MAX_PROJECTILES`.
     AtCapacity,
+    /// Stage II / 5.2: the shell named an id whose generation is no longer live.
+    /// Accepting it would write a new shell over a recycled entity's row.
+    StaleIdentity,
 }
 
 impl ProjectileRejected {
@@ -183,6 +208,7 @@ impl ProjectileRejected {
         match self {
             ProjectileRejected::NonFiniteBallistics => "non-finite ballistics",
             ProjectileRejected::AtCapacity => "projectile limit reached",
+            ProjectileRejected::StaleIdentity => "stale entity id",
         }
     }
 }
@@ -251,11 +277,19 @@ pub enum DamageSource {
 pub struct Projectile {
     pub entity_id: EntityId,
     pub projectile_type: ProjectileType,
+    /// Published f32 view of `position_exact`. Collision tests and wire state
+    /// are f32; nobody should write this field directly to move a shell.
     pub position: Vec3f,
     /// Position at the end of the previous tick. Together with `position`
     /// it forms the swept segment used by the hit test (plan §4: a fast
     /// shell must not tunnel through a thin target between two ticks).
     pub prev_position: Vec3f,
+    /// Stage II: the authoritative f64 accumulator. The integrator adds each
+    /// step here and publishes through `to_vec3()`, so a long flight does not
+    /// pay an f32 rounding tax every tick.
+    pub position_exact: WorldPosition,
+    /// The authority corresponding to `prev_position`.
+    pub prev_position_exact: WorldPosition,
     pub velocity: Vec3f,
     pub spawn_tick: Tick,
     pub lifetime: f32,
@@ -272,6 +306,16 @@ pub struct Projectile {
     /// shell rather than in a side table so the bounce rule cannot disagree
     /// with the visible flight.
     pub ricochet_count: u32,
+}
+
+impl Projectile {
+    /// Stage II: the ONLY way a shell advances its position. Keeping the step
+    /// inside one method makes the f64 authority impossible to bypass by
+    /// accident in a new integrator branch.
+    pub fn accumulate_step(&mut self, delta: Vec3f) {
+        self.position_exact = self.position_exact.plus(delta);
+        self.position = self.position_exact.to_vec3();
+    }
 }
 
 /// How far inside the map face a ship's centre is kept.
@@ -293,10 +337,19 @@ struct HullSeed {
     angular_velocity: Vec3f,
     throttle: f32,
     rudder: f32,
+    /// Stage III / 6.1: machinery health travels with the pose, so the
+    /// physics phase never has to reach back into the ships table.
+    propulsion: f32,
+    steering: f32,
+    /// Stage III / 6.2: shipped water travels with the pose. Phase 2 owns the
+    /// physics guard and must not reach back into the ships table for it.
+    flooding_mass: f32,
+    flooding_com: Vec3f,
 }
 
 impl HullSeed {
-    fn from_state(state: &ShipState) -> Self {
+    fn from_state(state: &ShipState, load: FloodingLoad) -> Self {
+        let (propulsion, steering) = state_mobility_factors(state);
         Self {
             position: state.transform.position,
             rotation: state.transform.rotation,
@@ -307,6 +360,10 @@ impl HullSeed {
             // `ShipPhysics::update` expects as `rudder_input` — the radians
             // conversion happens against the integrator's own max_rudder_angle.
             rudder: state.rudder_angle,
+            propulsion,
+            steering,
+            flooding_mass: load.water_mass,
+            flooding_com: load.center_of_mass,
         }
     }
 }
@@ -354,6 +411,14 @@ pub struct CollisionEvent {
     pub penetration: f32,
 }
 
+/// The values one tick hands from stage to stage. Nothing here is persisted;
+/// keeping it in one struct is what allows the schedule to be an ordered walk
+/// instead of an inlined sequence of calls.
+struct TickFrame {
+    result: TickResult,
+    pre_sinking: HashMap<EntityId, bool>,
+}
+
 impl Default for TickSystem {
     fn default() -> Self {
         Self::new()
@@ -363,16 +428,20 @@ impl Default for TickSystem {
 impl TickSystem {
     pub fn new() -> Self {
         Self {
-            ships: RwLock::new(HashMap::new()),
+            registry: RwLock::new(EntityRegistry::new()),
+            ships: RwLock::new(ComponentStorage::new()),
             current_tick: Tick(0),
-            projectiles: RwLock::new(Vec::new()),
+            projectiles: RwLock::new(ComponentStorage::new()),
             collisions: RwLock::new(Vec::new()),
             pending_damage: RwLock::new(Vec::new()),
             ballistics: BallisticsCalculator::new(BallisticsConfig::default()),
             dropped_projectiles: std::sync::atomic::AtomicU64::new(0),
             obstacle_hits: std::sync::atomic::AtomicU64::new(0),
             world: RwLock::new(None),
-            ship_physics: RwLock::new(HashMap::new()),
+            ship_physics: RwLock::new(ComponentStorage::new()),
+            scheduler: canonical_scheduler(),
+            ocean: None,
+            weather: None,
         }
     }
 
@@ -394,48 +463,141 @@ impl TickSystem {
         &self.ballistics
     }
 
+    /// Stage II / 5.2: the declared component access of this simulation's
+    /// canonical stages. The schedule stays sequential; `tick_with_schedule`
+    /// validates this contract before running any pass, so a stale declaration
+    /// can no longer be used to justify fusing two passes later.
+    pub fn scheduler(&self) -> &crate::ecs::SystemScheduler {
+        &self.scheduler
+    }
+
+    /// Stage III / 6.3: install the authoritative ocean for every hull in the
+    /// match. The tick stamps the shared clock before each physics step, so a
+    /// ship spawned later still samples the same wave at the same tick.
+    pub fn set_ocean(&mut self, spec: OceanSpec) {
+        self.ocean = Some(spec);
+    }
+
+    pub fn ocean(&self) -> Option<&OceanSpec> {
+        self.ocean.as_ref()
+    }
+
+    /// Stage III / 6.4: install the match weather, drawn once by the caller.
+    /// The sim never rolls dice on the tick path: the same state is replicated
+    /// to every client, so the storm they draw cannot differ from this one.
+    pub fn set_weather(&mut self, weather: WeatherState) {
+        self.weather = Some(weather.sanitized());
+    }
+
+    /// The authoritative weather, when this is a live match.
+    pub fn weather(&self) -> Option<WeatherState> {
+        self.weather
+    }
+
+    /// The sea with the match weather applied. Kept separate from `ocean()`:
+    /// the authored spectrum stays inspectable while every hull is integrated
+    /// against this effective one. Callers that install a sea must install the
+    /// AUTHORED spec: this method applies the match weather exactly once.
+    pub fn effective_ocean(&self) -> Option<OceanSpec> {
+        let spec = self.ocean.clone()?;
+        Some(match self.weather {
+            Some(weather) => weather.ocean(&spec),
+            None => spec,
+        })
+    }
+
+    /// Spotting range under the live weather. With no match weather installed
+    /// the replay-frozen answer is the caller's base range unchanged.
+    pub fn detection_range(&self, base: f32) -> f32 {
+        match self.weather {
+            Some(weather) => weather.detection_range(base),
+            None => base,
+        }
+    }
+
+    /// Stage II: one deterministic view of the hulls. Every published vector
+    /// and every pairwise resolution must be derived from this order; taking
+    /// `HashMap::values()` directly made identical runs produce different
+    /// collision/damage and event sequences depending only on random hash
+    /// seeds and insertion history.
+    pub(crate) fn ordered_ships(&self) -> Vec<Arc<Ship>> {
+        self.ships.read().values_ordered().cloned().collect()
+    }
+
+    /// Advance the authoritative tick through the one canonical schedule.
     pub fn tick(&mut self) -> TickResult {
+        self.tick_with_schedule(Schedule::canonical())
+    }
+
+    /// Stage II: the tick is a walk over a named order, not a sequence of calls
+    /// hidden in a function body. Tests pass a different order here to prove
+    /// that the schedule, rather than the source layout, is what runs.
+    pub(crate) fn tick_with_schedule(&mut self, schedule: Schedule) -> TickResult {
+        assert!(
+            schedule.is_well_formed(),
+            "a tick requires a well-formed schedule: every canonical stage exactly once"
+        );
+        // The declarations come from the same stage enum the plan is built
+        // from: this gate proves the scheduler accepts the contract as written,
+        // while `is_well_formed` above proves no stage was dropped or repeated.
+        // A future writer must keep the masks truthful; this gate alone cannot
+        // audit the implementation of a pass.
+        let plan = schedule
+            .stages()
+            .map(|stage| (stage.name(), stage.access()))
+            .collect::<Vec<_>>();
+        self.scheduler
+            .validate_stages(plan)
+            .unwrap_or_else(|error| panic!("invalid ECS schedule contract: {error:?}"));
         self.current_tick = self.current_tick.next();
 
-        let mut result = TickResult {
-            tick: self.current_tick,
-            ship_updates: Vec::new(),
-            projectile_updates: Vec::new(),
-            collisions: Vec::new(),
-            events: Vec::new(),
+        let mut frame = TickFrame {
+            result: TickResult {
+                tick: self.current_tick,
+                ship_updates: Vec::new(),
+                projectile_updates: Vec::new(),
+                collisions: Vec::new(),
+                events: Vec::new(),
+            },
+            pre_sinking: HashMap::new(),
         };
+        for stage in schedule.stages() {
+            self.run_stage(stage, &mut frame);
+        }
+        frame.result
+    }
 
-        // Bug №701: the sinking edge is taken across the WHOLE tick, so the
-        // pre-tick flags are captured before any of the tick's fallout lands.
-        // The trap №701 hit: `apply_pending_damage` runs first, and one of its
-        // paths (`apply_health_damage`, №191's guard) flips `is_sinking` right
-        // on the live state — before `update_ships_parallel` captures its
-        // "pre-update" state. A prev-vs-state comparison inside that update
-        // never sees the crossing, because both sides are already `{ true,
-        // true }`. One boolean per ship per tick is the price of honesty.
-        let pre_sinking: HashMap<EntityId, bool> = self
-            .ships
-            .read()
-            .iter()
-            .map(|(id, ship)| (*id, ship.is_sinking()))
-            .collect();
-
-        // Stage 2 fallout of the PREVIOUS tick lands first, on a settled state.
-        self.apply_pending_damage(&mut result);
-        self.update_ships_parallel(&pre_sinking, &mut result);
-        self.hold_ships_in_bounds();
-        // Bug №308/the design note: in an open sea the only thing a ship can
-        // run into is another ship (or a structure on an authored map). The
-        // contact pass runs in the same phase as the ballistics — the note
-        // asks for it explicitly ("the same general tick phase, not a separate
-        // step") — and before the projectile pass, so a shell fired this tick
-        // already sees the hulls that just moved.
-        self.resolve_ship_contacts(&mut result);
-        self.update_projectiles(&mut result);
-        self.check_collisions(&mut result);
-        self.collect_damage(&mut result);
-
-        result
+    fn run_stage(&self, stage: TickStage, frame: &mut TickFrame) {
+        match stage {
+            TickStage::CaptureSinkingEdges => {
+                // Bug №701: the sinking edge is taken across the WHOLE tick, so
+                // the pre-tick flags are captured before any of the tick's
+                // fallout lands. `apply_pending_damage` can flip `is_sinking`
+                // on the live state before the ship update runs; a prev-vs-
+                // state comparison inside that update would then see
+                // `{ true, true }` and never report the crossing.
+                frame.pre_sinking = self
+                    .ships
+                    .read()
+                    .iter()
+                    .map(|(id, ship)| (id, ship.is_sinking()))
+                    .collect();
+            }
+            TickStage::ApplyPendingDamage => self.apply_pending_damage(&mut frame.result),
+            TickStage::UpdateShips => {
+                self.update_ships_parallel(&frame.pre_sinking, &mut frame.result)
+            }
+            TickStage::HoldShipsInBounds => self.hold_ships_in_bounds(),
+            TickStage::ResolveShipContacts => {
+                // Bug №308/the design note: hulls meet in the same general
+                // phase as ballistics, and before the shell pass, so a shell
+                // fired this tick sees hulls that have already moved.
+                self.resolve_ship_contacts(&mut frame.result)
+            }
+            TickStage::AdvanceProjectiles => self.update_projectiles(&mut frame.result),
+            TickStage::DetectCollisions => self.check_collisions(&mut frame.result),
+            TickStage::CollectDamage => self.collect_damage(&mut frame.result),
+        }
     }
 
     /// Keeps every ship inside the loaded map.
@@ -471,7 +633,10 @@ impl TickSystem {
             map.bounds.max - Vec3f::new(margin, margin, margin),
         );
 
-        for ship in self.ships.read().values() {
+        // Stage II: the ordered world view, never raw `HashMap::values()`. A
+        // per-ship clamp is commutative today, but an unsorted traversal is a
+        // determinism trap the moment one hull depends on another's clamp.
+        for ship in self.ordered_ships() {
             let mut state = ship.get_state();
             let (position, moved) = crate::map::clamp_point_into(&inset, state.transform.position);
             if !moved {
@@ -519,7 +684,7 @@ impl TickSystem {
     /// the impulse and therefore a large share of the energy, and the heavy
     /// one barely changes speed.
     fn resolve_ship_contacts(&self, result: &mut TickResult) {
-        let ships: Vec<Arc<Ship>> = self.ships.read().values().cloned().collect();
+        let ships: Vec<Arc<Ship>> = self.ordered_ships();
         if ships.len() < 2 {
             // A single ship still has to respect the world, so the structure
             // pass runs even with one hull.
@@ -774,16 +939,34 @@ impl TickSystem {
         // handed over to `ShipPhysics` (see ship.rs): what runs here is
         // compartments/stations/sinking. What leaves this phase is the pose
         // the integrator pushes its forces against.
-        let updates: Vec<(EntityId, ShipState, ShipState, HullSeed)> = ships
+        let mut updates: Vec<(EntityId, ShipState, ShipState, HullSeed)> = ships
             .par_iter()
             .map(|(id, ship)| {
                 let prev = ship.get_state();
                 let mut ship_state = prev.clone();
                 ship.update(FIXED_DT, &mut ship_state);
-                let seed = HullSeed::from_state(&ship_state);
-                (*id, prev, ship_state, seed)
+                // Stage III / 6.2: the load is taken from the tick copy the
+                // pumping/flooding pass just wrote, not from a stale snapshot.
+                let seed = HullSeed::from_state(&ship_state, ship.flooding_load_from(&ship_state));
+                (id, prev, ship_state, seed)
             })
             .collect();
+        // Stage II: rayon's indexed collect preserves input order, and the
+        // component table is already sorted. Sort explicitly anyway: the
+        // serial merge must not inherit a new ordering if the table changes.
+        updates.sort_unstable_by_key(|(id, _, _, _)| id.0);
+
+        // Stage III / 6.4: weather is a multiplier on the machinery the crew
+        // already has, applied AFTER the deterministic collect so no rayon
+        // closure closes over match state. `None` ships the replay behaviour
+        // verbatim; calm weather is the same factor of one.
+        if let Some(weather) = self.weather {
+            let (propulsion, steering) = weather.mobility_multipliers();
+            for (_, _, _, seed) in &mut updates {
+                seed.propulsion *= propulsion;
+                seed.steering *= steering;
+            }
+        }
 
         drop(ships);
 
@@ -797,41 +980,57 @@ impl TickSystem {
             .iter()
             .map(|(id, _, _, seed)| (*id, *seed))
             .collect();
+        // Stage III / 6.3: one clock for the whole tick. Reading it outside
+        // the rayon closure keeps every hull on the same wave even if its
+        // integrator was created on an earlier tick.
+        let ocean = self.effective_ocean();
+        let sim_time = GameTime::from_tick(self.current_tick).time;
         let mut physics = self.ship_physics.write();
         let motions: Vec<(EntityId, ShipPhysicsState)> = physics
             .par_iter_mut()
             .filter_map(|(id, p)| {
-                let seed = *seeds.get(id)?;
+                let seed = *seeds.get(&id)?;
                 p.set_pose(
                     seed.position,
                     seed.rotation,
                     seed.velocity,
                     seed.angular_velocity,
                 );
+                p.set_mobility(seed.propulsion, seed.steering);
+                p.set_flooding_load(seed.flooding_mass, seed.flooding_com);
+                if let Some(spec) = &ocean {
+                    p.set_ocean(spec.clone());
+                    p.set_ocean_time(sim_time);
+                } else {
+                    p.clear_ocean();
+                }
                 p.update(FIXED_DT, seed.throttle, seed.rudder);
-                Some((*id, p.get_state()))
+                Some((id, p.get_state()))
             })
             .collect();
         drop(physics);
         let motions: HashMap<EntityId, ShipPhysicsState> = motions.into_iter().collect();
 
         // Phase 3 (the ships write guard only): the serial merge verbatim.
-        let mut ships = self.ships.write();
-        let mut sunk_ids: Vec<EntityId> = Vec::new();
+        let ships = self.ships.write();
+        // Stage II: deferred removals are an explicit command buffer. They are
+        // applied only after this guard is down, because `retire_ship` also
+        // owns physics, shells and outstanding damage.
+        let mut retire_commands: CommandBuffer<EntityId> = CommandBuffer::default();
         for (id, prev, mut state, _seed) in updates {
             // Bug №57: a ship that finished sinking leaves the simulation —
             // the old code kept it around forever with an empty sink-timer
             // body.
             if state.has_sunk {
-                ships.remove(&id);
-                sunk_ids.push(id);
+                // Stage II: only RECORD the death here, in submission order.
+                retire_commands.push(id);
                 result.events.push(GameEvent::ShipSunk {
                     ship: id,
                     position: state.transform.position,
                 });
                 continue;
             }
-            if let Some(ship) = ships.get(&id) {
+            if let Some(ship) = ships.get(id) {
                 // Bug №743: the integrator's pose is the hull's truth; the
                 // ship record takes it as one merged write so no mid-tick
                 // reader can see the two halves disagree.
@@ -869,11 +1068,66 @@ impl TickSystem {
             }
         }
         drop(ships);
-        if !sunk_ids.is_empty() {
-            let mut physics = self.ship_physics.write();
-            for id in sunk_ids {
-                physics.remove(&id);
-            }
+        for id in retire_commands.drain() {
+            self.retire_ship(id);
+        }
+    }
+
+    /// Stage II: one removal path for a hull and everything that depends on
+    /// it.
+    ///
+    /// Sinking used to drop the ship record and its physics entry by hand while
+    /// leaving shells the dead ship had fired in flight and damage those shells
+    /// had already queued. That is a zombie: the owner is gone but its shots
+    /// keep hitting the world for another 12 seconds. Every store is touched
+    /// here, under short locks in the documented order, so a manual removal
+    /// cannot forget one of them again.
+    pub fn retire_ship(&self, entity_id: EntityId) {
+        // Stage II / 5.2: the registry is the authority on whether this handle
+        // still names an entity. A stale generation must not remove the rows a
+        // newer ship at the same slot now owns.
+        if !self.registry.write().despawn(entity_id) {
+            return;
+        }
+        let removed_ship = self.ships.write().remove(entity_id).is_some();
+        self.ship_physics.write().remove(entity_id);
+
+        // Ordered identities: despawning feeds the registry's LIFO free list,
+        // so a hash-order walk would make future `spawn()` indices depend on the
+        // process's random hash seed. The set still answers membership for the
+        // pending-damage filter below.
+        let mut removed_projectiles = std::collections::BTreeSet::new();
+        {
+            let mut projectiles = self.projectiles.write();
+            projectiles.retain(|id, projectile| {
+                if projectile.owner == entity_id {
+                    removed_projectiles.insert(id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // Outside the projectile guard: the registry is taken before the
+        // dependent tables are filtered, never while one is held. Ascending id
+        // order is part of the replay contract.
+        for id in &removed_projectiles {
+            self.registry.write().despawn(*id);
+        }
+
+        if removed_ship || !removed_projectiles.is_empty() {
+            let mut pending = self.pending_damage.write();
+            pending.retain(|hit| {
+                if hit.target == entity_id {
+                    return false;
+                }
+                match hit.source {
+                    DamageSource::Projectile(projectile) => {
+                        !removed_projectiles.contains(&projectile)
+                    }
+                    DamageSource::Ram(rammer) => rammer != entity_id,
+                }
+            });
         }
     }
 
@@ -885,7 +1139,12 @@ impl TickSystem {
         // entity id — and then read it back with `get`. One allocation per ship
         // per tick to look up what a map lookup answers directly. The station
         // loop below was already doing the direct lookup; this is the same thing.
-        for (cid, c) in &next.compartment_states {
+        // Stage II: HashMap iteration is randomized per process. A replay of
+        // the same tick could otherwise publish the same events in a different
+        // order, which is a different result sequence for determinism tests.
+        let mut compartments: Vec<_> = next.compartment_states.iter().collect();
+        compartments.sort_unstable_by_key(|(cid, _)| **cid);
+        for (cid, c) in compartments {
             let was_flooded = prev
                 .compartment_states
                 .get(cid)
@@ -898,7 +1157,9 @@ impl TickSystem {
                 });
             }
         }
-        for (sid, s) in &next.station_states {
+        let mut stations: Vec<_> = next.station_states.iter().collect();
+        stations.sort_unstable_by_key(|(sid, _)| **sid);
+        for (sid, s) in stations {
             let prev_occ = prev.station_states.get(sid).and_then(|x| x.occupant);
             match (prev_occ, s.occupant) {
                 (None, Some(p)) => out.push(GameEvent::StationOccupied {
@@ -918,15 +1179,21 @@ impl TickSystem {
         let ballistics = &self.ballistics;
         let mut projectiles = self.projectiles.write();
         let dt = FIXED_DT;
+        // Stage II / 5.2: a component row and its identity die together. The
+        // registry is updated after this guard is dropped, never inside the
+        // closure: a table guard and the registry are never held together.
+        let mut expired = Vec::new();
 
-        projectiles.retain_mut(|proj| {
+        projectiles.retain_mut_ordered(|id, proj| {
             // Non-finite or non-positive lifetime config: expire immediately
             // instead of living forever (NaN comparisons are always false).
             if !proj.max_lifetime.is_finite() || proj.max_lifetime <= 0.0 {
+                expired.push(id);
                 return false;
             }
             proj.lifetime += dt;
             if proj.lifetime >= proj.max_lifetime {
+                expired.push(id);
                 return false;
             }
 
@@ -947,10 +1214,12 @@ impl TickSystem {
             // entered already at rest with nothing left to add, that has no
             // reason to exist.
             if proj.velocity.length() < crate::ballistics::RESTING_SPEED {
+                expired.push(id);
                 return false;
             }
 
             proj.prev_position = proj.position;
+            proj.prev_position_exact = proj.position_exact;
             let (new_pos, new_vel) = match ballistics.get_config(proj.projectile_type) {
                 Some(config) => {
                     // Strictly below the surface: buoyancy + water drag.
@@ -966,20 +1235,27 @@ impl TickSystem {
                     let step = if proj.position.y < 0.0 {
                         ballistics.simulate_underwater(proj.position, proj.velocity, config, dt)
                     } else if let Some(entry) =
-                        ballistics.check_water_entry(proj.position, proj.velocity, 0.0)
+                        ballistics.check_water_entry(proj.position, proj.velocity, 0.0, dt)
                     {
-                        let remaining = (dt - entry.time_to_entry * dt).max(0.0);
-                        ballistics.simulate_underwater(
-                            entry.entry_position,
-                            entry.entry_velocity,
+                        // Stage II: one tick, two media. Fly the air portion
+                        // for the real number of seconds it takes to reach the
+                        // surface, then hand that state to the water integrator
+                        // for what is left. `time_to_entry` is seconds already;
+                        // multiplying it by `dt` again was the unit bug.
+                        let (air_pos, air_vel) = ballistics.integrate_step(
+                            proj.position,
+                            proj.velocity,
                             config,
-                            remaining,
-                        )
+                            entry.time_to_entry,
+                        );
+                        let remaining = (dt - entry.time_to_entry).max(0.0);
+                        ballistics.simulate_underwater(air_pos, air_vel, config, remaining)
                     } else {
                         ballistics.integrate_step(proj.position, proj.velocity, config, dt)
                     };
                     proj.distance_traveled += (step.0 - proj.position).length();
                     if config.max_range > 0.0 && proj.distance_traveled >= config.max_range {
+                        expired.push(id);
                         return false;
                     }
                     step
@@ -993,7 +1269,10 @@ impl TickSystem {
                 }
             };
             proj.velocity = new_vel;
-            proj.position = new_pos;
+            // Stage II: the step is f32 (the integrators are), but the running
+            // position is f64. Publish through the one conversion point so the
+            // f32 view can never become a second accumulator.
+            proj.accumulate_step(new_pos - proj.position);
 
             result.projectile_updates.push(ProjectileUpdate {
                 entity_id: proj.entity_id,
@@ -1004,16 +1283,25 @@ impl TickSystem {
 
             true
         });
+        drop(projectiles);
+
+        if !expired.is_empty() {
+            let mut registry = self.registry.write();
+            for id in expired {
+                registry.despawn(id);
+            }
+        }
     }
 
     fn check_collisions(&self, result: &mut TickResult) {
-        // Guards, not copies (Bug №611): this pass only READS the projectiles and
-        // the world, and it used to `clone()` both of them every tick — the whole
-        // projectile list, and the whole map with every obstacle in it — purely to
-        // drop them at the end of the function. The locks are released before the
-        // results are published, so nothing is held across the write.
+        // Guards, not copies (Bug №611): this pass reads the projectiles and the
+        // world and publishes the collision buffer; it used to `clone()` both
+        // inputs every tick — the whole projectile list, and the whole map with
+        // every obstacle in it — purely to drop them at the end of the function.
+        // The locks are released before the results are published, so nothing is
+        // held across the write.
         let projectiles = self.projectiles.read();
-        let ships: Vec<Arc<Ship>> = self.ships.read().values().cloned().collect();
+        let ships: Vec<Arc<Ship>> = self.ordered_ships();
         let world = self.world.read();
         // Bug №731: one grid lookup for the whole pass, not per projectile.
         let map = world.as_ref().map(|slot| &slot.map);
@@ -1021,15 +1309,53 @@ impl TickSystem {
 
         let mut collisions = Vec::new();
 
-        for proj in projectiles.iter() {
-            // Obstacles first. A shell that reaches a rock before a ship behind it
-            // should hit the rock, and testing the world before the fleet is what
-            // makes that hold without comparing depths afterwards.
-            let obstacle_hit = map
+        // Stage II / 5.3: the collision stream is published, so the shell walk
+        // must use the ordered component view. Physical insertion order changed
+        // with spawn history and made the same replay report hits in a
+        // different order.
+        for (_, proj) in projectiles.iter_ordered() {
+            // Stage II: the world and the fleet are candidates in ONE race.
+            // Testing the map first (or taking the first hull in hash order)
+            // lets a rock BEHIND a ship swallow a shell that struck the hull,
+            // and makes the answer depend on iteration order. Distance along
+            // this tick's swept segment is the only physical rule; the small
+            // integer is a deterministic tie-breaker (world before hull, hulls
+            // in entity-id order) so identical states cannot publish different
+            // collisions.
+            let mut best: Option<(f32, u32, CollisionEvent)> = None;
+            let consider =
+                |distance: f32,
+                 order: u32,
+                 event: CollisionEvent,
+                 best: &mut Option<(f32, u32, CollisionEvent)>| {
+                    let better = match best.as_ref() {
+                        None => true,
+                        Some((current, current_order, _)) => match distance.total_cmp(current) {
+                            std::cmp::Ordering::Less => true,
+                            std::cmp::Ordering::Equal => order < *current_order,
+                            std::cmp::Ordering::Greater => false,
+                        },
+                    };
+                    if better {
+                        *best = Some((distance, order, event));
+                    }
+                };
+
+            let swept_length = proj.position - proj.prev_position;
+            let distance_along = |point: Vec3f| -> f32 {
+                let offset = point - proj.prev_position;
+                if swept_length.length_squared() > 0.0 {
+                    offset.dot(swept_length) / swept_length.length_squared()
+                } else {
+                    offset.length_squared()
+                }
+            };
+
+            if let Some((target, kind, position, penetration)) = map
                 .as_ref()
-                .and_then(|m| m.swept_obstacle(proj.prev_position, proj.position, broadphase));
-            if let Some((target, kind, position, penetration)) = obstacle_hit {
-                collisions.push(CollisionEvent {
+                .and_then(|m| m.swept_obstacle(proj.prev_position, proj.position, broadphase))
+            {
+                let event = CollisionEvent {
                     tick: self.current_tick,
                     projectile: proj.entity_id,
                     target,
@@ -1038,40 +1364,42 @@ impl TickSystem {
                     normal: Self::box_impact_normal(proj.prev_position, position),
                     velocity: proj.velocity,
                     penetration,
-                });
-                // The shell is spent either way; `collect_damage` despawns every
-                // projectile that reported a collision.
-                continue;
+                };
+                consider(distance_along(position), 0, event, &mut best);
             }
 
-            for ship in ships.iter() {
+            for (index, ship) in ships.iter().enumerate() {
                 if ship.entity_id() == proj.owner {
                     continue;
                 }
 
                 let bounds = ship.bounds();
-                if segment_intersects_bounds(proj.prev_position, proj.position, &bounds) {
-                    // Where the shell struck, not where the tick ended. The hull
-                    // box a shell can hit is far larger than the compartments
-                    // inside it, so the end of the segment sits outside every
-                    // damage falloff radius and the hit would deal nothing.
-                    let impact = segment_entry_point(proj.prev_position, proj.position, &bounds)
-                        .unwrap_or(proj.position);
-                    let normal = Self::calculate_impact_normal(ship, impact);
-                    collisions.push(CollisionEvent {
-                        tick: self.current_tick,
-                        projectile: proj.entity_id,
-                        target: ship.entity_id(),
-                        target_kind: CollisionTarget::Ship,
-                        position: impact,
-                        normal,
-                        velocity: proj.velocity,
-                        penetration: 1.0,
-                    });
-                    // One hit per projectile per tick is enough; the shell is
-                    // despawned in collect_damage below.
-                    break;
+                if !segment_intersects_bounds(proj.prev_position, proj.position, &bounds) {
+                    continue;
                 }
+                // Where the shell struck, not where the tick ended. The hull
+                // box a shell can hit is far larger than the compartments
+                // inside it, so the end of the segment sits outside every
+                // damage falloff radius and the hit would deal nothing.
+                let impact = segment_entry_point(proj.prev_position, proj.position, &bounds)
+                    .unwrap_or(proj.position);
+                let event = CollisionEvent {
+                    tick: self.current_tick,
+                    projectile: proj.entity_id,
+                    target: ship.entity_id(),
+                    target_kind: CollisionTarget::Ship,
+                    position: impact,
+                    normal: Self::calculate_impact_normal(ship, impact),
+                    velocity: proj.velocity,
+                    penetration: 1.0,
+                };
+                consider(distance_along(impact), index as u32 + 1, event, &mut best);
+            }
+
+            // One hit per projectile per tick: the shell is despawned in
+            // `collect_damage` below (unless it was priced as a ricochet).
+            if let Some((_, _, event)) = best {
+                collisions.push(event);
             }
         }
 
@@ -1163,7 +1491,8 @@ impl TickSystem {
         for collision in collisions.iter() {
             let Some(proj) = projectiles
                 .iter()
-                .find(|p| p.entity_id == collision.projectile)
+                .find(|(_, p)| p.entity_id == collision.projectile)
+                .map(|(_, p)| p)
             else {
                 continue;
             };
@@ -1178,7 +1507,7 @@ impl TickSystem {
                     // registered config, or a target whose ship object is gone,
                     // keeps the raw legacy number.
                     let armor = ships
-                        .get(&collision.target)
+                        .get(collision.target)
                         .map(|s| s.config().armor_thickness);
                     let (damage, ricochet_bounce) =
                         match (self.ballistics.get_config(proj.projectile_type), armor) {
@@ -1284,14 +1613,15 @@ impl TickSystem {
         let has_splash = collisions.iter().any(|c| {
             projectiles
                 .iter()
-                .any(|p| p.entity_id == c.projectile && p.explosion_radius.is_finite())
+                .any(|(_, p)| p.entity_id == c.projectile && p.explosion_radius.is_finite())
         });
         if has_splash {
-            let ships: Vec<Arc<Ship>> = self.ships.read().values().cloned().collect();
+            let ships: Vec<Arc<Ship>> = self.ordered_ships();
             for collision in collisions.iter() {
                 let Some(proj) = projectiles
                     .iter()
-                    .find(|p| p.entity_id == collision.projectile)
+                    .find(|(_, p)| p.entity_id == collision.projectile)
+                    .map(|(_, p)| p)
                 else {
                     continue;
                 };
@@ -1371,7 +1701,14 @@ impl TickSystem {
         if !spent.is_empty() {
             self.projectiles
                 .write()
-                .retain(|p| !spent.contains(&p.entity_id));
+                .retain(|_, p| !spent.contains(&p.entity_id));
+            // The shells are gone: their identities must be too. The projectile
+            // guard is already dropped, so the registry and the table are never
+            // held at the same time.
+            let mut registry = self.registry.write();
+            for id in &spent {
+                registry.despawn(*id);
+            }
         }
 
         if pending.is_empty() {
@@ -1389,10 +1726,14 @@ impl TickSystem {
             return;
         }
 
-        let mut bounces: Vec<(EntityId, RicochetBounce)> = Vec::new();
+        // Stage II: ricochets are collected while the ships guard is held and
+        // applied only after it is dropped — projectiles may not be written
+        // while ships are held (Bug №611's lock order).
+        let mut bounce_commands: CommandBuffer<(EntityId, RicochetBounce)> =
+            CommandBuffer::default();
         let ships = self.ships.write();
         for hit in pending {
-            if let Some(ship) = ships.get(&hit.target) {
+            if let Some(ship) = ships.get(hit.target) {
                 // Bug №607: the blast reports every compartment it reached, so
                 // an explosive hit can light the one that took the most. The
                 // point-in-box `hit_compartment` below cannot serve this — a
@@ -1468,7 +1809,7 @@ impl TickSystem {
             // may not be written while `ships` is held (Bug №611's rule).
             if let Some(bounce) = hit.ricochet_bounce {
                 if let DamageSource::Projectile(id) = hit.source {
-                    bounces.push((id, bounce));
+                    bounce_commands.push((id, bounce));
                 }
             }
         }
@@ -1478,10 +1819,15 @@ impl TickSystem {
         // eject point with the reflected velocity. `prev_position` follows so
         // the next tick's hit test sweeps out of the hull, not from inside it,
         // and the bounce count is bumped against the config's ceiling.
-        if !bounces.is_empty() {
+        if !bounce_commands.is_empty() {
             let mut projectiles = self.projectiles.write();
-            for (entity_id, bounce) in bounces {
-                if let Some(proj) = projectiles.iter_mut().find(|p| p.entity_id == entity_id) {
+            for (entity_id, bounce) in bounce_commands.drain() {
+                if let Some(proj) = projectiles.get_mut(entity_id) {
+                    // A bounce is an external position correction: re-ingest
+                    // the f32 eject point as the new f64 authority, then keep
+                    // accumulating from there.
+                    proj.position_exact = WorldPosition::from_vec3(bounce.position);
+                    proj.prev_position_exact = proj.position_exact;
                     proj.position = bounce.position;
                     proj.prev_position = bounce.position;
                     proj.velocity = bounce.velocity;
@@ -1492,23 +1838,37 @@ impl TickSystem {
     }
 
     pub fn add_ship(&self, ship: Ship) {
+        // Stage II / 5.2: registering the identity comes before installing any
+        // component row. A ship that cannot be adopted (a stale generated id)
+        // must not overwrite the rows of the entity currently at that slot.
+        let id = ship.entity_id();
+        {
+            let mut registry = self.registry.write();
+            if !registry.adopt(id) {
+                return;
+            }
+            registry.add_component(id, ComponentMask::HULL.union(ComponentMask::PHYSICS));
+        }
         // Bug №743: the integrator is born with its ship, configured from the
         // ship class the loader built it from.
-        let physics = ShipPhysics::new(ShipPhysicsConfig::from_ship_config(ship.config()));
-        self.ship_physics.write().insert(ship.entity_id(), physics);
-        self.ships.write().insert(ship.entity_id(), Arc::new(ship));
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::from_ship_config(ship.config()));
+        if let Some(spec) = &self.ocean {
+            physics.set_ocean(spec.clone());
+        }
+        physics.set_ocean_time(GameTime::from_tick(self.current_tick).time);
+        self.ship_physics.write().insert(id, physics);
+        self.ships.write().insert(id, Arc::new(ship));
     }
 
     // Bug №876: no server_src caller today; kept per the dead-is-not-removed
-    // policy (see also №605).
+    // policy (see also №605). Now an alias, not a second removal policy.
     #[allow(dead_code)]
     pub fn remove_ship(&self, entity_id: EntityId) {
-        self.ships.write().remove(&entity_id);
-        self.ship_physics.write().remove(&entity_id);
+        self.retire_ship(entity_id);
     }
 
     pub fn get_ship(&self, entity_id: EntityId) -> Option<Arc<Ship>> {
-        self.ships.read().get(&entity_id).cloned()
+        self.ships.read().get(entity_id).cloned()
     }
 
     /// Bug №701: a ship the server could still bind respawned crew to.
@@ -1529,7 +1889,12 @@ impl TickSystem {
     }
 
     /// Spawns a projectile, or reports why it was refused.
-    pub fn fire_projectile(&self, projectile: Projectile) -> Result<(), ProjectileRejected> {
+    pub fn fire_projectile(&self, mut projectile: Projectile) -> Result<(), ProjectileRejected> {
+        // Stage II: the spawn is the ONLY ingestion point. Whatever a caller
+        // put in the f64 fields is discarded in favour of the published f32
+        // pose, so there is one documented boundary from data into authority.
+        projectile.position_exact = WorldPosition::from_vec3(projectile.position);
+        projectile.prev_position_exact = WorldPosition::from_vec3(projectile.prev_position);
         // Unbounded spawn is a DoS/OOM (256 clients x 30Hz x 12s), so the count is
         // capped. Reject non-finite ballistics too: they would create immortal shells.
         if !projectile.position.is_finite()
@@ -1541,16 +1906,35 @@ impl TickSystem {
             return Err(ProjectileRejected::NonFiniteBallistics);
         }
         const MAX_PROJECTILES: usize = 8192;
+        // Stage II / 5.2: identity registration is the first gate. A generated
+        // id becomes non-live on despawn, so a delayed shot from a dead ship
+        // cannot reuse a live shell's row. Snapshot liveness first: if this id
+        // belongs to a shell already in flight, an unrelated capacity refusal
+        // must not retire that shell's identity.
+        let id_was_live = self.registry.read().is_alive(projectile.entity_id);
+        {
+            let mut registry = self.registry.write();
+            if !registry.adopt(projectile.entity_id) {
+                self.dropped_projectiles.fetch_add(1, Ordering::Relaxed);
+                return Err(ProjectileRejected::StaleIdentity);
+            }
+            registry.add_component(projectile.entity_id, ComponentMask::PROJECTILE);
+        }
         let mut guard = self.projectiles.write();
         if guard.len() >= MAX_PROJECTILES {
             drop(guard);
+            // Only release an identity this shot actually created. A reused id
+            // was already live and belongs to the shell still in the table.
+            if !id_was_live {
+                self.registry.write().despawn(projectile.entity_id);
+            }
             // Bug №196: this counter is what the old comment claimed existed. It is
             // now real, so a rejection is observable in a log or a stat instead of
             // looking like a successful shot.
             self.dropped_projectiles.fetch_add(1, Ordering::Relaxed);
             return Err(ProjectileRejected::AtCapacity);
         }
-        guard.push(projectile);
+        guard.insert(projectile.entity_id, projectile);
         Ok(())
     }
 
@@ -1572,7 +1956,11 @@ impl TickSystem {
     }
 
     pub fn get_active_projectiles(&self) -> Vec<Projectile> {
-        self.projectiles.read().clone()
+        self.projectiles
+            .read()
+            .iter_ordered()
+            .map(|(_, projectile)| projectile.clone())
+            .collect()
     }
 
     pub fn get_collisions_since(&self, since_tick: Tick) -> Vec<CollisionEvent> {
@@ -1817,6 +2205,8 @@ mod tests {
             projectile_type: ProjectileType::Cannonball,
             position: Vec3f::ZERO,
             prev_position: Vec3f::ZERO,
+            position_exact: WorldPosition::ZERO,
+            prev_position_exact: WorldPosition::ZERO,
             velocity: Vec3f::new(400.0, 0.0, 0.0),
             spawn_tick: Tick(0),
             lifetime: 0.0,
@@ -1860,6 +2250,92 @@ mod tests {
         assert_eq!(sim.dropped_projectiles(), 0);
     }
 
+    /// Stage II / 5.2: a generated id names an entity only while its registry
+    /// slot is alive. A delayed shot carrying a dead generation must be refused
+    /// instead of overwriting whatever now occupies that slot.
+    #[test]
+    fn a_stale_generated_projectile_id_is_refused() {
+        let sim = TickSystem::new();
+        let mut registry = EntityRegistry::new();
+        let stale = registry.spawn();
+        assert!(registry.despawn(stale));
+
+        let shot = Projectile {
+            entity_id: stale,
+            ..shell(999)
+        };
+        assert_eq!(
+            sim.fire_projectile(shot),
+            Err(ProjectileRejected::StaleIdentity)
+        );
+        assert!(sim.get_active_projectiles().is_empty());
+        assert_eq!(sim.dropped_projectiles(), 1);
+    }
+
+    /// Stage II / 5.2: a stale generated handle that collides with a live raw
+    /// id in the low bits must not remove the live ship's component rows.
+    #[test]
+    fn a_stale_ship_handle_cannot_retire_a_live_ship() {
+        let sim = TickSystem::new();
+        let live = EntityId::new(9);
+        sim.add_ship(rfs_ship::ship::Ship::new(
+            rfs_ship::ship::ShipConfig::default(),
+            live,
+            std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+        ));
+        sim.fire_projectile(Projectile {
+            entity_id: EntityId::new(600),
+            owner: live,
+            ..shell(600)
+        })
+        .expect("the owned shell was accepted");
+
+        let stale = EntityId::from_parts(live.index(), 1);
+        assert_ne!(stale, live, "the stale handle lost its generation");
+        sim.retire_ship(stale);
+
+        assert!(
+            sim.get_ship(live).is_some(),
+            "the stale handle killed the hull"
+        );
+        assert!(
+            sim.ship_physics.read().get(live).is_some(),
+            "the stale handle killed its physics"
+        );
+        assert_eq!(
+            sim.get_active_projectiles().len(),
+            1,
+            "a live shell was lost"
+        );
+    }
+
+    /// Stage II / 5.2: the registry must not outlive the component row. Without
+    /// this, every expired shell leaves an adopted id behind forever and the
+    /// registry grows without bound across a long session.
+    #[test]
+    fn an_expired_shell_releases_its_identity() {
+        let mut sim = TickSystem::new();
+        let id = EntityId::new(4242);
+        sim.fire_projectile(Projectile {
+            entity_id: id,
+            max_lifetime: FIXED_DT * 0.5,
+            ..shell(4242)
+        })
+        .expect("the shell was accepted");
+        assert!(sim.registry.read().is_alive(id));
+
+        let result = sim.tick();
+        assert!(
+            result.projectile_updates.is_empty(),
+            "the shell should have expired on this tick"
+        );
+        assert!(sim.get_active_projectiles().is_empty());
+        assert!(
+            !sim.registry.read().is_alive(id),
+            "the identity outlived its shell"
+        );
+    }
+
     /// The DoS cap has to actually refuse, and refuse with the reason that
     /// distinguishes it from a bad-geometry refusal.
     #[test]
@@ -1880,27 +2356,51 @@ mod tests {
             "the cap did not refuse the shell past its limit"
         );
         assert_eq!(sim.dropped_projectiles(), 1);
+        assert!(
+            !sim.registry.read().is_alive(EntityId::new(99999)),
+            "a capacity refusal left a live identity behind"
+        );
         assert_eq!(
             sim.get_active_projectiles().len(),
             MAX,
             "a refused shell was stored anyway"
         );
+
+        // A refusal carrying the id of a shell already in flight must not
+        // retire that shell's identity, or the live row would become stale.
+        assert_eq!(
+            sim.fire_projectile(shell(1)),
+            Err(ProjectileRejected::AtCapacity)
+        );
+        assert!(
+            sim.registry.read().is_alive(EntityId::new(1)),
+            "a capacity refusal retired a live shell's identity"
+        );
+        assert!(
+            sim.get_active_projectiles()
+                .iter()
+                .any(|p| p.entity_id == EntityId::new(1)),
+            "the live shell disappeared from the table"
+        );
+        assert_eq!(sim.dropped_projectiles(), 2);
     }
 
-    /// Both reasons must be distinguishable, since the caller reports one of
-    /// them to the player.
+    /// Every reason must be distinguishable, since the caller reports one of
+    /// them to the player. Stage II / 5.2 adds the stale-identity case.
     #[test]
-    fn the_two_rejections_are_distinguishable() {
-        assert_ne!(
+    fn the_rejection_reasons_are_distinguishable() {
+        let reasons = [
             ProjectileRejected::NonFiniteBallistics,
-            ProjectileRejected::AtCapacity
-        );
-        assert!(!ProjectileRejected::AtCapacity.as_str().is_empty());
-        assert!(!ProjectileRejected::NonFiniteBallistics.as_str().is_empty());
-        assert_ne!(
-            ProjectileRejected::AtCapacity.as_str(),
-            ProjectileRejected::NonFiniteBallistics.as_str()
-        );
+            ProjectileRejected::AtCapacity,
+            ProjectileRejected::StaleIdentity,
+        ];
+        for (index, reason) in reasons.iter().enumerate() {
+            assert!(!reason.as_str().is_empty(), "a reason has no player text");
+            for other in reasons.iter().skip(index + 1) {
+                assert_ne!(reason, other);
+                assert_ne!(reason.as_str(), other.as_str());
+            }
+        }
     }
 
     /// Each non-finite field is rejected on its own, so a NaN cannot sneak in
@@ -2550,6 +3050,126 @@ mod tests {
         );
     }
 
+    /// Stage III / 6.1: a station that is dead in `ShipState` must reach the
+    /// motion integrator through the tick's hull seed. The component tests
+    /// prove both ends; this one proves the pipe between them.
+    #[test]
+    fn a_destroyed_engine_reaches_the_hull_integrator() {
+        let ship_config = || rfs_ship::ship::ShipConfig {
+            max_health: 10000.0,
+            stations: vec![rfs_core::entity::StationTemplate {
+                name: "engine".to_string(),
+                station_type: rfs_core::packet::StationType::Engine,
+                compartment_name: "engine_room".to_string(),
+                local_transform: Transform::IDENTITY,
+                max_health: 500.0,
+                max_ammo: 0,
+                default_ammo_type: 0,
+                cooldown: 1.0,
+                yaw_range: (-90.0, 90.0),
+                pitch_range: (-30.0, 30.0),
+            }],
+            ..Default::default()
+        };
+
+        let run = |destroy_engine: bool| {
+            let mut sim = TickSystem::new();
+            let ship = rfs_ship::ship::Ship::new(
+                ship_config(),
+                EntityId::new(1),
+                std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+            );
+            if destroy_engine {
+                let mut state = ship.get_state();
+                for station in state.station_states.values_mut() {
+                    station.health = 0.0;
+                    station.is_operational = false;
+                }
+                ship.apply_state(state);
+            }
+            ship.set_throttle(1.0);
+            sim.add_ship(ship);
+            for _ in 0..60 {
+                sim.tick();
+            }
+            sim.get_ship(EntityId::new(1))
+                .expect("ship registered")
+                .get_state()
+                .speed
+        };
+
+        let intact = run(false);
+        let damaged = run(true);
+        assert!(intact > 1.0, "the intact ship never built way: {intact}");
+        assert!(
+            damaged < intact * 0.75,
+            "the dead engine still made full speed: {damaged} vs {intact}"
+        );
+    }
+
+    /// Stage III / 6.2: the component test proves the physics can use a water
+    /// load; this one proves the live tick actually delivers it. A full hold
+    /// must sink the hull deeper through the same path a real breach takes —
+    /// `Ship::update` -> hull seed -> `ShipPhysics`.
+    #[test]
+    fn a_flooded_hold_reaches_the_hull_integrator() {
+        let ship_config = || rfs_ship::ship::ShipConfig {
+            max_health: 10000.0,
+            compartments: vec![rfs_core::entity::CompartmentTemplate {
+                name: "hold".to_string(),
+                local_bounds: rfs_core::math::Bounds::new(
+                    Vec3f::new(-10.0, -4.0, -20.0),
+                    Vec3f::new(10.0, 0.0, 20.0),
+                ),
+                max_water_level: 200.0,
+                pump_capacity: 0.0,
+                connected_compartments: Vec::new(),
+                bulkheads: Vec::new(),
+                stations: Vec::new(),
+            }],
+            ..Default::default()
+        };
+
+        let settle_height = |flood: bool| {
+            let mut sim = TickSystem::new();
+            let ship = rfs_ship::ship::Ship::new(
+                ship_config(),
+                EntityId::new(1),
+                std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+            );
+            if flood {
+                let mut state = ship.get_state();
+                for compartment in state.compartment_states.values_mut() {
+                    compartment.water_level = 200.0;
+                }
+                ship.apply_state(state);
+            }
+            sim.add_ship(ship);
+            for _ in 0..600 {
+                sim.tick();
+            }
+            let mut summed = 0.0;
+            for _ in 0..120 {
+                sim.tick();
+                summed += sim
+                    .get_ship(EntityId::new(1))
+                    .expect("ship registered")
+                    .get_state()
+                    .transform
+                    .position
+                    .y;
+            }
+            summed / 120.0
+        };
+
+        let dry = settle_height(false);
+        let flooded = settle_height(true);
+        assert!(
+            flooded < dry - 0.5,
+            "a full hold did not sink the hull on the live tick: {flooded} vs {dry}"
+        );
+    }
+
     /// Bug №743: steering is a real rotation about +Y now, projected back into
     /// `heading` by `yaw_heading`. The rudder needs flow to bite (speed above
     /// 1 m/s), so the run starts throttled; and the two helm positions must
@@ -2705,6 +3325,88 @@ mod tests {
             result.collisions.is_empty(),
             "an empty world still produced {:?} collisions",
             result.collisions
+        );
+    }
+
+    /// Stage II: the map and the fleet are candidates in one race. The old
+    /// collision pass asked the world first and stopped there, so a rock just
+    /// BEHIND the hull swallowed a shell that had already struck the hull. The
+    /// rock starts 1 m past this hull's bow (no contact-pass overlap) and the
+    /// shell starts inside the hull, so both candidates are on this tick's
+    /// swept segment and only their distance decides the winner.
+    #[test]
+    fn the_nearer_hull_beats_a_rock_further_along_the_same_segment() {
+        let mut sim = TickSystem::new();
+        let mut world = test_world();
+        world.obstacles[0].bounds = rfs_core::math::Bounds::new(
+            Vec3f::new(51.0, -10.0, -10.0),
+            Vec3f::new(70.0, 10.0, 10.0),
+        );
+        sim.set_world(world).expect("the test world is not valid");
+        sim.add_ship(rfs_ship::ship::Ship::new(
+            rfs_ship::ship::ShipConfig::default(),
+            EntityId::new(42),
+            std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+        ));
+        sim.fire_projectile(Projectile {
+            position: Vec3f::new(49.0, 0.0, 0.0),
+            prev_position: Vec3f::new(49.0, 0.0, 0.0),
+            velocity: Vec3f::new(400.0, 0.0, 0.0),
+            owner: EntityId::new(999),
+            ..shell(503)
+        })
+        .expect("the shell was accepted");
+
+        let result = sim.tick();
+
+        assert_eq!(
+            result.collisions.len(),
+            1,
+            "expected one nearest hit, got {:?}",
+            result.collisions
+        );
+        assert_eq!(
+            result.collisions[0].target,
+            EntityId::new(42),
+            "the rock behind the hull swallowed the hit"
+        );
+        assert_eq!(result.collisions[0].target_kind, CollisionTarget::Ship);
+        assert!(
+            result.collisions[0].position.x < 51.0,
+            "the impact was reported beyond the hull at {:?}",
+            result.collisions[0].position
+        );
+    }
+
+    /// Stage II: a crossing near the END of a tick must spend only the small
+    /// remainder underwater. The old seconds/`dt` mix-up handed almost the
+    /// whole tick to water drag and stopped the shell dead at the surface.
+    #[test]
+    fn a_crossing_near_the_end_of_a_tick_keeps_its_airborne_motion() {
+        let mut sim = TickSystem::new();
+        let crossing = FIXED_DT * 0.99;
+        let vertical_speed = 0.3_f32;
+        sim.fire_projectile(Projectile {
+            position: Vec3f::new(0.0, vertical_speed * crossing, 0.0),
+            prev_position: Vec3f::new(0.0, vertical_speed * crossing, 0.0),
+            velocity: Vec3f::new(20.0, -vertical_speed, 0.0),
+            owner: EntityId::new(999),
+            ..shell(504)
+        })
+        .expect("the shell was accepted");
+
+        sim.tick();
+        let live = sim.get_active_projectiles();
+        assert_eq!(live.len(), 1, "the shell vanished at the waterline");
+        assert!(
+            live[0].position.x > 0.4,
+            "the shell barely left the surface: x = {}",
+            live[0].position.x
+        );
+        assert!(
+            live[0].velocity.length() > 1.0,
+            "water drag was applied for the whole tick: velocity = {:?}",
+            live[0].velocity
         );
     }
 
@@ -3121,6 +3823,639 @@ mod tests {
             sim.get_active_projectiles().is_empty(),
             "a shell stopped by water drag must be retired, not left sinking"
         );
+    }
+    /// Stage II: one removal path owns the hull, its physics entry, every shell
+    /// it fired and every queued hit those shells produced. The old manual
+    /// removal dropped only the first two, leaving zombies in the world and
+    /// damage from a ship that no longer existed.
+    #[test]
+    fn retiring_a_ship_removes_its_shells_and_their_pending_damage() {
+        let sim = TickSystem::new();
+        let dead = EntityId::new(9);
+        let stranger = EntityId::new(999);
+        sim.add_ship(rfs_ship::ship::Ship::new(
+            rfs_ship::ship::ShipConfig::default(),
+            dead,
+            std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+        ));
+        sim.fire_projectile(Projectile {
+            entity_id: EntityId::new(600),
+            owner: dead,
+            ..shell(600)
+        })
+        .expect("the owned shell was accepted");
+        sim.fire_projectile(Projectile {
+            entity_id: EntityId::new(601),
+            owner: stranger,
+            ..shell(601)
+        })
+        .expect("the unrelated shell was accepted");
+
+        let pending = |target, source| PendingDamage {
+            target,
+            source,
+            damage: 10.0,
+            penetration: 5.0,
+            position: Vec3f::ZERO,
+            normal: Vec3f::new(1.0, 0.0, 0.0),
+            incendiary: false,
+            ricochet_bounce: None,
+        };
+        {
+            let mut queue = sim.pending_damage.write();
+            queue.push(pending(dead, DamageSource::Projectile(EntityId::new(600))));
+            queue.push(pending(dead, DamageSource::Ram(dead)));
+            queue.push(pending(
+                EntityId::new(77),
+                DamageSource::Projectile(EntityId::new(600)),
+            ));
+            queue.push(pending(
+                EntityId::new(77),
+                DamageSource::Projectile(EntityId::new(601)),
+            ));
+        }
+
+        sim.retire_ship(dead);
+
+        assert!(sim.get_ship(dead).is_none(), "the hull survived");
+        assert!(
+            sim.ship_physics.read().get(dead).is_none(),
+            "the hull's physics survived"
+        );
+        let mut ids: Vec<u64> = sim
+            .get_active_projectiles()
+            .iter()
+            .map(|projectile| projectile.entity_id.0)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![601], "a shell outlived its owner: {ids:?}");
+        let queue = sim.pending_damage.read();
+        assert_eq!(queue.len(), 1, "stale damage survived: {queue:?}");
+        assert_eq!(
+            queue[0].source,
+            DamageSource::Projectile(EntityId::new(601))
+        );
+    }
+
+    /// The sinking path must call the same utility: setting `has_sunk` is the
+    /// shortest honest way to trigger that exact branch. This catches a future
+    /// "optimisation" that puts the manual two-store removal back.
+    #[test]
+    fn a_sunk_ship_takes_its_live_shells_with_it() {
+        let mut sim = TickSystem::new();
+        let dead = EntityId::new(9);
+        let ship = rfs_ship::ship::Ship::new(
+            rfs_ship::ship::ShipConfig::default(),
+            dead,
+            std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+        );
+        let mut state = ship.get_state();
+        state.has_sunk = true;
+        ship.apply_state(state);
+        sim.add_ship(ship);
+        sim.fire_projectile(Projectile {
+            entity_id: EntityId::new(602),
+            owner: dead,
+            ..shell(602)
+        })
+        .expect("the owned shell was accepted");
+        sim.fire_projectile(Projectile {
+            entity_id: EntityId::new(603),
+            owner: EntityId::new(999),
+            ..shell(603)
+        })
+        .expect("the unrelated shell was accepted");
+
+        let result = sim.tick();
+
+        assert!(
+            result
+                .events
+                .iter()
+                .any(|event| matches!(event, GameEvent::ShipSunk { ship, .. } if *ship == dead)),
+            "the sunk hull was not reported: {:?}",
+            result.events
+        );
+        assert!(sim.get_ship(dead).is_none(), "the wreck was not despawned");
+        let mut ids: Vec<u64> = sim
+            .get_active_projectiles()
+            .iter()
+            .map(|projectile| projectile.entity_id.0)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![603], "the dead ship's shell kept flying: {ids:?}");
+    }
+
+    /// Stage II: publication order is part of the result. Inserting hulls in
+    /// a deliberately non-sorted order must not leak `HashMap` order into what
+    /// every client sees on the wire.
+    #[test]
+    fn ship_updates_are_published_in_entity_id_order() {
+        let mut sim = TickSystem::new();
+        for id in [3, 1, 2] {
+            sim.add_ship(rfs_ship::ship::Ship::new(
+                rfs_ship::ship::ShipConfig::default(),
+                EntityId::new(id),
+                std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+            ));
+        }
+
+        let result = sim.tick();
+        let ids: Vec<u64> = result
+            .ship_updates
+            .iter()
+            .map(|update| update.entity_id.0)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![1, 2, 3],
+            "publication followed hash order: {ids:?}"
+        );
+    }
+
+    /// Stage II / 5.3: hulls were sorted, but the projectile table was still
+    /// walked in insertion order. Publication order is observable by every
+    /// client, so it must follow entity ids just as the hull pass does.
+    #[test]
+    fn projectile_updates_are_published_in_entity_id_order() {
+        let mut sim = TickSystem::new();
+        for id in [9, 2, 5] {
+            let mut projectile = shell(id);
+            projectile.owner = EntityId::new(999);
+            sim.fire_projectile(projectile)
+                .expect("the shell was accepted");
+        }
+
+        let result = sim.tick();
+        let ids: Vec<u64> = result
+            .projectile_updates
+            .iter()
+            .map(|update| update.entity_id.0)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![2, 5, 9],
+            "projectile publication followed insertion order: {ids:?}"
+        );
+    }
+
+    /// Stage II / 5.3: the collision pass must not decide which shell is
+    /// reported first from the order shells were fired. Same state, different
+    /// insertion order, different event stream is a replay divergence.
+    #[test]
+    fn collisions_are_detected_in_entity_id_order() {
+        let mut sim = TickSystem::new();
+        sim.add_ship(rfs_ship::ship::Ship::new(
+            rfs_ship::ship::ShipConfig::default(),
+            EntityId::new(1),
+            std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+        ));
+        for id in [9, 2, 5] {
+            let mut projectile = shell(id);
+            projectile.prev_position = Vec3f::new(-2.0, 0.0, 0.0);
+            projectile.position = Vec3f::ZERO;
+            projectile.owner = EntityId::new(999);
+            sim.fire_projectile(projectile)
+                .expect("the shell was accepted");
+        }
+
+        let result = sim.tick();
+        let ids: Vec<u64> = result
+            .collisions
+            .iter()
+            .map(|collision| collision.projectile.0)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![2, 5, 9],
+            "collision order followed insertion order: {ids:?}"
+        );
+    }
+
+    /// Stage II / 5.3: equal collision times are a separate rule. Both hulls
+    /// occupy the same space, so the swept segment enters them at exactly the
+    /// same distance; the lower entity id is the tie-breaker, not the order the
+    /// hulls were added to the world.
+    #[test]
+    fn equal_time_collisions_go_to_the_lower_entity_id() {
+        let run = |insertion_order: [u64; 2]| {
+            let mut sim = TickSystem::new();
+            for id in insertion_order {
+                let ship = rfs_ship::ship::Ship::new(
+                    rfs_ship::ship::ShipConfig::default(),
+                    EntityId::new(id),
+                    std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+                );
+                let mut state = ship.get_state();
+                state.transform.position = Vec3f::new(100.0, 0.0, 0.0);
+                ship.apply_state(state);
+                sim.add_ship(ship);
+            }
+            let mut projectile = shell(500);
+            projectile.prev_position = Vec3f::new(90.0, 0.0, 0.0);
+            projectile.position = Vec3f::new(110.0, 0.0, 0.0);
+            projectile.owner = EntityId::new(999);
+            sim.fire_projectile(projectile)
+                .expect("the shell was accepted");
+            sim.tick()
+                .collisions
+                .first()
+                .map(|collision| collision.target.0)
+        };
+
+        assert_eq!(run([9, 2]), Some(2));
+        assert_eq!(run([2, 9]), Some(2), "the tie-break depended on insertion");
+    }
+
+    /// Stage II: every pass that touches more than one hull walks this view.
+    /// Sorting the final publication alone would hide a hash-order-dependent
+    /// contact resolution; the view itself is the contract.
+    #[test]
+    fn the_world_view_is_sorted_by_entity_id() {
+        let sim = TickSystem::new();
+        for id in [9, 3, 12, 1, 7, 5, 11, 2, 8, 4, 10, 6] {
+            sim.add_ship(rfs_ship::ship::Ship::new(
+                rfs_ship::ship::ShipConfig::default(),
+                EntityId::new(id),
+                std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+            ));
+        }
+        let ids: Vec<u64> = sim
+            .ordered_ships()
+            .iter()
+            .map(|ship| ship.entity_id().0)
+            .collect();
+        assert_eq!(
+            ids,
+            (1..=12).collect::<Vec<_>>(),
+            "the world view followed HashMap order: {ids:?}"
+        );
+    }
+
+    /// Stage II: identical inputs must publish an identical result sequence.
+    /// The ships are inserted in different orders into two fresh systems, so
+    /// any remaining dependence on `HashMap` iteration changes the output.
+    #[test]
+    fn identical_inputs_publish_identical_tick_results() {
+        let run = || {
+            let mut sim = TickSystem::new();
+            for (id, x) in [(3, -300.0), (1, 0.0), (2, 300.0)] {
+                let ship = rfs_ship::ship::Ship::new(
+                    rfs_ship::ship::ShipConfig::default(),
+                    EntityId::new(id),
+                    std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+                );
+                let mut state = ship.get_state();
+                state.transform.position = Vec3f::new(x, 0.0, 0.0);
+                ship.apply_state(state);
+                sim.add_ship(ship);
+            }
+            for (id, x) in [(700, -80.0), (701, 220.0)] {
+                sim.fire_projectile(Projectile {
+                    entity_id: EntityId::new(id),
+                    position: Vec3f::new(x, 0.0, 0.0),
+                    prev_position: Vec3f::new(x, 0.0, 0.0),
+                    velocity: Vec3f::new(400.0, 0.0, 0.0),
+                    owner: EntityId::new(999),
+                    ..shell(id)
+                })
+                .expect("the shell was accepted");
+            }
+            (0..5)
+                .map(|_| sim.tick())
+                .map(|result| format!("{result:?}"))
+                .collect::<Vec<_>>()
+        };
+
+        let first = run();
+        let second = run();
+        assert_eq!(
+            first, second,
+            "the same input produced two different result sequences"
+        );
+    }
+
+    /// Stage II: the f64 authority is reachable through the same method the
+    /// integrator uses, so a new branch cannot silently accumulate in f32.
+    #[test]
+    fn a_long_flight_accumulates_in_the_f64_authority() {
+        let mut projectile = shell(55);
+        let mut rounded = Vec3f::ZERO;
+        for _ in 0..10_000 {
+            projectile.accumulate_step(Vec3f::new(0.01, 0.0, 0.0));
+            rounded += Vec3f::new(0.01, 0.0, 0.0);
+        }
+        let expected = 10_000.0_f64 * f64::from(0.01_f32);
+        assert_eq!(projectile.position_exact.x, expected);
+        assert_ne!(
+            f64::from(rounded.x),
+            expected,
+            "the f32 control must drift for this test to prove anything"
+        );
+    }
+
+    /// Stage II: the named order is the one that actually runs. Swapping two
+    /// adjacent stages must change the published results; if the tick were
+    /// still a hardcoded sequence, both runs would agree.
+    #[test]
+    fn the_named_schedule_is_what_the_tick_runs() {
+        const REORDERED: [TickStage; 8] = [
+            TickStage::CaptureSinkingEdges,
+            TickStage::ApplyPendingDamage,
+            TickStage::UpdateShips,
+            TickStage::HoldShipsInBounds,
+            TickStage::ResolveShipContacts,
+            TickStage::AdvanceProjectiles,
+            // Damage collection before collision detection: this tick's hit is
+            // seen one tick late.
+            TickStage::CollectDamage,
+            TickStage::DetectCollisions,
+        ];
+
+        let run = |schedule: Option<Schedule>| {
+            let mut sim = TickSystem::new();
+            for id in [1, 2] {
+                let ship = rfs_ship::ship::Ship::new(
+                    rfs_ship::ship::ShipConfig::default(),
+                    EntityId::new(id),
+                    std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+                );
+                sim.add_ship(ship);
+            }
+            sim.fire_projectile(Projectile {
+                entity_id: EntityId::new(700),
+                position: Vec3f::new(-60.0, 0.0, 0.0),
+                prev_position: Vec3f::new(-80.0, 0.0, 0.0),
+                velocity: Vec3f::new(400.0, 0.0, 0.0),
+                ..shell(700)
+            })
+            .expect("the shell was accepted");
+            (0..4)
+                .map(|_| match schedule {
+                    Some(schedule) => sim.tick_with_schedule(schedule),
+                    None => sim.tick(),
+                })
+                .map(|result| format!("{result:?}"))
+                .collect::<Vec<_>>()
+        };
+
+        let canonical = run(None);
+        assert_eq!(canonical, run(Some(Schedule::canonical())));
+        assert_ne!(
+            canonical,
+            run(Some(Schedule::from_stages(&REORDERED))),
+            "the tick ignored the schedule it was given"
+        );
+    }
+
+    /// Stage II: `is_well_formed` is a runtime gate, not only a helper exercised
+    /// in isolation. A schedule that drops a stage or runs one twice must be
+    /// refused before any pass touches the simulation.
+    #[test]
+    fn a_malformed_schedule_is_refused_by_the_tick() {
+        const REPEATED: [TickStage; 8] = [
+            TickStage::CaptureSinkingEdges,
+            TickStage::CaptureSinkingEdges,
+            TickStage::ApplyPendingDamage,
+            TickStage::UpdateShips,
+            TickStage::HoldShipsInBounds,
+            TickStage::ResolveShipContacts,
+            TickStage::AdvanceProjectiles,
+            TickStage::DetectCollisions,
+        ];
+        for schedule in [
+            Schedule::from_stages(&TickStage::ALL[..7]),
+            Schedule::from_stages(&REPEATED),
+        ] {
+            // Keep the simulation alive across the panic so the assertions can
+            // prove the refusal happened before any pass touched it.
+            let mut sim = TickSystem::new();
+            assert_eq!(sim.current_tick, Tick(0));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sim.tick_with_schedule(schedule);
+            }));
+            assert!(outcome.is_err(), "a malformed schedule silently ticked");
+            assert_eq!(
+                sim.current_tick,
+                Tick(0),
+                "a refused schedule advanced the clock"
+            );
+        }
+    }
+
+    /// Stage II: a well-formed schedule can still be refused when the
+    /// scheduler's contract drifts from the stage's own declaration. That
+    /// refusal must also happen before the clock advances.
+    #[test]
+    fn a_scheduler_contract_refusal_leaves_the_tick_untouched() {
+        use crate::ecs::{StageAccess, SystemScheduler};
+
+        let mut sim = TickSystem::new();
+        let mut systems = canonical_scheduler().systems().to_vec();
+        systems[0].access = StageAccess::new(ComponentMask::EMPTY, ComponentMask::EMPTY);
+        sim.scheduler = SystemScheduler::new(systems);
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sim.tick();
+        }));
+        assert!(
+            outcome.is_err(),
+            "a mismatched scheduler contract was accepted"
+        );
+        assert_eq!(
+            sim.current_tick,
+            Tick(0),
+            "a refused scheduler contract advanced the clock"
+        );
+    }
+
+    /// Stage II: retiring a ship releases its shells' identities in entity-id
+    /// order. The registry's free list is LIFO, so the next three spawns must
+    /// hand back slots 2, 1, 0 on every run, whatever the hash seed was. The
+    /// shells are FIRED out of order so this test fails if despawn ever falls
+    /// back to the table's insertion order.
+    #[test]
+    fn retiring_a_ship_recycles_shell_slots_in_deterministic_order() {
+        let sim = TickSystem::new();
+        let ship = EntityId::new(1);
+        sim.add_ship(rfs_ship::ship::Ship::new(
+            rfs_ship::ship::ShipConfig::default(),
+            ship,
+            std::sync::Arc::new(rfs_damage::DamageSystem::new()),
+        ));
+        let shells: Vec<EntityId> = (0..3).map(|_| sim.registry.write().spawn()).collect();
+        for slot in [2usize, 0, 1] {
+            sim.fire_projectile(Projectile {
+                entity_id: shells[slot],
+                owner: ship,
+                ..shell(999)
+            })
+            .expect("the owned shell was accepted");
+        }
+
+        sim.retire_ship(ship);
+
+        assert!(
+            sim.get_active_projectiles().is_empty(),
+            "the dead ship's shells survived"
+        );
+        assert!(
+            shells.iter().all(|id| !sim.registry.read().is_alive(*id)),
+            "a shell identity outlived its table row"
+        );
+        let recycled: Vec<u32> = (0..3)
+            .map(|_| sim.registry.write().spawn().index())
+            .collect();
+        assert_eq!(
+            recycled,
+            vec![2, 1, 0],
+            "despawn order leaked into the registry free list"
+        );
+    }
+
+    /// Stage III / 6.3: a match that installs the shared sea must hand every
+    /// hull a different wave than the replay-frozen sine. A calm spec is the
+    /// negative control: installing the API alone must not move the hull.
+    #[test]
+    fn an_installed_ocean_changes_the_tick_without_touching_the_default() {
+        let vessel = || {
+            rfs_ship::ship::Ship::new(
+                rfs_ship::ship::ShipConfig::default(),
+                EntityId::new(31),
+                Arc::new(rfs_damage::DamageSystem::new()),
+            )
+        };
+        let first_heave = |spec: Option<OceanSpec>| {
+            let mut sim = TickSystem::new();
+            if let Some(spec) = spec {
+                sim.set_ocean(spec);
+            }
+            sim.add_ship(vessel());
+            let result = sim.tick();
+            let update = result
+                .ship_updates
+                .iter()
+                .find(|ship| ship.entity_id == EntityId::new(31))
+                .expect("the hull was not published");
+            update.velocity.y
+        };
+
+        let legacy = first_heave(None);
+        let calm = first_heave(Some(OceanSpec::calm()));
+        let shared = first_heave(Some(OceanSpec::default()));
+        assert!(
+            (calm - legacy).abs() < 1e-6,
+            "a glassy spec changed the replay sea: {calm} vs {legacy}"
+        );
+        assert!(
+            (shared - legacy).abs() > 1e-5,
+            "the installed ocean never reached the hull: {shared} vs {legacy}"
+        );
+        assert!(shared > legacy, "the rising sea did not lift the hull");
+    }
+
+    /// Stage III / 6.4: weather is an input to the machinery, not a visual
+    /// overlay. A ship under storm makes less way than the same ship under an
+    /// explicit calm roll; no weather at all must equal the calm control.
+    #[test]
+    fn weather_costs_thrust_and_the_calm_roll_is_the_control() {
+        let speed_with = |weather: Option<WeatherState>| {
+            let mut sim = TickSystem::new();
+            if let Some(weather) = weather {
+                sim.set_weather(weather);
+            }
+            let ship = rfs_ship::ship::Ship::new(
+                rfs_ship::ship::ShipConfig::default(),
+                EntityId::new(41),
+                Arc::new(rfs_damage::DamageSystem::new()),
+            );
+            ship.set_throttle(1.0);
+            sim.add_ship(ship);
+            let result = sim.tick();
+            result
+                .ship_updates
+                .iter()
+                .find(|s| s.entity_id == EntityId::new(41))
+                .expect("the hull was not published")
+                .velocity
+                .length()
+        };
+
+        let replay = speed_with(None);
+        let calm = speed_with(Some(WeatherState::calm()));
+        let storm = speed_with(Some(WeatherState {
+            storm_force: 0.9,
+            ..WeatherState::calm()
+        }));
+        assert!(replay > 0.0, "the fixture never moved: {replay}");
+        assert!(
+            (replay - calm).abs() < 1e-6,
+            "installing a calm roll changed the replay: {calm} vs {replay}"
+        );
+        assert!(
+            storm < calm,
+            "a storm did not slow the hull: {storm} vs {calm}"
+        );
+    }
+
+    /// Stage III / 6.4: the storm also reshapes the authoritative sea the
+    /// integrator samples. The no-weather branch must still be byte-for-byte
+    /// the 6.3 replay path.
+    #[test]
+    fn weather_changes_the_ship_heave_without_touching_the_replay_path() {
+        let heave_with = |weather: Option<WeatherState>| {
+            let mut sim = TickSystem::new();
+            sim.set_ocean(OceanSpec::default());
+            if let Some(weather) = weather {
+                sim.set_weather(weather);
+            }
+            sim.add_ship(rfs_ship::ship::Ship::new(
+                rfs_ship::ship::ShipConfig::default(),
+                EntityId::new(42),
+                Arc::new(rfs_damage::DamageSystem::new()),
+            ));
+            sim.tick()
+                .ship_updates
+                .iter()
+                .find(|s| s.entity_id == EntityId::new(42))
+                .expect("the hull was not published")
+                .velocity
+                .y
+        };
+
+        let replay = heave_with(None);
+        let calm = heave_with(Some(WeatherState::calm()));
+        let storm = heave_with(Some(WeatherState {
+            storm_force: 0.9,
+            ..WeatherState::calm()
+        }));
+        assert!((replay - calm).abs() < 1e-6, "calm changed the 6.3 heave");
+        assert!(
+            (storm - replay).abs() > 1e-5,
+            "the storm never reached the integrated ocean: {storm} vs {replay}"
+        );
+    }
+
+    /// Stage III / 6.4: detection range is an authoritative sim answer; an
+    /// unchanged replay has no weather to shorten it.
+    #[test]
+    fn detection_range_comes_from_the_match_weather() {
+        let mut sim = TickSystem::new();
+        assert_eq!(sim.detection_range(9000.0), 9000.0);
+        sim.set_weather(WeatherState::calm());
+        assert_eq!(sim.detection_range(9000.0), 9000.0);
+        let storm = WeatherState {
+            storm_force: 0.9,
+            precipitation: 0.9,
+            fog: 0.5,
+            ..WeatherState::calm()
+        }
+        .sanitized();
+        sim.set_weather(storm);
+        assert_eq!(sim.weather(), Some(storm));
+        let range = sim.detection_range(9000.0);
+        assert!(range > 0.0 && range < 9000.0, "storm range {range}");
+        assert_eq!(range, storm.detection_range(9000.0));
     }
 }
 

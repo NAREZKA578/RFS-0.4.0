@@ -88,6 +88,7 @@ impl AccelerationStructureGeometry {
 
 /// Geometry data
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // geometry payloads are the API's shapes
 pub enum GeometryData {
     Triangles(TriangleGeometry),
     AABBs(AabbGeometry),

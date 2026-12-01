@@ -729,7 +729,11 @@ mod bug_210_114 {
     }
 
     fn triangles(mesh: &Mesh) -> impl Iterator<Item = [u32; 3]> + '_ {
-        mesh.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]])
+        mesh.indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|t| [t[0], t[1], t[2]])
     }
 
     // Bug №114 (NC): the left cube face wound into the cube; every face must

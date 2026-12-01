@@ -49,7 +49,10 @@ impl Default for PostProcessConfig {
     fn default() -> Self {
         Self {
             bloom: true,
-            motion_blur: true,
+            // RHI-06: approved decision — motion blur is off by default until
+            // there is a real velocity buffer to feed it. A shell with no pass
+            // must not advertise itself as enabled.
+            motion_blur: false,
             depth_of_field: false,
             hdr: true,
             fxaa: true,

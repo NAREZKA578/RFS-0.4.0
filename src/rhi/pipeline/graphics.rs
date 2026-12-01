@@ -877,7 +877,7 @@ impl GraphicsPipelineDesc {
         }
 
         if let Some(mask) = &self.multisample_state.sample_mask {
-            let required = ((self.multisample_state.sample_count.as_count() as usize) + 31) / 32;
+            let required = (self.multisample_state.sample_count.as_count() as usize).div_ceil(32);
             if mask.len() < required {
                 return Err(RhiError::ValidationError(format!(
                     "multisample sample_mask length {} is too small for {:?} (need >= {})",

@@ -338,7 +338,8 @@ impl Default for BloomSettings {
 impl Default for MotionBlurSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // RHI-06: approved decision — motion blur is off by default.
+            enabled: false,
             intensity: 0.5,
             sample_count: 8,
             max_velocity: 100.0,

@@ -26,7 +26,7 @@ use crate::resource::{
 use crate::shader::module::{ShaderFormat, ShaderModule, ShaderModuleDesc};
 use crate::types::{
     BufferUsage, ClearValue, Extent2D, GraphicsApi, IndexType, Offset2D, QueueFlags, Rect2D,
-    SampleCount, SharingMode, Viewport,
+    SampleCount, SharingMode, TextureUsage, Viewport,
 };
 use ash::vk;
 use ash::vk::Handle;
@@ -380,14 +380,10 @@ impl VulkanLogicalDeviceResource {
     ///
     /// Only texture barriers move a layout; memory and buffer barriers do not.
     ///
-    /// **Known limit:** a render pass boundary is invisible here. A pass that
-    /// transitions an image through its render pass `initial_layout`/`final_layout`
-    /// rather than an explicit barrier leaves the tracker stale, and the next barrier
-    /// that reads it will be wrong. Making this exact needs render-pass bookkeeping as
-    /// well, which is a larger change than the problem it fixes — so callers that
-    /// transition through a render pass must not rely on the tracker. Stated rather
-    /// than hidden because the failure it produces is a validation error with no
-    /// useful message.
+    /// Render pass boundaries are tracked too: each framebuffer attachment ends
+    /// the pass in the attachment description's `final_layout`. Without this,
+    /// `draw_framebuffer` left the tracker at `UNDEFINED` and the readback that
+    /// followed named a layout the image had already left.
     ///
     /// Bug #644: the commands that *overwrite* an image do their own transition
     /// (`transition_whole_image_to_transfer_dst`, Bug #638) and never appear as
@@ -403,6 +399,26 @@ impl VulkanLogicalDeviceResource {
         use crate::command::commands::Command;
         for command in commands {
             match command {
+                Command::BeginRenderPass(info) => {
+                    let render_pass = info.render_pass.desc();
+                    for (attachment, framebuffer_attachment) in render_pass
+                        .attachments
+                        .iter()
+                        .zip(info.framebuffer.desc().attachments.iter())
+                    {
+                        if attachment.final_layout == crate::resource::TextureLayout::Undefined {
+                            continue;
+                        }
+                        let Some(gpu) = framebuffer_attachment.texture_view.texture().backend()
+                        else {
+                            continue;
+                        };
+                        self.note_image_layout(
+                            gpu.handle,
+                            convert::texture_layout(attachment.final_layout),
+                        );
+                    }
+                }
                 Command::PipelineBarrier(barrier) => {
                     for tb in &barrier.texture_barriers {
                         let Some(gpu) = tb.texture.backend() else {
@@ -1491,6 +1507,7 @@ impl VulkanLogicalDeviceResource {
     /// so they can be reused for both uploads and downloads. Allocation size is
     /// rounded to a size class for better reuse. Returns
     /// (buffer, allocation, mapped_ptr, buffer_size).
+    #[allow(clippy::while_let_loop)] // the loop body borrows `pool` mutably
     fn create_staging_buffer(
         &self,
         size: u64,
@@ -1552,6 +1569,7 @@ impl VulkanLogicalDeviceResource {
             requirements.alignment.max(1),
             requirements.memory_type_bits,
             crate::types::MemoryPropertyFlags::HOST_VISIBLE,
+            false,
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -1842,6 +1860,12 @@ impl VulkanLogicalDeviceResource {
         // depth plane, not format_size's whole-format 8 - so the readback
         // returns that plane and nothing else.
         let (aspect, plane_bpp) = planes[0];
+        // Barriers describe the whole image subresource, not one copy plane.
+        // For D32S8 without separateDepthStencilLayouts the range must name
+        // both aspects even though the copy below returns only the depth plane.
+        let barrier_aspects = planes
+            .iter()
+            .fold(vk::ImageAspectFlags::empty(), |mask, &(a, _)| mask | a);
         let bpp = plane_bpp as u64;
         let (width, height, depth) = texture.mip_size(mip_level);
         let row_pitch = align_up(width as u64 * bpp, 4);
@@ -1911,7 +1935,7 @@ impl VulkanLogicalDeviceResource {
                     dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                     image,
                     subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
+                        aspect_mask: barrier_aspects,
                         base_mip_level: mip_level,
                         level_count: 1,
                         base_array_layer: array_layer,
@@ -1952,7 +1976,7 @@ impl VulkanLogicalDeviceResource {
                     staging,
                     &[region],
                 );
-                if !update_tracker && old_layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
+                if old_layout != vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
                     let (dst_access, dst_stage) = match old_layout {
                         l if l == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
                             vk::AccessFlags::COLOR_ATTACHMENT_WRITE
@@ -1987,7 +2011,7 @@ impl VulkanLogicalDeviceResource {
                         dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                         image,
                         subresource_range: vk::ImageSubresourceRange {
-                            aspect_mask: aspect,
+                            aspect_mask: barrier_aspects,
                             base_mip_level: mip_level,
                             level_count: 1,
                             base_array_layer: array_layer,
@@ -2010,11 +2034,16 @@ impl VulkanLogicalDeviceResource {
         });
         result?;
 
-        // Bug #644: for tracked images the readback moved the image into
-        // `TRANSFER_SRC_OPTIMAL`. Record that so the next barrier uses the
-        // real layout. For externally-owned images, we restored old_layout in-cmd.
+        // Bug #644: the tracker must name the layout the image is really in.
+        // A readback is a transient transfer: the copy needs
+        // `TRANSFER_SRC_OPTIMAL`, then the same command buffer restores the
+        // image to the layout it found. Leaving it in `TRANSFER_SRC_OPTIMAL`
+        // made the next render pass submit against a layout the validator
+        // still considered a transfer source (VUID-vkCmdDraw-None-09600),
+        // because the render pass declares its own initial layout and does
+        // not consult this tracker.
         if update_tracker {
-            self.note_image_layout(backend.handle, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            self.note_image_layout(backend.handle, old_layout);
         }
 
         self.allocator.invalidate(&staging_alloc, total)?;
@@ -2519,6 +2548,7 @@ impl BackendResource for VulkanLogicalDeviceResource {
             requirements.alignment.max(1),
             requirements.memory_type_bits,
             desc.memory_flags,
+            desc.usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS),
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -2611,6 +2641,7 @@ impl BackendResource for VulkanLogicalDeviceResource {
             requirements.alignment.max(1),
             requirements.memory_type_bits,
             required,
+            false,
         ) {
             Ok(alloc) => alloc,
             Err(e) => {
@@ -2848,6 +2879,12 @@ impl BackendResource for VulkanLogicalDeviceResource {
             return Err(RhiError::NotSupported(
                 "multi-layer texture upload is not supported yet".into(),
             ));
+        }
+        if !texture.desc().usage.contains(TextureUsage::TRANSFER_DST) {
+            return Err(RhiError::ValidationError(format!(
+                "texture upload requires TRANSFER_DST usage; {:?} was created without it",
+                texture.format()
+            )));
         }
         let mip_dims: Vec<(u32, u32, u32)> = (0..texture.mip_levels())
             .map(|m| texture.mip_size(m))
@@ -3533,14 +3570,10 @@ impl BackendResource for VulkanLogicalDeviceResource {
             }
             Ok(())
         });
-        if let Err(e) = result {
-            return Err(e);
-        }
+        result?;
         // The device wrote this range; without an invalidate the host may read the
         // contents the range held before the copy.
-        if let Err(e) = self.allocator.invalidate(&staging_alloc, size) {
-            return Err(e);
-        }
+        self.allocator.invalidate(&staging_alloc, size)?;
         // SAFETY: ptr is the live mapped pointer from create_staging_buffer, covering `size` bytes;
         // to_vec() copies out before staging buffer is destroyed by the guard.
         let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
@@ -4318,6 +4351,9 @@ impl BackendResource for VulkanLogicalDeviceResource {
 
         commands.push(crate::command::commands::Command::EndRenderPass);
 
+        // A render pass moves its attachments to their `final_layout`; the
+        // tracker has to know that before a later readback builds a barrier.
+        self.note_layout_transitions(&commands);
         // Bug #643: a legacy direct draw is one-shot work. It has no
         // presentation of its own, so it must not take the frame's semaphores
         // — the same rule every other one-shot path follows.

@@ -52,7 +52,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: resolving --profiles path: %v\n", err)
 		os.Exit(2)
 	}
-	if err := os.MkdirAll(absProfileDir, 0o755); err != nil {
+	if err := os.MkdirAll(absProfileDir, 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "error: creating profiles directory: %v\n", err)
 		os.Exit(2)
 	}

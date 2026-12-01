@@ -74,6 +74,16 @@ fn add_shells(sim: &TickSystem, count: u64) {
                 40.0,
                 (i as f32) * 3.0,
             ),
+            position_exact: rfs_sim::WorldPosition::from_vec3(rfs_core::math::Vec3f::new(
+                (i as f32) * 7.0 - 400.0,
+                40.0,
+                (i as f32) * 3.0,
+            )),
+            prev_position_exact: rfs_sim::WorldPosition::from_vec3(rfs_core::math::Vec3f::new(
+                (i as f32) * 7.0 - 410.0,
+                40.0,
+                (i as f32) * 3.0,
+            )),
             velocity: rfs_core::math::Vec3f::new(400.0, 0.0, 0.0),
             spawn_tick: rfs_core::time::Tick(0),
             lifetime: 0.0,

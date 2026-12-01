@@ -30,7 +30,17 @@ fn fs_main() -> @location(0) vec4<f32> {
 "#;
 
 fn open_vulkan_device(features: Features) -> Option<Device> {
-    let backend = VulkanBackend::new(&RhiConfig::default()).ok()?;
+    open_vulkan_device_with_validation(features, false)
+}
+
+/// A repeated draw/readback cycle has to be checked by the validator: the
+/// layout the readback leaves behind is exactly what the next draw sees.
+fn open_vulkan_device_with_validation(features: Features, validation: bool) -> Option<Device> {
+    let config = RhiConfig {
+        validation,
+        ..Default::default()
+    };
+    let backend = VulkanBackend::new(&config).ok()?;
     let devices = backend.enumerate_physical_devices().ok()?;
     let desc = DeviceDesc {
         features,
@@ -245,10 +255,16 @@ fn vulkan_offscreen_graphics_roundtrip() {
 /// as the previous colour still being there.
 #[test]
 fn repeated_submits_do_not_reuse_a_previously_signalled_fence() {
-    let Some(device) = open_vulkan_device(Features::default()) else {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
         eprintln!("skipped: no Vulkan backend/device on this machine");
         return;
     };
+    assert!(
+        rhi::validation_layer_active(),
+        "this test is about the layout the next draw sees after a readback; \
+         without the validator a silent cycle proves nothing"
+    );
+    let errors_before_frames = rhi::validation_error_count();
 
     const EXTENT: u32 = 64;
     const FRAMES: u32 = 8;
@@ -377,6 +393,12 @@ fn repeated_submits_do_not_reuse_a_previously_signalled_fence() {
         let bytes = device
             .download_texture(&texture, 0, 0)
             .unwrap_or_else(|e| panic!("readback for frame {frame} failed: {e}"));
+        assert_eq!(
+            rhi::validation_error_count(),
+            errors_before_frames,
+            "frame {frame}: the draw after the previous readback submitted an \
+             image in the wrong layout"
+        );
         assert_eq!(bytes.len(), (EXTENT * EXTENT * 4) as usize);
 
         // A corner is outside the triangle, so it shows the clear value and not
@@ -478,7 +500,7 @@ fn a_pipeline_with_the_wrong_attachment_count_is_refused() {
          with one is invalid and draws nothing; the RHI has to refuse it rather \
          than hand back a pipeline that will not draw"
     );
-    let message = result.err().expect("an error").to_string();
+    let message = result.expect_err("an error").to_string();
     assert!(
         message.contains("colour attachment"),
         "the refusal must name what did not match, got: {message}"

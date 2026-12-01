@@ -16,6 +16,11 @@ pub struct InterestManager {
     compartment_grid: RwLock<SpatialGrid<CompartmentEntity>>,
     player_interests: RwLock<HashMap<u32, PlayerInterest>>,
     entity_layers: RwLock<HashMap<EntityId, InterestLayer>>,
+    /// Stage I: explicit owner for entity-bound ids the interest grids do not
+    /// carry (bulkheads, pumps). An untracked id is no longer a free pass to
+    /// every viewer: an emitter must register the owner once, and the event
+    /// then inherits exactly the owner's visibility.
+    subject_owners: RwLock<HashMap<EntityId, EntityId>>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +61,20 @@ impl InterestManager {
             compartment_grid: RwLock::new(SpatialGrid::new()),
             player_interests: RwLock::new(HashMap::new()),
             entity_layers: RwLock::new(HashMap::new()),
+            subject_owners: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Stage I: declare that an untracked event subject belongs to a tracked
+    /// entity. Bulkheads and pumps have no spatial grid of their own, so this
+    /// is the explicit rule that lets their state changes use the owning
+    /// ship's interest instead of bypassing it.
+    pub fn register_subject_owner(&self, subject: EntityId, owner: EntityId) {
+        self.subject_owners.write().insert(subject, owner);
+    }
+
+    pub fn unregister_subject_owner(&self, subject: EntityId) {
+        self.subject_owners.write().remove(&subject);
     }
 
     pub fn add_ship(&self, ship: ShipEntity) {
@@ -70,6 +88,12 @@ impl InterestManager {
     pub fn remove_ship(&self, entity_id: EntityId) {
         self.ship_grid.write().remove(entity_id);
         self.entity_layers.write().remove(&entity_id);
+        // Attachments registered against this hull must not outlive it: a
+        // stale owner mapping is just another way to leak a dead ship's
+        // events to whoever could once see it.
+        self.subject_owners
+            .write()
+            .retain(|_, owner| *owner != entity_id);
     }
 
     /// Bug №605: a hull the simulation dropped must leave together with the
@@ -381,27 +405,27 @@ impl InterestManager {
         }
     }
 
-    /// The same answer as `should_replicate_entity`, with one carve-out: an id
-    /// this manager does not track is *not* suppressed.
+    /// The same rule as `should_replicate_entity`, with one explicit escape
+    /// hatch for ids the spatial grids do not carry.
     ///
     /// Bug №635. `broadcast_event` used to send every event to every connection
     /// while snapshots were built per interest, so a ship at the far end of the
     /// map was invisible in a client's snapshot yet fully described by its
     /// events. Events now go through the same gate.
     ///
-    /// The carve-out is what keeps that gate from silencing whole categories of
-    /// event. `entity_layers` only ever holds ships, players, stations,
-    /// projectiles and compartments — bulkheads, pumps and match/team state are
-    /// never entered — so a plain `should_replicate_entity` here would drop every
-    /// `BulkheadStateChanged` and `PumpStateChanged` the moment this shipped,
-    /// with nothing to show for it in the tests. Sending an event about an id we
-    /// do not track is the cheap mistake; losing one silently is the expensive
-    /// one.
+    /// The old carve-out returned `true` for ANY untracked id. That kept
+    /// bulkhead and pump state from going silent, but it also turned an
+    /// unregistered id into a category-wide broadcast: a forged or simply
+    /// unknown subject reached every viewer. Now an untracked subject is
+    /// visible only when [`Self::register_subject_owner`] has bound it to an
+    /// entity the grids do track. Match/team state names no subject at all and
+    /// is handled by `event_reaches` before this method is called.
     pub fn should_replicate_subject(&self, viewer_player_id: u32, subject: EntityId) -> bool {
-        if !self.entity_layers.read().contains_key(&subject) {
-            return true;
+        let owner = self.subject_owners.read().get(&subject).copied();
+        match owner {
+            Some(owner) => self.should_replicate_entity(viewer_player_id, owner),
+            None => self.should_replicate_entity(viewer_player_id, subject),
         }
-        self.should_replicate_entity(viewer_player_id, subject)
     }
 
     pub fn get_replication_mask(

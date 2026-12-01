@@ -1,3 +1,4 @@
+use crate::limits::inbound_budget_allows;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -76,6 +77,35 @@ impl BandwidthTracker {
                 break;
             }
         }
+    }
+
+    /// Stage I: ask whether a just-received datagram fits the inbound budget.
+    /// On success the sample and totals are recorded here, so callers must
+    /// NOT follow an accepted answer with `record_received` (that would count
+    /// the same bytes twice). A non-finite or non-positive cap is "unlimited".
+    pub fn admit_received(&self, bytes: usize, max_bps: f64) -> bool {
+        if !max_bps.is_finite() || max_bps <= 0.0 {
+            self.record_received(bytes);
+            return true;
+        }
+        let now = Instant::now();
+        let cutoff = now - self.window;
+        let mut history = self.received_history.lock();
+        while let Some((time, _)) = history.front() {
+            if *time < cutoff {
+                history.pop_front();
+            } else {
+                break;
+            }
+        }
+        let current: usize = history.iter().map(|(_, size)| *size).sum();
+        if !inbound_budget_allows(self.window, current, bytes, max_bps) {
+            return false;
+        }
+        history.push_back((now, bytes));
+        *self.received_bytes.lock() += bytes as u64;
+        *self.received_packets.lock() += 1;
+        true
     }
 
     pub fn sent_bps(&self) -> f64 {
@@ -474,5 +504,26 @@ mod limiter_tests {
                 "{degenerate}: a sanitised rate must give a bounded wait, got {wait:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_inbound_cap_refuses_over_budget_datagrams() {
+        let tracker = BandwidthTracker::with_window(Duration::from_secs(1));
+        assert!(tracker.admit_received(600, 1_000.0));
+        assert!(tracker.admit_received(400, 1_000.0));
+        // The rejected datagram is not counted: a later small one still fits
+        // only if a real slot exists in the window.
+        assert!(!tracker.admit_received(1, 1_000.0));
+        assert_eq!(tracker.received_packets_total(), 2);
+        assert_eq!(tracker.received_bytes_total(), 1_000);
+    }
+
+    #[test]
+    fn a_disabled_inbound_cap_admits_everything() {
+        let tracker = BandwidthTracker::new();
+        for cap in [f64::INFINITY, f64::NAN, 0.0, -1.0] {
+            assert!(tracker.admit_received(65_000, cap), "cap {cap}");
+        }
+        assert_eq!(tracker.received_packets_total(), 4);
     }
 }

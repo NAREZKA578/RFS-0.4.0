@@ -24,24 +24,81 @@ type PIDInfo struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
-// PIDFile returns the path of the runtime PID file for a profile.
+// pidFile is the checked form of PIDFile: GO-01 requires the same name rule
+// here as the profile store uses, otherwise `../x` reaches the file system
+// through the runtime helpers even though Save/Load refused it.
+func (s *Supervisor) pidFile(name string) (string, error) {
+	if err := ValidateProfileName(name); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.profileDir, name+".pid"), nil
+}
+
+// logFile is the checked form of LogFile.
+func (s *Supervisor) logFile(name string) (string, error) {
+	if err := ValidateProfileName(name); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.profileDir, name+".log"), nil
+}
+
+// PIDFile returns the path of the runtime PID file for a profile, or "" for
+// a name that fails the shared validation. Callers that need the reason use
+// pidFile; this string form stays for callers that only remove a stale file.
 func (s *Supervisor) PIDFile(name string) string {
-	return filepath.Join(s.profileDir, name+".pid")
+	path, err := s.pidFile(name)
+	if err != nil {
+		return ""
+	}
+	return path
 }
 
-// LogFile returns the default output log path of a background profile.
+// LogFile returns the default output log path of a background profile, or ""
+// for an invalid profile name.
 func (s *Supervisor) LogFile(name string) string {
-	return filepath.Join(s.profileDir, name+".log")
+	path, err := s.logFile(name)
+	if err != nil {
+		return ""
+	}
+	return path
 }
 
-// writePID records a running process for a profile. Failures are not fatal:
-// the PID file is a convenience for external commands, not a source of truth.
+// writePID records a running process for a profile. The write is atomic and
+// private (0600): a PID record names a process and a log path and is not
+// something another local user should be able to forge or read.
 func (s *Supervisor) writePID(name string, info PIDInfo) error {
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.PIDFile(name), data, 0o644)
+	path, err := s.pidFile(name)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.profileDir, ".pid-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // ReadPID returns the recorded process for a profile and verifies that it is
@@ -49,25 +106,29 @@ func (s *Supervisor) writePID(name string, info PIDInfo) error {
 // PID alone can be an unrelated process that reused the number
 // (Bug №775). A stale or mismatched PID file is removed.
 func (s *Supervisor) ReadPID(name string) (PIDInfo, error) {
-	data, err := os.ReadFile(s.PIDFile(name))
+	path, err := s.pidFile(name)
+	if err != nil {
+		return PIDInfo{}, err
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return PIDInfo{}, err
 	}
 	var info PIDInfo
 	if err := json.Unmarshal(data, &info); err != nil {
-		return PIDInfo{}, fmt.Errorf("parsing PID file %q: %w", s.PIDFile(name), err)
+		return PIDInfo{}, fmt.Errorf("parsing PID file %q: %w", path, err)
 	}
 	if info.PID <= 0 {
-		return PIDInfo{}, fmt.Errorf("PID file %q has no pid", s.PIDFile(name))
+		return PIDInfo{}, fmt.Errorf("PID file %q has no pid", path)
 	}
 	if !processAlive(info.PID) {
-		_ = os.Remove(s.PIDFile(name))
+		_ = os.Remove(path)
 		return PIDInfo{}, fmt.Errorf("process %d is not running", info.PID)
 	}
 	// Records written before the StartedAt field existed carry no timestamp;
 	// for them only the alive check is possible.
 	if !info.StartedAt.IsZero() && !processStartTimeMatches(info.PID, info.StartedAt) {
-		_ = os.Remove(s.PIDFile(name))
+		_ = os.Remove(path)
 		return PIDInfo{}, fmt.Errorf("process %d is running but was not started by this record (PID reuse?)", info.PID)
 	}
 	return info, nil
@@ -78,6 +139,9 @@ func (s *Supervisor) ReadPID(name string) (PIDInfo, error) {
 // keeps running after this program exits. It is stopped through its control
 // port (`StopDetached`) or killed by PID (`KillDetached`).
 func (s *Supervisor) StartDetached(name string, p *Profile, logFile string) (PIDInfo, error) {
+	if err := ValidateProfileName(name); err != nil {
+		return PIDInfo{}, err
+	}
 	if info, err := s.ReadPID(name); err == nil {
 		return PIDInfo{}, fmt.Errorf("profile %q is already running (pid %d)", name, info.PID)
 	}
@@ -106,12 +170,18 @@ func (s *Supervisor) StartDetached(name string, p *Profile, logFile string) (PID
 	}
 
 	if logFile == "" {
-		logFile = s.LogFile(name)
+		defaultLog, err := s.logFile(name)
+		if err != nil {
+			return PIDInfo{}, err
+		}
+		logFile = defaultLog
 	}
-	if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(logFile), 0o700); err != nil {
 		return PIDInfo{}, fmt.Errorf("creating log directory: %w", err)
 	}
-	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	// SEC-03: a server log can carry control-protocol diagnostics; keep it
+	// owner-readable only.
+	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return PIDInfo{}, fmt.Errorf("opening log file %q: %w", logFile, err)
 	}
@@ -268,7 +338,10 @@ func CommandOnProfile(p *Profile, command string, cmdArgs []string) (map[string]
 // TailLog writes the tail of a background profile's log to w. With follow it
 // keeps streaming new output until the process exits or the writer fails.
 func (s *Supervisor) TailLog(name string, w io.Writer, follow bool) error {
-	path := s.LogFile(name)
+	path, err := s.logFile(name)
+	if err != nil {
+		return err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("opening log %q: %w", path, err)

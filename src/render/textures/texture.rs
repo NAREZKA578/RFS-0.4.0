@@ -93,17 +93,23 @@ impl From<TextureUsage> for RhiTextureUsage {
             | TextureUsage::AmbientOcclusion
             | TextureUsage::Emissive
             | TextureUsage::Height
-            | TextureUsage::Sampled => RhiTextureUsage::SAMPLED,
+            | TextureUsage::Sampled => RhiTextureUsage::SAMPLED | RhiTextureUsage::TRANSFER_DST,
             // Bug №116: Storage mapped to SAMPLED only, so the STORAGE bit was
             // silently gone — a compute pass that binds the texture to write
             // (SSAO, SSR) received an image without the usage it was promised,
             // and the binding fails validation at best.
-            TextureUsage::Storage => RhiTextureUsage::SAMPLED | RhiTextureUsage::STORAGE,
+            TextureUsage::Storage => {
+                RhiTextureUsage::SAMPLED | RhiTextureUsage::STORAGE | RhiTextureUsage::TRANSFER_DST
+            }
             TextureUsage::Depth | TextureUsage::Stencil => {
-                RhiTextureUsage::DEPTH_STENCIL_ATTACHMENT | RhiTextureUsage::SAMPLED
+                RhiTextureUsage::DEPTH_STENCIL_ATTACHMENT
+                    | RhiTextureUsage::SAMPLED
+                    | RhiTextureUsage::TRANSFER_DST
             }
             TextureUsage::RenderTarget => {
-                RhiTextureUsage::COLOR_ATTACHMENT | RhiTextureUsage::SAMPLED
+                RhiTextureUsage::COLOR_ATTACHMENT
+                    | RhiTextureUsage::SAMPLED
+                    | RhiTextureUsage::TRANSFER_DST
             }
         }
     }
@@ -392,7 +398,7 @@ impl Texture {
         usage: TextureUsage,
         device: &Arc<crate::rhi::Device>,
     ) -> crate::rhi::RhiResult<Self> {
-        Ok(Self::new(
+        Self::new(
             name,
             TextureType::Texture2D,
             format,
@@ -403,7 +409,7 @@ impl Texture {
             1,
             usage,
             device,
-        )?)
+        )
     }
 
     /// Create a cube texture
@@ -415,7 +421,7 @@ impl Texture {
         usage: TextureUsage,
         device: &Arc<crate::rhi::Device>,
     ) -> crate::rhi::RhiResult<Self> {
-        Ok(Self::new(
+        Self::new(
             name,
             TextureType::TextureCube,
             format,
@@ -426,7 +432,7 @@ impl Texture {
             mip_levels,
             usage,
             device,
-        )?)
+        )
     }
 
     /// Create a depth texture
@@ -436,14 +442,14 @@ impl Texture {
         height: u32,
         device: &Arc<crate::rhi::Device>,
     ) -> crate::rhi::RhiResult<Self> {
-        Ok(Self::new_2d(
+        Self::new_2d(
             name,
             TextureFormat::Depth32,
             width,
             height,
             TextureUsage::Depth,
             device,
-        )?)
+        )
     }
 
     /// Create a render target texture
@@ -454,14 +460,14 @@ impl Texture {
         format: TextureFormat,
         device: &Arc<crate::rhi::Device>,
     ) -> crate::rhi::RhiResult<Self> {
-        Ok(Self::new_2d(
+        Self::new_2d(
             name,
             format,
             width,
             height,
             TextureUsage::RenderTarget,
             device,
-        )?)
+        )
     }
 
     /// Get the RHI texture
@@ -598,7 +604,7 @@ impl TextureBuilder {
     }
 
     pub fn build(self, device: &Arc<crate::rhi::Device>) -> crate::rhi::RhiResult<Texture> {
-        Ok(Texture::new(
+        Texture::new(
             &self.name,
             self.texture_type,
             self.format,
@@ -609,7 +615,7 @@ impl TextureBuilder {
             self.mip_levels,
             self.usage,
             device,
-        )?)
+        )
     }
 }
 
@@ -626,14 +632,19 @@ mod bug_116 {
     }
 
     #[test]
-    fn other_usages_are_unchanged() {
+    fn other_usages_keep_their_role_and_allow_uploads() {
         assert_eq!(
             RhiTextureUsage::from(TextureUsage::Diffuse),
-            RhiTextureUsage::SAMPLED
+            RhiTextureUsage::SAMPLED | RhiTextureUsage::TRANSFER_DST
         );
         assert!(RhiTextureUsage::from(TextureUsage::Depth)
-            .contains(RhiTextureUsage::DEPTH_STENCIL_ATTACHMENT));
+            .contains(RhiTextureUsage::DEPTH_STENCIL_ATTACHMENT | RhiTextureUsage::TRANSFER_DST));
         assert!(RhiTextureUsage::from(TextureUsage::RenderTarget)
-            .contains(RhiTextureUsage::COLOR_ATTACHMENT));
+            .contains(RhiTextureUsage::COLOR_ATTACHMENT | RhiTextureUsage::TRANSFER_DST));
+        // Negative control: a texture that CPU data can be uploaded into must
+        // always carry the copy-destination bit.
+        assert!(
+            RhiTextureUsage::from(TextureUsage::Sampled).contains(RhiTextureUsage::TRANSFER_DST)
+        );
     }
 }

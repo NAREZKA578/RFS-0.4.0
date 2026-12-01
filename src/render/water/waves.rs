@@ -1,8 +1,13 @@
 //! Wave System
 //!
-//! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
+//! The drawable sea now samples the same [`OceanSpec`] the server integrates
+//! against. The old wall-clock-only wave clock remains for the menu and for
+//! callers that never install a spec; a connected match stamps this clock from
+//! the server's simulation time instead.
 
 use glam::{Vec2, Vec3};
+use rfs_core::ocean::{ocean_time, OceanSpec};
+use rfs_core::weather::WeatherState;
 use std::time::Duration;
 
 /// How far a Gerstner wave pushes water sideways, in units of its effective
@@ -126,6 +131,15 @@ pub struct WaveSystem {
     /// one value — two independent knobs would drift apart immediately.
     height_scale: f32,
     derived: Vec<GerstnerDerived>,
+    /// The shared spectrum this system was built from, when it is drawing the
+    /// authoritative sea. `None` is the menu's local, hand-authored wave set.
+    spec: Option<OceanSpec>,
+    /// Common phase shift from the shared spec, in seconds. Applying it once
+    /// here keeps every wave — CPU and shader — on the same clock.
+    phase_offset: f32,
+    /// Stage III / 6.4: the match's authoritative weather. `None` is the 6.3
+    /// path (and the menu): waves stay exactly as the authored spec drew them.
+    weather: Option<WeatherState>,
 }
 
 impl WaveSystem {
@@ -190,9 +204,103 @@ impl WaveSystem {
             waves,
             height_scale: 1.0,
             derived: Vec::new(),
+            spec: None,
+            phase_offset: 0.0,
+            weather: None,
         };
         system.recompute_derived();
         system
+    }
+
+    /// Build the visible surface from the server's authored spectrum.
+    ///
+    /// The shared `amplitude` is the effective height after Gerstner
+    /// steepness shaping, so the client wave carries steepness `1.0`: the
+    /// silhouette and the shader normals stay exactly where they were while
+    /// the phase, direction, frequency and speed all come from one spec.
+    pub fn from_spec(spec: &OceanSpec) -> Self {
+        Self::from_spec_with_weather(spec, None)
+    }
+
+    /// The same sea under the match's one weather roll. `None` keeps the
+    /// authored spectrum byte-for-byte — a connected client with no weather
+    /// packet still draws exactly the 6.3 surface.
+    pub fn from_spec_with_weather(spec: &OceanSpec, weather: Option<WeatherState>) -> Self {
+        let mut system = Self {
+            config: WaveConfig {
+                method: WaveMethod::Gerstner,
+                ..Default::default()
+            },
+            time: 0.0,
+            waves: Vec::new(),
+            height_scale: 1.0,
+            derived: Vec::new(),
+            spec: Some(spec.clone()),
+            phase_offset: spec.time_phase,
+            weather: weather.map(WeatherState::sanitized),
+        };
+        system.rebuild_from_spec();
+        system
+    }
+
+    /// Change the match weather on a live sea. The authored spectrum is kept
+    /// intact; only the effective waves are rebuilt. Equal states are a no-op
+    /// so a frame loop can offer the weather every frame without churning the
+    /// grid or resetting the clock.
+    pub fn set_weather(&mut self, weather: Option<WeatherState>) {
+        let weather = weather.map(WeatherState::sanitized);
+        if self.weather == weather {
+            return;
+        }
+        self.weather = weather;
+        self.rebuild_from_spec();
+    }
+
+    /// The weather this sea is drawn under.
+    pub fn weather(&self) -> Option<WeatherState> {
+        self.weather
+    }
+
+    /// The spectrum that actually reaches the GPU and the CPU sampler. The
+    /// authored spec stays in `spec` for inspection and for re-deriving when
+    /// the weather changes.
+    pub fn effective_spec(&self) -> Option<OceanSpec> {
+        let authored = self.spec.clone()?;
+        Some(match self.weather {
+            Some(weather) => weather.ocean(&authored),
+            None => authored,
+        })
+    }
+
+    fn rebuild_from_spec(&mut self) {
+        let Some(effective) = self.effective_spec() else {
+            return;
+        };
+        self.waves = effective
+            .waves
+            .iter()
+            .map(|wave| {
+                let frequency = if wave.wavelength.is_finite() && wave.wavelength > 0.0 {
+                    std::f32::consts::TAU / wave.wavelength
+                } else {
+                    0.0
+                };
+                Wave::new(
+                    wave.amplitude,
+                    frequency,
+                    wave.angular_frequency,
+                    Vec3::new(wave.direction_x, 0.0, wave.direction_z),
+                )
+                .with_steepness(1.0)
+            })
+            .collect();
+        self.phase_offset = effective.time_phase;
+        self.recompute_derived();
+    }
+
+    /// The shared spectrum, when this is the authoritative sea.
+    pub fn spec(&self) -> Option<&OceanSpec> {
+        self.spec.as_ref()
     }
 
     pub fn config(&self) -> &WaveConfig {
@@ -211,8 +319,18 @@ impl WaveSystem {
         }
         let time = self.time;
         let height_scale = self.height_scale;
+        let spec = self.spec.clone();
+        let phase_offset = self.phase_offset;
+        let weather = self.weather;
         *self = Self::new(method);
         self.time = time;
+        self.spec = spec;
+        self.phase_offset = phase_offset;
+        // A method change must not silently drop the storm the server chose.
+        self.weather = weather;
+        if weather.is_some() {
+            self.rebuild_from_spec();
+        }
         self.set_height_scale(height_scale);
     }
 
@@ -230,6 +348,35 @@ impl WaveSystem {
             0.0
         };
         self.recompute_derived();
+    }
+
+    /// Put the sea on an external clock (a connected client uses the server's
+    /// simulation time). Wrapping with the shader's constant keeps CPU samples
+    /// and the GPU normals from drifting apart in a long session.
+    pub fn set_time(&mut self, seconds: f64) {
+        self.time = ocean_time(seconds) as f32;
+    }
+
+    /// One clock door for the frame loop: a connected client stamps the
+    /// server's time, an offline scene advances by the frame's dt. Returning
+    /// through `set_time` on both paths prevents a second, hidden advance.
+    pub fn advance_or_stamp(&mut self, delta_time: Duration, server_time: Option<f64>) {
+        match server_time {
+            Some(time) => self.set_time(time),
+            None => self.update(delta_time),
+        }
+    }
+
+    /// The effective wave clock, including the shared phase shift. This is the
+    /// value the shader must receive: applying `time_phase` only on the CPU
+    /// would put the visible crests somewhere else.
+    pub fn time(&self) -> f32 {
+        ocean_time(self.time as f64 + self.phase_offset as f64) as f32
+    }
+
+    /// One clock for every wave getter, the mesh and the shader.
+    fn wave_clock(&self) -> f32 {
+        self.time()
     }
 
     fn recompute_derived(&mut self) {
@@ -313,7 +460,8 @@ impl WaveSystem {
     }
 
     pub fn update(&mut self, delta_time: Duration) {
-        self.time += delta_time.as_secs_f32();
+        let advanced = self.time as f64 + delta_time.as_secs_f64();
+        self.set_time(advanced);
 
         // Update waves
         for wave in &mut self.waves {
@@ -367,7 +515,7 @@ impl WaveSystem {
             let dir = Vec2::new(wave.direction.x, wave.direction.z);
             let pos = Vec2::new(position.x, position.z);
             height += wave.amplitude
-                * (dir.dot(pos) * wave.frequency + self.time * wave.speed).sin()
+                * (dir.dot(pos) * wave.frequency + self.wave_clock() * wave.speed).sin()
                 * self.height_scale;
         }
         height
@@ -393,7 +541,8 @@ impl WaveSystem {
         let pos = Vec2::new(position.x, position.z);
         let mut height = 0.0;
         for wave in &self.derived {
-            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            let theta =
+                (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.wave_clock() * wave.speed;
             height += wave.amplitude * theta.sin();
         }
         height
@@ -415,7 +564,8 @@ impl WaveSystem {
         let pos = Vec2::new(position.x, position.z);
         let mut offset = Vec2::ZERO;
         for wave in &self.derived {
-            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            let theta =
+                (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.wave_clock() * wave.speed;
             offset.x -= wave.dx * (wave.qa * theta.cos());
             offset.y -= wave.dz * (wave.qa * theta.cos());
         }
@@ -432,7 +582,8 @@ impl WaveSystem {
         let pos = Vec2::new(position.x, position.z);
 
         for wave in &self.derived {
-            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            let theta =
+                (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.wave_clock() * wave.speed;
             let (s, c) = theta.sin_cos();
             let amplitude = wave.amplitude;
             let qa = wave.qa;
@@ -474,7 +625,8 @@ impl WaveSystem {
         let pos = Vec2::new(position.x, position.z);
 
         for wave in &self.derived {
-            let theta = (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.time * wave.speed;
+            let theta =
+                (wave.dx * pos.x + wave.dz * pos.y) * wave.k + self.wave_clock() * wave.speed;
             let (s, c) = theta.sin_cos();
             let amplitude = wave.amplitude;
             let qa = wave.qa;
@@ -668,5 +820,171 @@ mod tests {
         waves.set_height_scale(f32::NAN);
         assert_eq!(waves.height_scale(), 0.0);
         assert!(waves.get_height(Vec3::new(1.0, 0.0, 1.0)).is_finite());
+    }
+
+    /// Stage III / 6.3: the drawn surface is the server's surface. A hand-built
+    /// local spectrum is the negative control — it must not agree with a
+    /// custom shared spec that has a different phase.
+    #[test]
+    fn the_client_height_is_the_shared_surface_height() {
+        let mut spec = OceanSpec::default();
+        spec.time_phase = 1.25;
+        let mut waves = WaveSystem::from_spec(&spec);
+        let mut local = WaveSystem::new(WaveMethod::Gerstner);
+        let point = Vec3::new(3.0, 0.0, 7.0);
+
+        for time in [2.0_f64, 5.5, 31.25] {
+            waves.set_time(time);
+            local.set_time(time);
+            let shared = rfs_core::ocean::surface_height(&spec, time, 3.0, 7.0);
+            assert!(
+                (waves.get_height(point) as f64 - shared).abs() < 2e-3,
+                "client {} != shared {shared} at t={time}",
+                waves.get_height(point)
+            );
+            assert!(
+                (local.get_height(point) as f64 - shared).abs() > 1e-2,
+                "a local wave table without the shared phase looked authoritative"
+            );
+        }
+    }
+
+    /// Stage III / 6.3: the shader gets the shared direction, k, effective
+    /// amplitude and speed verbatim. Its one clock includes the shared phase.
+    #[test]
+    fn the_shader_waves_are_the_shared_spec() {
+        let mut spec = OceanSpec::default();
+        spec.time_phase = -0.5;
+        spec.waves[2] = rfs_core::ocean::OceanWave::new(0.6, -0.8, 42.0, 1.5, 1.1);
+        let waves = WaveSystem::from_spec(&spec);
+        let (packed, speeds) = waves.shader_waves();
+
+        assert_eq!(waves.spec(), Some(&spec));
+        assert!((waves.time() - ocean_time(spec.time_phase as f64) as f32).abs() < 1e-6);
+        for (slot, wave) in spec.waves.iter().enumerate() {
+            assert!((packed[slot][0] - wave.direction_x).abs() < 1e-6);
+            assert!((packed[slot][1] - wave.direction_z).abs() < 1e-6);
+            assert!((packed[slot][2] - std::f32::consts::TAU / wave.wavelength).abs() < 1e-5);
+            assert!((packed[slot][3] - wave.amplitude).abs() < 1e-6);
+            assert_eq!(speeds[slot], wave.angular_frequency);
+        }
+        assert_ne!(
+            (packed, speeds),
+            WaveSystem::new(WaveMethod::Gerstner).shader_waves(),
+            "the local table leaked into an authoritative sea"
+        );
+    }
+
+    /// Stage III / 6.3: a connected client takes the server's clock; a menu
+    /// advances locally. Both paths end at the same door, so a frame cannot
+    /// contain a stamp and an extra dt step.
+    #[test]
+    fn the_server_stamp_replaces_the_frame_step() {
+        let mut spec = OceanSpec::default();
+        spec.time_phase = 0.25;
+        let mut connected = WaveSystem::from_spec(&spec);
+        let mut offline = WaveSystem::from_spec(&spec);
+
+        connected.advance_or_stamp(Duration::from_secs(10), Some(2.0));
+        offline.advance_or_stamp(Duration::from_secs(2), None);
+
+        let expected = ocean_time(2.0 + spec.time_phase as f64) as f32;
+        assert!((connected.time() - expected).abs() < 1e-6);
+        assert!((offline.time() - expected).abs() < 1e-6);
+        assert!(
+            (connected.time() - ocean_time(12.0 + spec.time_phase as f64) as f32).abs() > 1e-3,
+            "the frame dt was added on top of the server stamp"
+        );
+    }
+
+    /// Stage III / 6.3: the CPU and shader clocks wrap at the same hour. A
+    /// long-running client must not drift out of phase with its own normals.
+    #[test]
+    fn the_wave_clock_wraps_where_the_shader_wraps() {
+        let point = Vec3::new(-11.0, 0.0, 19.0);
+        let mut first = WaveSystem::from_spec(&OceanSpec::default());
+        let mut later = WaveSystem::from_spec(&OceanSpec::default());
+        first.set_time(1.25);
+        later.set_time(rfs_core::ocean::OCEAN_TIME_WRAP + 1.25);
+        assert!((later.time() - first.time()).abs() < 1e-5);
+        assert!(
+            (later.get_height(point) - first.get_height(point)).abs() < 1e-3,
+            "the same wrapped instant drew two different surfaces"
+        );
+        assert!(later.time() < rfs_core::ocean::OCEAN_TIME_WRAP as f32);
+    }
+
+    /// Stage III / 6.4: the storm the server drew reshapes the visible sea —
+    /// height AND phase speed — while an explicit calm roll and no weather at
+    /// all must both leave the 6.3 surface untouched.
+    #[test]
+    fn the_weather_reaches_the_visible_spectrum() {
+        use rfs_core::weather::WeatherState;
+
+        let spec = OceanSpec::default();
+        let plain = WaveSystem::from_spec(&spec);
+        let calm = WaveSystem::from_spec_with_weather(&spec, Some(WeatherState::calm()));
+        let storm = WaveSystem::from_spec_with_weather(
+            &spec,
+            Some(WeatherState {
+                storm_force: 0.9,
+                ..WeatherState::calm()
+            }),
+        );
+
+        assert_eq!(plain.shader_waves(), calm.shader_waves());
+        assert_eq!(plain.spec(), Some(&spec));
+        let (plain_packed, plain_speeds) = plain.shader_waves();
+        let (storm_packed, storm_speeds) = storm.shader_waves();
+        for slot in 0..spec.waves.len() {
+            assert!(storm_packed[slot][3] > plain_packed[slot][3]);
+            assert!(storm_speeds[slot] > plain_speeds[slot]);
+            assert!(
+                (storm_packed[slot][2] - plain_packed[slot][2]).abs() < 1e-6,
+                "weather changed the authored wavelength"
+            );
+        }
+        assert!(storm.max_height() > plain.max_height());
+    }
+
+    /// Stage III / 6.4: the negative control. Installing weather and then
+    /// removing it must return to the exact authored sea, and the frame loop's
+    /// repeated offer of an unchanged state must do nothing.
+    #[test]
+    fn removing_weather_restores_the_authored_sea() {
+        use rfs_core::weather::WeatherState;
+
+        let spec = OceanSpec::default();
+        let point = Vec3::new(11.0, 0.0, -6.0);
+        let mut waves = WaveSystem::from_spec(&spec);
+        waves.set_time(4.0);
+        let before = waves.get_height(point);
+        let before_max = waves.max_height();
+        let before_shader = waves.shader_waves();
+
+        let storm = WeatherState {
+            storm_force: 0.9,
+            ..WeatherState::calm()
+        }
+        .sanitized();
+        waves.set_weather(Some(storm));
+        assert_eq!(waves.weather(), Some(storm));
+        assert!(
+            waves.max_height() > before_max,
+            "the storm did not raise the sea"
+        );
+
+        // Same state again: the frame loop offers it every tick.
+        let raised = waves.get_height(point);
+        let raised_shader = waves.shader_waves();
+        waves.set_weather(Some(storm));
+        assert_eq!(waves.get_height(point), raised);
+        assert_eq!(waves.shader_waves(), raised_shader);
+
+        waves.set_weather(None);
+        assert_eq!(waves.weather(), None);
+        assert_eq!(waves.spec(), Some(&spec));
+        assert!((waves.get_height(point) - before).abs() < 1e-5);
+        assert_eq!(waves.shader_waves(), before_shader);
     }
 }

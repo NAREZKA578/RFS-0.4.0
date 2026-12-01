@@ -22,6 +22,7 @@ pub(crate) struct VulkanAllocation {
 }
 
 impl VulkanAllocation {
+    #[allow(dead_code)] // kept for the mapping contract; not every backend path asks
     pub fn is_mapped(&self) -> bool {
         self.mapped_ptr != 0
     }
@@ -37,6 +38,11 @@ struct MemoryPage {
     memory: vk::DeviceMemory,
     size: u64,
     memory_type_index: u32,
+    /// Whether this page was allocated with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT`.
+    /// A buffer created for shader device addresses cannot be bound to a page
+    /// without it; keep those pages in a separate pool instead of hoping every
+    /// page happens to carry the flag.
+    device_address: bool,
     free_runs: Vec<FreeRun>,
     live: HashMap<u64, u64>, // offset -> size
     used_bytes: u64,
@@ -192,12 +198,28 @@ impl MemoryAllocator {
         true
     }
 
-    fn create_page(&self, size: u64, memory_type_index: u32) -> RhiResult<MemoryPage> {
-        let allocate_info = vk::MemoryAllocateInfo {
+    fn create_page(
+        &self,
+        size: u64,
+        memory_type_index: u32,
+        device_address: bool,
+    ) -> RhiResult<MemoryPage> {
+        // VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT requires the memory behind
+        // the buffer to be allocated with this flag in the pNext chain. It is a
+        // property of the VkDeviceMemory object, so staging/texture pages must
+        // not silently inherit it from a buffer page sharing the same type.
+        let mut allocate_info = vk::MemoryAllocateInfo {
             allocation_size: size,
             memory_type_index,
             ..Default::default()
         };
+        let flags_info = vk::MemoryAllocateFlagsInfo {
+            flags: vk::MemoryAllocateFlags::DEVICE_ADDRESS,
+            ..Default::default()
+        };
+        if device_address {
+            allocate_info.p_next = &flags_info as *const _ as *const std::ffi::c_void;
+        }
         let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
             .map_err(|e| vk_fail(e, "allocate device memory page"))?;
 
@@ -226,6 +248,7 @@ impl MemoryAllocator {
             memory,
             size,
             memory_type_index,
+            device_address,
             free_runs: vec![FreeRun { offset: 0, size }],
             live: HashMap::new(),
             used_bytes: 0,
@@ -240,6 +263,7 @@ impl MemoryAllocator {
         alignment: u64,
         allowed_bits: u32,
         required: MemoryPropertyFlags,
+        device_address: bool,
     ) -> RhiResult<VulkanAllocation> {
         if size == 0 {
             return Err(RhiError::BackendError(
@@ -261,9 +285,12 @@ impl MemoryAllocator {
             .lock()
             .map_err(|_| RhiError::BackendError("vulkan memory allocator lock poisoned".into()))?;
 
-        // Try existing pages of same memory type.
+        // Try existing pages of the same memory type and the same device-address
+        // contract. A page without the allocation flag cannot serve a buffer
+        // that needs shader device addresses.
         for page in state.pages.iter_mut() {
-            if page.memory_type_index != memory_type_index {
+            if page.memory_type_index != memory_type_index || page.device_address != device_address
+            {
                 continue;
             }
             if let Some(offset) = Self::allocate_from_page(page, alloc_size, align) {
@@ -284,7 +311,7 @@ impl MemoryAllocator {
 
         // Create a new page.
         let page_size = self.page_size_for(memory_type_index, alloc_size);
-        let mut page = self.create_page(page_size, memory_type_index)?;
+        let mut page = self.create_page(page_size, memory_type_index, device_address)?;
         let offset = Self::allocate_from_page(&mut page, alloc_size, align).ok_or_else(|| {
             RhiError::BackendError("fresh page could not satisfy allocation".into())
         })?;
@@ -474,6 +501,7 @@ mod tests {
             memory: vk::DeviceMemory::null(),
             size,
             memory_type_index: 0,
+            device_address: false,
             free_runs: vec![FreeRun { offset: 0, size }],
             live: HashMap::new(),
             used_bytes: 0,

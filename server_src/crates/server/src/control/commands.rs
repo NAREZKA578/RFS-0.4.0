@@ -16,7 +16,7 @@ use super::banlist::BanList;
 use super::journal::{ActionJournal, Entry};
 use super::ring::{level_rank, LogEvent, LogRing};
 use super::status::{PlayerStatus, ServerStatus};
-use crate::config::{ControlConfig, MatchConfig, VoteKickConfig};
+use crate::config::{ControlConfig, MatchConfig, VoteKickConfig, WeatherConfig};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -43,6 +43,8 @@ pub const COMMANDS: &[&str] = &[
     "ban",
     "unban",
     "banlist",
+    // SEC-04 / CTRL-05: rotate the door's own token in a running server.
+    "rotate_token",
     // stage 4
     "end_match",
     "start_match",
@@ -74,6 +76,9 @@ pub struct RedactedConfig {
     pub allow_unsigned: bool,
     pub vote_kick: VoteKickConfig,
     pub control: ControlConfig,
+    /// Stage III / 6.4: the seed the running match drew from. A reload cannot
+    /// re-roll a live match, so a changed seed is a restart requirement.
+    pub weather: WeatherConfig,
 }
 
 /// What a command produces. A read produces data; `watch` produces data
@@ -104,18 +109,40 @@ pub enum Request {
     Net,
     Players,
     Config,
-    Log { tail: usize, min_rank: Option<u8> },
-    Watch { topics: Vec<String> },
+    Log {
+        tail: usize,
+        min_rank: Option<u8>,
+    },
+    Watch {
+        topics: Vec<String>,
+    },
     // stage 2
-    Say { text: String },
-    Kick { player: u32, reason: String },
-    Stop { delay_s: u64 },
+    Say {
+        text: String,
+    },
+    Kick {
+        player: u32,
+        reason: String,
+    },
+    Stop {
+        delay_s: u64,
+    },
     Reload,
-    Audit { tail: usize },
+    Audit {
+        tail: usize,
+    },
     // stage 3
-    Ban { target: String, reason: String },
-    Unban { target: String },
+    Ban {
+        target: String,
+        reason: String,
+    },
+    Unban {
+        target: String,
+    },
     BanList,
+    /// SEC-04: replace the control token. The listener writes the new value
+    /// and swaps its shared copy only after the write succeeds.
+    RotateToken,
     // stage 4
     EndMatch,
     StartMatch,
@@ -144,6 +171,7 @@ pub fn parse_request(cmd: &str, args: Option<&Value>) -> Result<Request, Refusal
         "ban" => parse_ban(args),
         "unban" => parse_unban(args),
         "banlist" => parse_banlist(args),
+        "rotate_token" => Ok(Request::RotateToken),
         // stage 4
         "end_match" => Ok(Request::EndMatch),
         "start_match" => Ok(Request::StartMatch),
@@ -455,14 +483,13 @@ pub fn dispatch(
         | Request::Stop { .. }
         | Request::Reload
         | Request::Ban { .. }
-        | Request::Unban { .. } => Err(bad_arguments(
+        | Request::Unban { .. }
+        | Request::RotateToken => Err(bad_arguments(
             "a mutating command reached the read path; the listener must route it first",
         )),
-        Request::EndMatch { .. } | Request::StartMatch { .. } | Request::RestartMatch { .. } => {
-            Err(bad_arguments(
-                "a match-lifecycle command reached the read path; the listener must route it first",
-            ))
-        }
+        Request::EndMatch | Request::StartMatch | Request::RestartMatch => Err(bad_arguments(
+            "a match-lifecycle command reached the read path; the listener must route it first",
+        )),
     }
 }
 
@@ -660,6 +687,12 @@ pub fn reload_decide(
     if file.allow_unsigned != running.allow_unsigned {
         restart_required.push("allow_unsigned");
     }
+    // Weather is drawn ONCE at match start: changing its seed mid-match would
+    // leave clients sailing under the old storm while the file claims a new
+    // one. It is a restart, never an applied change.
+    if file.weather != running.weather {
+        restart_required.push("weather.seed");
+    }
     let rc = &running.control;
     let fc = &file.control;
     if fc.enabled != rc.enabled {
@@ -685,6 +718,12 @@ pub fn reload_decide(
     }
     if fc.bad_token_cooldown_s != rc.bad_token_cooldown_s {
         restart_required.push("control.bad_token_cooldown_s");
+    }
+    if fc.hello_timeout_s != rc.hello_timeout_s {
+        restart_required.push("control.hello_timeout_s");
+    }
+    if fc.max_watchers != rc.max_watchers {
+        restart_required.push("control.max_watchers");
     }
     if fc.action_log_file != rc.action_log_file {
         restart_required.push("control.action_log_file");
@@ -744,6 +783,7 @@ mod commands_tests {
             allow_unsigned: false,
             vote_kick: VoteKickConfig::default(),
             control: ControlConfig::default(),
+            weather: WeatherConfig::default(),
         }
     }
 
@@ -1181,6 +1221,21 @@ mod commands_tests {
         );
     }
 
+    /// Stage III / 6.4: a new weather seed cannot silently re-roll a live
+    /// match — the clients already sailed under the old one.
+    #[test]
+    fn a_changed_weather_seed_requires_a_restart() {
+        let file = file_with(None, true, "key", ControlConfig::default());
+        let mut changed = file.clone();
+        changed.weather.seed = Some(4242);
+        let decision = reload_decide(&redacted(), &Some("key".into()), &changed);
+        assert!(decision.restart_required.contains(&"weather.seed"));
+        assert!(
+            decision.applied.is_empty(),
+            "weather is never adopted between ticks"
+        );
+    }
+
     /// A file-shaped MatchConfig for the diff tests: only the groups the
     /// decision reads (vote_kick, auth_token, allow_unsigned, control).
     fn file_with(
@@ -1194,6 +1249,7 @@ mod commands_tests {
             allow_unsigned,
             auth_token: Some(auth_token.into()),
             control,
+            weather: WeatherConfig::default(),
         }
     }
 

@@ -92,7 +92,7 @@ impl TextureDesc {
                         self.depth
                     )));
                 }
-                if self.array_layers < 6 || self.array_layers % 6 != 0 {
+                if self.array_layers < 6 || !self.array_layers.is_multiple_of(6) {
                     return Err(RhiError::ValidationError(format!(
                         "cube texture array_layers must be a positive multiple of 6 (got {})",
                         self.array_layers

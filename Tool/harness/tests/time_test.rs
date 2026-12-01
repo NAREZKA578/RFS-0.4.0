@@ -46,7 +46,10 @@ fn duration_since_self() {
 fn duration_since_other_is_less() {
     let t = Tick::new(10);
     let d = t.duration_since(Tick::new(0));
-    assert_eq!(d.as_millis(), 10 * TICK_DURATION_MS as u128);
+    // `TICK_DURATION_MS` is only a rounded display constant (33 ms). The
+    // authoritative tick is 33_333_333 ns, so ten ticks are 333 ms, not 330.
+    assert_eq!(d.as_nanos(), 10 * TICK_DURATION.as_nanos());
+    assert_eq!(d.as_millis(), 333);
 }
 
 #[test]

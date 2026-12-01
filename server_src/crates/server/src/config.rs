@@ -9,9 +9,11 @@
 //! operator did not configure.
 
 use anyhow::{Context, Result};
+use rfs_core::weather::WeatherState;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The file's path default: the working directory, the way `--ships` defaults
 /// to the current match.
@@ -46,6 +48,37 @@ pub struct MatchConfig {
     /// loopback only.
     #[serde(default)]
     pub control: ControlConfig,
+    /// Stage III / 6.4: one weather for the whole match, drawn once at start.
+    #[serde(default)]
+    pub weather: WeatherConfig,
+}
+
+/// Stage III / 6.4: the seed behind the one weighted draw.
+///
+/// An absent seed is a fresh clock-derived roll every start: a new match
+/// really is a new sea. Naming a seed pins the weather so two runs (or two
+/// servers in a test) can be compared — but it remains ONE draw at start,
+/// never a per-tick drift and never a per-player choice.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct WeatherConfig {
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+impl WeatherConfig {
+    /// Draw the match weather. The seed is resolved here and recorded in the
+    /// state itself, so a log line or a client can prove which roll was used.
+    pub fn draw(&self) -> WeatherState {
+        let seed = self.seed.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                // A clock before the epoch cannot name a wall-clock seed.
+                // Zero is a fixed roll, still drawn once at match start.
+                .unwrap_or(0)
+        });
+        WeatherState::from_seed(seed)
+    }
 }
 
 /// The control door's knobs (plan section 5 + А.1 item 4). The numbers here
@@ -79,6 +112,16 @@ pub struct ControlConfig {
     pub max_bad_tokens: u32,
     /// How long the pause lasts once tripped (plan: 60 s).
     pub bad_token_cooldown_s: u64,
+    /// CTRL-02: how long a connection may sit on the door without sending a
+    /// hello before its permit is taken back. Defaults keep old config files
+    /// valid; zero is refused by `validate_control`.
+    #[serde(default = "default_hello_timeout_s")]
+    pub hello_timeout_s: u64,
+    /// CTRL-03: maximum `watch` feeds one connection may open. Every feed is
+    /// a task with two broadcast receivers, so an unbounded client could
+    /// multiply the door's work without sending another command.
+    #[serde(default = "default_max_watchers")]
+    pub max_watchers: usize,
     /// The action journal's file name (stage 2, А.2 item 6), resolved
     /// relative to the config file's directory like `token_file`. `None`
     /// keeps the default name; a blank string is refused by
@@ -102,10 +145,20 @@ impl Default for ControlConfig {
             commands_per_second: 20,
             max_bad_tokens: 5,
             bad_token_cooldown_s: 60,
+            hello_timeout_s: default_hello_timeout_s(),
+            max_watchers: default_max_watchers(),
             action_log_file: None,
             ban_file: None,
         }
     }
+}
+
+fn default_hello_timeout_s() -> u64 {
+    5
+}
+
+fn default_max_watchers() -> usize {
+    8
 }
 
 /// The VoteKick feature: master switch, counting rule and window rule.
@@ -253,6 +306,15 @@ impl MatchConfig {
             }
             if c.bad_token_cooldown_s == 0 {
                 anyhow::bail!("control.bad_token_cooldown_s must be at least 1");
+            }
+            if c.hello_timeout_s == 0 {
+                anyhow::bail!("control.hello_timeout_s must be at least 1");
+            }
+            if c.max_watchers == 0 {
+                anyhow::bail!("control.max_watchers must be at least 1");
+            }
+            if c.max_watchers > 64 {
+                anyhow::bail!("control.max_watchers {} exceeds 64", c.max_watchers);
             }
             if let Some(file) = &c.token_file {
                 if file.trim().is_empty() {
@@ -592,5 +654,33 @@ mod config_tests {
         let second = MatchConfig::load(&path)
             .expect("the seeded file must pass the same gate a later start runs");
         assert_eq!(first, second);
+    }
+
+    // ---- the weather section (stage III / 6.4) ----
+
+    /// A named seed pins the one draw: the operator can reproduce a storm,
+    /// and two processes given the same file must agree on it exactly.
+    #[test]
+    fn a_pinned_weather_seed_draws_the_same_match_weather() {
+        let pinned = WeatherConfig { seed: Some(1234) };
+        assert_eq!(pinned.draw(), WeatherState::from_seed(1234));
+        assert_eq!(pinned.draw(), pinned.draw());
+    }
+
+    /// An old config with no weather section keeps loading, and its weather
+    /// defaults to a fresh roll rather than a silent permanent calm.
+    #[test]
+    fn a_file_without_the_weather_section_still_rolls_one() {
+        let dir = temp_dir("no-weather");
+        let path = dir.join("server_config.json");
+        let text = r#"{"vote_kick": {"enabled": false, "min_votes": 2, "majority": 0.5, "window_ticks": 10}, "allow_unsigned": true}"#;
+        std::fs::write(&path, text).expect("fixture file is writable");
+        let config = MatchConfig::load(&path).expect("an old file loads");
+        assert_eq!(config.weather, WeatherConfig::default());
+        assert_eq!(config.weather.seed, None);
+        // The draw is formed at match start, not at config load: this only
+        // asserts that the absent field does not disable the roll.
+        let drawn = config.weather.draw();
+        assert_eq!(drawn, WeatherState::from_seed(drawn.seed));
     }
 }

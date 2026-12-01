@@ -1075,6 +1075,7 @@ impl Device {
     /// The attachment order has to match the render pass: the colour view is
     /// attachment 0 and the depth view is attachment 1, which is what
     /// `presentation_render_pass_with_depth` sets up.
+    #[allow(clippy::too_many_arguments)] // the attachment set is the API
     pub fn swapchain_image_framebuffer_with_depth(
         &self,
         render_pass: &RenderPass,

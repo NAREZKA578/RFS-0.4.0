@@ -8,10 +8,10 @@ use crate::snapshot::{
     SnapshotInterpolator, LAYER_COUNT, LAYER_PROJECTILE, MAX_ENTITIES_PER_SNAPSHOT,
     MAX_PROJECTILES_PER_SNAPSHOT,
 };
+use crate::socket::bind_udp_socket;
 use parking_lot::{Mutex, RwLock};
 use rfs_core::packet::*;
 use rfs_core::time::{Tick, TICK_DURATION, TICK_RATE};
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -128,6 +128,11 @@ const CLIENT_OUTBOX_QUEUE_LIMIT: usize = 32768;
 /// length prefix from an OOM allocation; the same guard belongs on the
 /// length of the bytes we are about to hand to a deserializer, whatever that
 /// deserializer frames.
+///
+/// Stage II: `postcard::from_bytes` ignores trailing bytes, so a valid frame
+/// followed by arbitrary garbage used to decode successfully. The wire
+/// contract is one message per payload slice; `take_from_bytes` exposes the
+/// remainder, and a non-empty remainder is now a decode failure.
 fn deserialize_capped<T: serde::de::DeserializeOwned>(
     payload: &[u8],
     cap: u64,
@@ -138,7 +143,14 @@ fn deserialize_capped<T: serde::de::DeserializeOwned>(
             payload.len()
         ))));
     }
-    postcard::from_bytes(payload).map_err(encoding_error)
+    let (value, rest) = postcard::take_from_bytes::<T>(payload).map_err(encoding_error)?;
+    if !rest.is_empty() {
+        return Err(bincode::Error::new(bincode::ErrorKind::Custom(format!(
+            "{} trailing bytes after the decoded payload",
+            rest.len()
+        ))));
+    }
+    Ok(value)
 }
 
 fn deserialize_limited<T: serde::de::DeserializeOwned>(
@@ -404,6 +416,10 @@ pub struct NetClient {
     /// draw the world and could not explain a shell vanishing at a rock it
     /// had never heard of.
     map_description: Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+    /// Stage III / 6.4: the authoritative match weather as the server told
+    /// it. Not a local preference: the drawn sea, fog and spotting horizon
+    /// all read this one value.
+    weather: Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
     /// Bug №700: the shared secret with the server; `None` is the unsigned
     /// dialect. Taken from `ClientConfig::auth_token` once, at construction.
     auth_key: Option<Vec<u8>>,
@@ -490,6 +506,10 @@ pub struct ClientConfig {
     pub tick_rate: u32,
     pub max_bandwidth_bps: f64,
     pub enable_bandwidth_limit: bool,
+    /// Stage I: opt-in cap on bytes received per bandwidth window. Checked
+    /// before auth or parsing, so a datagram flood cannot buy work at all.
+    pub max_inbound_bps: f64,
+    pub enable_inbound_limit: bool,
     pub player_name: String,
     pub build_version: String,
     /// Bug №700: the shared secret with the server. `None` or blank is the
@@ -510,6 +530,8 @@ impl Default for ClientConfig {
             tick_rate: TICK_RATE,
             max_bandwidth_bps: 512.0 * 1024.0,
             enable_bandwidth_limit: false,
+            max_inbound_bps: crate::limits::DEFAULT_MAX_INBOUND_BPS,
+            enable_inbound_limit: false,
             player_name: "Player".to_string(),
             build_version: env!("CARGO_PKG_VERSION").to_string(),
             auth_token: None,
@@ -579,28 +601,6 @@ pub enum ClientEvent {
     Error {
         error: String,
     },
-}
-
-fn bind_udp_socket(
-    addr: SocketAddr,
-    send_buffer_size: usize,
-    recv_buffer_size: usize,
-) -> Result<UdpSocket, std::io::Error> {
-    let domain = if addr.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    if addr.is_ipv6() {
-        let _ = socket.set_only_v6(false);
-    }
-    let _ = socket.set_send_buffer_size(send_buffer_size);
-    let _ = socket.set_recv_buffer_size(recv_buffer_size);
-    socket.set_nonblocking(true)?;
-    socket.bind(&SockAddr::from(addr))?;
-    let std_socket: std::net::UdpSocket = socket.into();
-    UdpSocket::from_std(std_socket)
 }
 
 impl NetClient {
@@ -676,6 +676,7 @@ impl NetClient {
             resync_requests: ResyncRequestChannel::new(),
             resync_requests_sent: Arc::new(AtomicU64::new(0)),
             map_description: Arc::new(RwLock::new(None)),
+            weather: Arc::new(RwLock::new(None)),
             // Bug №700: one key for the client's whole life; blank means the
             // unsigned dialect, same rule the server applies to its token.
             auth_key: config
@@ -694,6 +695,19 @@ impl NetClient {
     pub fn connect(&self) {
         *self.running.lock() = true;
         *self.connect_attempt.lock() = Some(Instant::now());
+        // Stage I: a connect() call is the client's session boundary. The
+        // server's outbound counter belongs to the SERVER instance, not to
+        // this client: after a server restart it starts again at 1, and a
+        // window left over from the previous instance would reject every
+        // handshake datagram before the Challenge could ever be parsed.
+        // Reset here (on our own state change), never from an inbound packet.
+        self.server_replay.lock().reset();
+        // A reconnect on the same NetClient must be a fresh session from the
+        // event consumer's point of view. `disconnect()` intentionally leaves
+        // the last connection id behind (it is still useful as diagnostics),
+        // so clear it here; otherwise the next ConnectAccept would see
+        // `already == true` and suppress `ClientEvent::Connected` forever.
+        *self.connection_id.lock() = None;
         self.start_outbox_writer();
         self.start_receive_loop();
         self.start_send_loop();
@@ -1137,6 +1151,11 @@ impl NetClient {
         // limiter as well.
         let limiter = self.bandwidth_limiter.clone();
         let limit_enabled = self.config.enable_bandwidth_limit;
+        let inbound_cap = if self.config.enable_inbound_limit {
+            self.config.max_inbound_bps
+        } else {
+            f64::INFINITY
+        };
         let running = self.running.clone();
         let event_sender = self.event_sender.clone();
         // Bug №175: the receive loop publishes full snapshots into the
@@ -1170,6 +1189,8 @@ impl NetClient {
         let resync_requests_sent = self.resync_requests_sent.clone();
         // Bug №698: the world description, stored as it arrives.
         let map_description = self.map_description.clone();
+        // Stage III / 6.4: the match weather, stored as the server tells it.
+        let weather = self.weather.clone();
         let connect_attempt = self.connect_attempt.clone();
         // Bug №700: the key and the replay window go with the loop; every
         // datagram opens its block before any packet parsing.
@@ -1187,7 +1208,10 @@ impl NetClient {
                 match socket.recv(&mut buf).await {
                     Ok(len) => {
                         let datagram = &buf[..len];
-                        bandwidth_tracker.record_received(len);
+                        if !bandwidth_tracker.admit_received(len, inbound_cap) {
+                            debug!("inbound bandwidth budget refused a {len}-byte datagram");
+                            continue;
+                        }
 
                         // Bug №700: the framing of the wire is one block in
                         // front of the packet, in every dialect. The server's
@@ -1250,6 +1274,8 @@ impl NetClient {
                             &resync_requests_sent,
                             // Bug №698: the world description lands here.
                             &map_description,
+                            // Stage III / 6.4: the authoritative weather.
+                            &weather,
                             &running,
                             &bandwidth_tracker,
                             &limiter,
@@ -1316,6 +1342,61 @@ impl NetClient {
     // bundled into a context struct, to keep the borrow scopes of the
     // individual locks narrow and obvious at each use site.
     #[allow(clippy::too_many_arguments)]
+    /// Bug №698 / Stage I: one storage path for the direct and the fragmented
+    /// MapDescription. Large maps are fragmented by the server; dropping them
+    /// in the reassembly arm left a connected client with no world at all.
+    fn store_map_description(
+        bytes: &[u8],
+        map_description: &Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+    ) -> Result<(), ConnectionError> {
+        let packet: MapDescriptionPacket = deserialize_limited(bytes)?;
+        *map_description.write() = Some(rfs_core::world::MapDescription {
+            name: packet.name,
+            bounds_min: packet.bounds_min,
+            bounds_max: packet.bounds_max,
+            obstacles: packet.obstacles,
+        });
+        Ok(())
+    }
+
+    /// Stage III / 6.4: the single storage path for the server's Weather state.
+    /// Weather is a few bytes and is never fragmented; the derived fields
+    /// (visibility above all) are ALWAYS recomputed here — the wire is
+    /// untrusted, and two clients must not draw different horizons from the
+    /// same packet.
+    fn store_weather(
+        bytes: &[u8],
+        weather: &Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
+    ) -> Result<(), ConnectionError> {
+        let packet: WeatherPacket = deserialize_limited(bytes)?;
+        *weather.write() = Some(packet.weather.sanitized());
+        Ok(())
+    }
+
+    /// Stage I: the identity pre-check shared by the echo-carrying inbound
+    /// types. It must be called before ANY header bookkeeping: a stale
+    /// Disconnect or a stranger's HeartbeatAck may not move our remote ACK,
+    /// reliable high-water mark or send ledgers just because its branch later
+    /// refuses to act on the payload.
+    fn session_echo_matches(
+        packet_type: PacketType,
+        payload: &[u8],
+        expected: Option<u128>,
+    ) -> bool {
+        match packet_type {
+            PacketType::Disconnect => deserialize_limited::<DisconnectPacket>(payload)
+                .is_ok_and(|packet| Some(packet.session) == expected),
+            PacketType::Heartbeat | PacketType::HeartbeatAck => {
+                deserialize_limited::<HeartbeatPacket>(payload)
+                    .is_ok_and(|packet| Some(packet.session) == expected)
+            }
+            // ConnectAccept establishes the session; other types carry no
+            // echo to verify, so they are not gated here.
+            _ => true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn handle_received_packet(
         socket: &Arc<UdpSocket>,
         connection: &Arc<Mutex<Option<Connection>>>,
@@ -1355,6 +1436,8 @@ impl NetClient {
         resync_requests_sent: &Arc<AtomicU64>,
         // Bug №698: where the world's static description is stored.
         map_description: &Arc<RwLock<Option<rfs_core::world::MapDescription>>>,
+        // Stage III / 6.4: where the match weather is stored.
+        weather: &Arc<RwLock<Option<rfs_core::weather::WeatherState>>>,
         running: &Arc<Mutex<bool>>,
         bandwidth: &BandwidthTracker,
         // Bug №169: the HeartbeatAck answer leaves through the limiter too.
@@ -1376,6 +1459,17 @@ impl NetClient {
 
         let (header, payload) = deserialize_packet(data)?;
 
+        let packet_type = match PacketType::from_u8(header.packet_type) {
+            Some(packet_type) => packet_type,
+            None => return Err(ConnectionError::InvalidPacketType(header.packet_type)),
+        };
+
+        // Stage I: identity first, bookkeeping second. See the helper's doc.
+        let expected_session = connection.lock().as_ref().map(|conn| conn.session());
+        if !Self::session_echo_matches(packet_type, payload, expected_session) {
+            return Ok(());
+        }
+
         // Bug №77: keep the peer connection's view of the server sequence so
         // outbound headers (Input, Heartbeat) carry a real ack and the server
         // can GC its reliable queue instead of pinning it at the window cap.
@@ -1392,11 +1486,6 @@ impl NetClient {
             } else {
                 None
             }
-        };
-
-        let packet_type = match PacketType::from_u8(header.packet_type) {
-            Some(packet_type) => packet_type,
-            None => return Err(ConnectionError::InvalidPacketType(header.packet_type)),
         };
 
         match packet_type {
@@ -1760,6 +1849,9 @@ impl NetClient {
                                 );
                             }
                         }
+                        PacketType::MapDescription => {
+                            Self::store_map_description(&bytes, map_description)?;
+                        }
                         other => {
                             debug!("Fragment for unsupported packet type: {:?}", other);
                         }
@@ -1775,13 +1867,12 @@ impl NetClient {
                 // interpreted: what to do with it is the client's business
                 // (draw it, collide against it), and the network layer's job
                 // is to make sure the client HAS it.
-                let packet: MapDescriptionPacket = deserialize_limited(payload)?;
-                *map_description.write() = Some(rfs_core::world::MapDescription {
-                    name: packet.name,
-                    bounds_min: packet.bounds_min,
-                    bounds_max: packet.bounds_max,
-                    obstacles: packet.obstacles,
-                });
+                Self::store_map_description(payload, map_description)?;
+            }
+            PacketType::Weather => {
+                // Stage III / 6.4: the authoritative match weather. A small
+                // direct datagram, stored on the same path every client uses.
+                Self::store_weather(payload, weather)?;
             }
             PacketType::InputAck => {
                 let ack: InputAckPacket = deserialize_limited(payload)?;
@@ -2816,6 +2907,13 @@ impl NetClient {
     /// after the accept, before the first snapshot.
     pub fn map_description(&self) -> Option<rfs_core::world::MapDescription> {
         self.map_description.read().clone()
+    }
+
+    /// Stage III / 6.4: the match weather as the server told it. `None` until
+    /// the accept-time packet arrives; a client with no weather never invents
+    /// one — that is the negative control for every renderer effect.
+    pub fn weather(&self) -> Option<rfs_core::weather::WeatherState> {
+        *self.weather.read()
     }
 
     /// The last tick applied per layer. Both drop counters measure zero, so the
@@ -3936,6 +4034,139 @@ mod auth_pair_tests {
         );
         client.disconnect(DisconnectReason::ClientQuit);
     }
+
+    const SHARED_SECRET: &str = "the shared secret";
+
+    async fn signed_server() -> NetServer {
+        let server = NetServer::new(ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("server bind");
+        server.set_auth_token(Some(SHARED_SECRET.to_string()));
+        server.start();
+        server
+    }
+
+    async fn signed_client(addr: SocketAddr) -> (NetClient, mpsc::Receiver<ClientEvent>) {
+        let client = NetClient::new(ClientConfig {
+            server_addr: addr,
+            player_name: "stage-i-test".to_string(),
+            auth_token: Some(SHARED_SECRET.to_string()),
+            ..ClientConfig::default()
+        })
+        .await
+        .expect("client create");
+        let rx = client.get_event_receiver().expect("event receiver");
+        (client, rx)
+    }
+
+    async fn wait_for_connected(rx: &mut mpsc::Receiver<ClientEvent>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!left.is_zero(), "Connected: timed out");
+            match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Some(ClientEvent::Connected { .. })) => return,
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("Connected: event channel closed"),
+                Err(_) => panic!("Connected: timed out"),
+            }
+        }
+    }
+
+    /// Stage I, acceptance: the first ConnectAccept is not a replay of the
+    /// Challenge even though both are the first datagram of their old,
+    /// separate counters. The handshake must complete without relying on a
+    /// later retransmit happening to advance the sequence.
+    #[tokio::test]
+    async fn a_signed_handshake_completes_without_a_resend_being_needed() {
+        let server = signed_server().await;
+        let (client, mut rx) = signed_client(server.local_addr().unwrap()).await;
+        client.connect();
+        wait_for_connected(&mut rx).await;
+        assert_eq!(server.connection_count(), 1);
+        client.disconnect(DisconnectReason::ClientQuit);
+        server.stop();
+    }
+
+    /// Stage I: reconnecting from the same UDP address used to restart the
+    /// per-connection HMAC counter behind the client's replay window.
+    #[tokio::test]
+    async fn a_signed_client_can_reconnect_from_the_same_address() {
+        let server = signed_server().await;
+        let (client, mut rx) = signed_client(server.local_addr().unwrap()).await;
+
+        client.connect();
+        wait_for_connected(&mut rx).await;
+        client.disconnect(DisconnectReason::ClientQuit);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        client.connect();
+        wait_for_connected(&mut rx).await;
+        assert_eq!(
+            server.connection_count(),
+            1,
+            "a second connect on the same socket must be admitted, not replayed away"
+        );
+        client.disconnect(DisconnectReason::ClientQuit);
+        server.stop();
+    }
+
+    /// Stage I: moving to a different server instance with the same token
+    /// starts that instance's counter at 1 again. A window carried over from
+    /// the previous instance must not reject the new handshake.
+    #[tokio::test]
+    async fn a_signed_client_can_handshake_with_a_new_server_instance() {
+        let first = signed_server().await;
+        let (client, mut rx) = signed_client(first.local_addr().unwrap()).await;
+        client.connect();
+        wait_for_connected(&mut rx).await;
+        client.disconnect(DisconnectReason::ClientQuit);
+        first.stop();
+
+        let second = signed_server().await;
+        let (next_client, mut next_rx) = signed_client(second.local_addr().unwrap()).await;
+        next_client.connect();
+        wait_for_connected(&mut next_rx).await;
+        assert_eq!(second.connection_count(), 1);
+        next_client.disconnect(DisconnectReason::ClientQuit);
+        second.stop();
+    }
+
+    /// Stage I: `connect()` resets the client's inbound window at the session
+    /// boundary, so a high-water mark inherited from an earlier instance
+    /// cannot make the new server's low sequences look stale.
+    #[tokio::test]
+    async fn a_stale_client_window_does_not_block_a_fresh_connect() {
+        let server = signed_server().await;
+        let (client, mut rx) = signed_client(server.local_addr().unwrap()).await;
+
+        {
+            let mut window = client.server_replay.lock();
+            assert!(window.accept(900));
+        }
+        client.connect();
+        wait_for_connected(&mut rx).await;
+        assert_eq!(server.connection_count(), 1);
+        client.disconnect(DisconnectReason::ClientQuit);
+        server.stop();
+    }
+
+    /// Stage I: the boundary is one-way. After the Accept has been consumed,
+    /// another datagram with that same sequence is a genuine replay and is
+    /// refused by the very window that admitted the original.
+    #[test]
+    fn a_delivered_connect_accept_cannot_be_delivered_twice() {
+        let mut window = crate::auth::ReplayWindow::default();
+        assert!(window.accept(1), "ConnectChallenge at seq 1 arrives first");
+        assert!(window.accept(2), "ConnectAccept consumes the next sequence");
+        assert!(
+            !window.accept(2),
+            "a second datagram with the Accept's sequence is a replay"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4126,6 +4357,114 @@ mod map_description_tests {
 }
 
 #[cfg(test)]
+mod weather_sync_tests {
+    //! Stage III / 6.4: the weather is a match state, not a client effect.
+    //! Every client gets the same roll at the same accept door as the map,
+    //! and a server that never rolled one must not let a client invent it.
+
+    use super::*;
+    use crate::{NetServer, ServerConfig};
+    use rfs_core::weather::{WeatherKind, WeatherState, WEATHER_BASE_VISIBILITY};
+    use std::time::Duration;
+
+    fn storm() -> WeatherState {
+        WeatherState {
+            seed: 0x5745_5448_5253_5401,
+            kind: WeatherKind::Storm,
+            storm_force: 0.9,
+            wind_x: 0.6,
+            wind_z: -0.8,
+            wind_speed: 27.0,
+            precipitation: 0.9,
+            fog: 0.5,
+            visibility: WEATHER_BASE_VISIBILITY,
+        }
+        .sanitized()
+    }
+
+    async fn pair(weather: Option<WeatherState>) -> (NetServer, NetClient) {
+        let server = NetServer::new(ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("server bind");
+        if let Some(weather) = weather {
+            server.set_weather(weather);
+        }
+        let addr = server.local_addr().expect("server local_addr");
+        server.start();
+
+        let client = NetClient::new(ClientConfig {
+            server_addr: addr,
+            player_name: "weather-test".to_string(),
+            ..ClientConfig::default()
+        })
+        .await
+        .expect("client create");
+        client.connect();
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn a_connected_client_receives_the_exact_match_weather() {
+        let expected = storm();
+        let (_server, client) = pair(Some(expected)).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let received = loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!left.is_zero(), "weather: timed out before accept");
+            if let Some(weather) = client.weather() {
+                break weather;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        assert_eq!(received, expected, "the client drew a different storm");
+        assert_eq!(received.kind, WeatherKind::Storm);
+        assert_eq!(received.seed, expected.seed);
+        assert_eq!(
+            received.detection_range(9000.0),
+            expected.detection_range(9000.0)
+        );
+
+        client.disconnect(DisconnectReason::ClientQuit);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_weather_does_not_let_the_client_invent_one() {
+        let (server, client) = pair(None).await;
+
+        // Weather rides behind ConnectAccept: wait for the whole handshake
+        // (and its retries) before trusting the absence.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(
+            client.weather().is_none(),
+            "a server with no weather must not give the client a storm"
+        );
+        assert_eq!(server.connection_count(), 1);
+        assert!(server.weather().is_none());
+        client.disconnect(DisconnectReason::ClientQuit);
+    }
+
+    #[test]
+    fn the_client_recomputes_visibility_instead_of_trusting_the_packet() {
+        // A tampered packet claims infinite sight. The stored state must derive
+        // its own horizon from fog/rain/storm, never from the wire's copy.
+        let mut forged = storm();
+        forged.visibility = 1e30;
+        let bytes = encode(&WeatherPacket { weather: forged }).expect("encode");
+        let storage = Arc::new(RwLock::new(None));
+        NetClient::store_weather(&bytes, &storage).expect("store weather");
+        let stored = *storage.read();
+        let stored = stored.expect("weather was not stored");
+        assert_eq!(stored.visibility, storm().visibility);
+        assert!(stored.detection_range(9000.0) < 9000.0);
+    }
+}
+
+#[cfg(test)]
 mod buffer_expansion_tests {
     use super::*;
 
@@ -4134,5 +4473,76 @@ mod buffer_expansion_tests {
     #[test]
     fn the_client_ring_default_is_pinned() {
         assert_eq!(ClientConfig::default().snapshot_history, 512);
+    }
+}
+
+/// Stage I: the identity pre-check runs before ACK/liveness/reliable
+/// bookkeeping. These cases are the ones that used to slip through and move
+/// the client's ledger even though their own branch later ignored them.
+#[cfg(test)]
+mod stage_one_client_session_tests {
+    use super::*;
+
+    fn disconnect(session: u128) -> Vec<u8> {
+        encode(&DisconnectPacket {
+            reason: DisconnectReason::ClientQuit,
+            session,
+        })
+        .unwrap()
+    }
+
+    fn heartbeat(session: u128) -> Vec<u8> {
+        encode(&HeartbeatPacket {
+            client_time: 0.0,
+            server_time: 0.0,
+            session,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_stale_session_echo_is_refused_before_bookkeeping() {
+        let session = 0x1234_5678_u128;
+        assert!(!NetClient::session_echo_matches(
+            PacketType::Disconnect,
+            &disconnect(session.wrapping_add(1)),
+            Some(session)
+        ));
+        for kind in [PacketType::Heartbeat, PacketType::HeartbeatAck] {
+            assert!(
+                !NetClient::session_echo_matches(
+                    kind,
+                    &heartbeat(session.wrapping_add(1)),
+                    Some(session)
+                ),
+                "{kind:?} with a stranger's session passed the identity gate"
+            );
+        }
+        assert!(
+            !NetClient::session_echo_matches(PacketType::Disconnect, &[0u8; 2], Some(session)),
+            "an undecodable echo must not be treated as a valid identity"
+        );
+    }
+
+    #[test]
+    fn a_matching_echo_and_ungated_types_still_pass() {
+        let session = 42_u128;
+        assert!(NetClient::session_echo_matches(
+            PacketType::Disconnect,
+            &disconnect(session),
+            Some(session)
+        ));
+        for kind in [PacketType::Heartbeat, PacketType::HeartbeatAck] {
+            assert!(NetClient::session_echo_matches(
+                kind,
+                &heartbeat(session),
+                Some(session)
+            ));
+        }
+        assert!(NetClient::session_echo_matches(
+            PacketType::Input,
+            &[],
+            Some(session)
+        ));
     }
 }

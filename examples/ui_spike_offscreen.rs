@@ -282,13 +282,17 @@ fn run() -> RhiResult<u32> {
     // collapses — a draw that records perfectly and rasterises nothing.
     if let Some((uniform, vertices)) = ui.debug_visible_bytes() {
         let proj: Vec<f32> = uniform
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(16)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         println!("uniform (as the GPU sees it) = {proj:?}");
         let first: Vec<f32> = vertices
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(8)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();

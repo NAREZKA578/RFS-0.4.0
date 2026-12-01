@@ -292,11 +292,11 @@ impl SnapshotBuffer {
         let diff2 = (tick - inner.base_tick) as usize;
         let idx = (inner.current_index + diff2) % self.max_history;
         inner.snapshots[idx] = Some(snapshot);
-        if inner.latest_tick.map_or(true, |latest| tick >= latest) {
+        if inner.latest_tick.is_none_or(|latest| tick >= latest) {
             inner.latest_tick = Some(tick);
         } else if inner
             .latest_tick
-            .map_or(false, |latest| latest < inner.base_tick)
+            .is_some_and(|latest| latest < inner.base_tick)
         {
             inner.latest_tick = None;
         }
@@ -494,9 +494,9 @@ impl DeltaCompressor {
             };
         }
 
-        let (created, updated, destroyed) = if entities_equal {
-            (Vec::new(), Vec::new(), Vec::new())
-        } else if base_snapshot.entities.is_empty() && target_snapshot.entities.is_empty() {
+        let (created, updated, destroyed) = if entities_equal
+            || (base_snapshot.entities.is_empty() && target_snapshot.entities.is_empty())
+        {
             (Vec::new(), Vec::new(), Vec::new())
         } else if base_snapshot.entities.is_empty() {
             // Bug #809: avoid HashMap build when all entities are new.
@@ -603,9 +603,9 @@ impl DeltaCompressor {
             }
         };
 
-        let (projectile_created, projectile_updated, projectile_destroyed) = if projectiles_equal {
-            (Vec::new(), Vec::new(), Vec::new())
-        } else if base_snapshot.projectiles.is_empty() && target_snapshot.projectiles.is_empty() {
+        let (projectile_created, projectile_updated, projectile_destroyed) = if projectiles_equal
+            || (base_snapshot.projectiles.is_empty() && target_snapshot.projectiles.is_empty())
+        {
             (Vec::new(), Vec::new(), Vec::new())
         } else if base_snapshot.projectiles.is_empty() {
             // Bug #809: avoid HashMap build when all projectiles are new.
@@ -1020,7 +1020,7 @@ impl SnapshotInterpolator {
                 } else {
                     0.0
                 };
-                Some(self.interpolate_snapshots(&**b, &**a, alpha))
+                Some(self.interpolate_snapshots(b, a, alpha))
             }
             (Some(b), None) => {
                 // Bug №921: bounded extrapolation past latest snapshot to reduce
@@ -1036,7 +1036,7 @@ impl SnapshotInterpolator {
                             .clamp(0.0, 1.0 + (max_extra / dt))
                             as f32;
                         if alpha > 1.0 {
-                            return Some(self.interpolate_snapshots(&**b2, &**a2, alpha));
+                            return Some(self.interpolate_snapshots(b2, a2, alpha));
                         }
                     }
                 }
@@ -1554,7 +1554,7 @@ impl Snapshot {
         // Bug #939: for tiny destroy lists, a linear scan avoids HashSet alloc.
         if !delta.destroyed.is_empty() {
             if delta.destroyed.len() <= 8 {
-                entities.retain(|e| !delta.destroyed.iter().any(|id| *id == e.entity_id));
+                entities.retain(|e| !delta.destroyed.contains(&e.entity_id));
             } else {
                 let destroyed: HashSet<EntityId> = delta.destroyed.iter().copied().collect();
                 entities.retain(|e| !destroyed.contains(&e.entity_id));
@@ -1612,12 +1612,7 @@ impl Snapshot {
         // Bug #939: for tiny destroy lists, a linear scan avoids HashSet alloc.
         if !delta.projectile_destroyed.is_empty() {
             if delta.projectile_destroyed.len() <= 8 {
-                projectiles.retain(|p| {
-                    !delta
-                        .projectile_destroyed
-                        .iter()
-                        .any(|id| *id == p.entity_id)
-                });
+                projectiles.retain(|p| !delta.projectile_destroyed.contains(&p.entity_id));
             } else {
                 let destroyed: HashSet<EntityId> =
                     delta.projectile_destroyed.iter().copied().collect();
@@ -2514,13 +2509,13 @@ mod apply_delta_tests {
     }
 }
 
-/// Bug №745, negative controls: the client's apply path hands out SHARED
-/// allocations instead of whole-world deep copies. №697 traced the ~3k
-/// deltas/s consumption ceiling to copies at every hand-off — the merge-base
-/// read (`get_latest`), the two storage re-stores (ring, interpolator) and
-/// the coalescing `StateUpdate` slot. These tests fail if any site starts
-/// deep-copying again or if the reference merge twin (`apply_delta_on`)
-/// drifts from the by-value merge.
+// Bug №745, negative controls: the client's apply path hands out SHARED
+// allocations instead of whole-world deep copies. №697 traced the ~3k
+// deltas/s consumption ceiling to copies at every hand-off — the merge-base
+// read (`get_latest`), the two storage re-stores (ring, interpolator) and
+// the coalescing `StateUpdate` slot. These tests fail if any site starts
+// deep-copying again or if the reference merge twin (`apply_delta_on`)
+// drifts from the by-value merge.
 #[cfg(test)]
 mod snapshot_sharing_tests_745 {
     //! RED discipline: T1 was forced red with a temporary deep clone inside

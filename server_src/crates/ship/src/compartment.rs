@@ -307,6 +307,27 @@ impl Compartment {
         self.config.local_bounds
     }
 
+    /// Stage III / 6.2: where this compartment's water sits in the ship's
+    /// local frame. The box fills from the bottom, so the centre of the water
+    /// column is halfway up the filled part — not at the middle of an empty
+    /// compartment. Z/X are the box centre; Y rises with the fill ratio.
+    pub fn water_centroid(&self, state: &CompartmentState) -> Vec3f {
+        let bounds = self.config.local_bounds;
+        let fill = state.fill_ratio().clamp(0.0, 1.0);
+        let center = Vec3f::new(
+            (bounds.min.x + bounds.max.x) * 0.5,
+            bounds.min.y + (bounds.max.y - bounds.min.y) * fill * 0.5,
+            (bounds.min.z + bounds.max.z) * 0.5,
+        );
+        if center.is_finite() {
+            center
+        } else {
+            // Non-finite authored bounds cannot name a centroid. Zero keeps the
+            // hydrostatic integrator finite instead of poisoning every hull.
+            Vec3f::ZERO
+        }
+    }
+
     pub fn is_breached(&self, state: &CompartmentState) -> bool {
         state.is_breached
     }

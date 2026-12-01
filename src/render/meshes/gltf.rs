@@ -206,7 +206,7 @@ fn load_from_json(root: &Value, glb_bin: Option<&[u8]>, path: &Path) -> Result<M
 /// of NaN territory.
 fn generated_smooth_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
     let mut normals = vec![Vec3::ZERO; positions.len()];
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         let (Some(&a), Some(&b), Some(&c)) = (
             positions.get(triangle[0] as usize),
             positions.get(triangle[1] as usize),

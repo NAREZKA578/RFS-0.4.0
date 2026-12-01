@@ -1,3 +1,4 @@
+#![allow(clippy::chunks_exact_to_as_chunks)] // vertex-buffer tests keep the explicit stride
 //! Does the UI pass draw what the `UiModel` compiled, and nothing it did not
 //! ask for?
 //!
@@ -133,14 +134,18 @@ fn alignment_math_lands_where_it_promises() {
     assert_eq!(batch.commands.len(), 3);
     assert_eq!(
         at(0),
-        (620.0, 30.0),
-        "TopRight hugs the right edge (640 - 20)"
+        (610.0, 30.0),
+        "TopRight fits its 10px rect inside the right inset (640 - 20 - 10)"
     );
-    assert_eq!(at(1), (330.0, 250.0), "Center stops at the midpoints");
+    assert_eq!(
+        at(1),
+        (325.0, 245.0),
+        "Center puts the rect's midpoint at the screen midpoint plus its inset"
+    );
     assert_eq!(
         at(2),
-        (620.0, 450.0),
-        "BottomRight is mirrored on both axes"
+        (610.0, 440.0),
+        "BottomRight is mirrored on both axes with its own size"
     );
 }
 
@@ -1158,4 +1163,116 @@ fn a_compiled_element_reaches_the_pixels_it_names() {
         [255u8, 0, 0, 255],
         "the centre of the element is not the uploaded red"
     );
+}
+
+/// An empty command list is a complete frame, not "keep the previous one".
+/// When the menu closes, production submits no commands for `Screen::Playing`;
+/// reusing the cached geometry draws the loading/menu overlay over the 3D
+/// scene. The positive half proves the probe really reached the pixels; the
+/// negative half then submits an empty frame and requires no recorded draw.
+#[test]
+fn an_empty_command_frame_does_not_redraw_the_previous_overlay() {
+    let device = open_device();
+    let media = red_media(&device);
+    let model = probe_model(&media);
+    let batch = model.compile();
+    assert_eq!(batch.commands.len(), 1, "one element, one image command");
+
+    let format = Format::RGBA8_UNORM;
+    let target = device
+        .create_texture(
+            EXTENT,
+            EXTENT,
+            1,
+            format,
+            TextureUsage::COLOR_ATTACHMENT | TextureUsage::TRANSFER_SRC,
+            1,
+        )
+        .expect("the readback target");
+    let view = device
+        .create_texture_view(&target, target.create_default_view().desc())
+        .expect("target view");
+
+    let mut ui = rfs_client::rhi::ui::UiRenderer::new(
+        Arc::clone(&device),
+        rfs_client::rhi::ui::UiRendererConfig {
+            initial_vertex_capacity: 256,
+            initial_index_capacity: 512,
+            debug_label: false,
+        },
+    );
+    ui.initialize_offscreen(format, EXTENT, EXTENT, GEOMETRY_SPIRV, Some(TEXTURE_SPIRV))
+        .expect("ui initialize");
+    ui.load_image_shader(IMAGE_SPIRV).expect("image shader");
+    for (id, rhi_texture) in &batch.textures {
+        ui.add_texture(*id, Arc::clone(rhi_texture));
+    }
+    let framebuffer = device
+        .create_gpu_framebuffer(&rfs_client::rhi::FramebufferDesc {
+            render_pass: ui
+                .render_pass()
+                .expect("the UI must expose its render pass"),
+            attachments: vec![rfs_client::rhi::FramebufferAttachment {
+                texture_view: view,
+                layer: 0,
+                mip_level: 0,
+            }],
+            width: EXTENT,
+            height: EXTENT,
+            layers: 1,
+        })
+        .expect("framebuffer");
+
+    // Positive control: the same compile-and-record path must put the probe
+    // on the target; otherwise a later absence of draws proves nothing.
+    ui.submit_commands(batch.commands)
+        .expect("submit the compiled batch");
+    let pool = CommandPool::new(CommandPoolDesc::default());
+    let mut buffer = CommandBuffer::new(pool.clone(), CommandBufferDesc::default());
+    buffer.begin().expect("begin");
+    let mut encoder = CommandEncoder::new(buffer);
+    ui.record_into_framebuffer(&mut encoder, &framebuffer, EXTENT, EXTENT)
+        .expect("record the non-empty frame");
+    device.submit_recorded(encoder.commands()).expect("submit");
+    device.wait_idle().expect("wait idle");
+
+    let bytes = device
+        .download_texture(&target, 0, 0)
+        .expect("readback of the non-empty frame");
+    let area = (160u32 * 90) as usize;
+    let red = bytes
+        .chunks_exact(4)
+        .filter(|px| *px == [255, 0, 0, 255])
+        .count();
+    assert_eq!(
+        red, area,
+        "positive control failed: the probe did not reach the target"
+    );
+    assert_eq!(
+        ui.stats().draw_calls,
+        1,
+        "the non-empty frame lost its draw"
+    );
+
+    // The frame after the menu closes has no commands at all. Before the fix
+    // this rebuilt nothing, returned true, and recorded the cached red draw.
+    ui.submit_commands(Vec::new())
+        .expect("submit the empty frame");
+    let mut buffer = CommandBuffer::new(pool, CommandBufferDesc::default());
+    buffer.begin().expect("begin");
+    let mut encoder = CommandEncoder::new(buffer);
+    let recorded = ui
+        .record_into_framebuffer(&mut encoder, &framebuffer, EXTENT, EXTENT)
+        .expect("record the empty frame");
+    assert!(!recorded, "an empty frame claimed to have a draw");
+    assert!(
+        encoder.commands().is_empty(),
+        "an empty frame recorded stale UI commands"
+    );
+    assert_eq!(
+        ui.stats().commands_processed,
+        0,
+        "the empty frame still reported the previous frame's commands"
+    );
+    assert_eq!(ui.stats().draw_calls, 0, "the empty frame kept a draw call");
 }

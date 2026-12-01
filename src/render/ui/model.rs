@@ -71,8 +71,9 @@ impl UiBatch {
 /// needs to know the config exists, and the pass compiles only the parts it
 /// is asked to draw.
 ///
-/// Default means "everything on", which is what a model compiled on its own
-/// (a test, a preview) should be.
+/// Default means "everything on" for a model compiled on its own (a test, a
+/// preview). Production still publishes no minimap: `UiModel::new()` leaves the
+/// minimap option `None`, so the gate is only a seam, not an in-game feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiGates {
     pub hud: bool,
@@ -93,8 +94,8 @@ impl Default for UiGates {
 /// Everything the UI draws this frame, as plain data.
 ///
 /// `menu` and `minimap` are options because their absence is a state, not a
-/// default — the main menu is on, the pause menu is not, and a minimap exists
-/// only in-scene. The HUD is always there; if it has no elements its own
+/// default — the main menu is on, the pause menu is not, and production never
+/// publishes a minimap. The HUD is always there; if it has no elements its own
 /// compile is empty and costs nothing.
 pub struct UiModel {
     pub hud: HUD,

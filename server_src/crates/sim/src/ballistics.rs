@@ -450,25 +450,43 @@ impl BallisticsCalculator {
         reflected * elasticity
     }
 
+    /// Where a downward-moving projectile crosses `water_level` inside the
+    /// NEXT `dt` seconds.
+    ///
+    /// Stage II: `time_to_entry` is SECONDS, on the same scale as the `dt` the
+    /// caller integrates with. It used to be compared against the bare number
+    /// `1.0` while the tick multiplied it by `dt` again, so a shell one tick
+    /// from the surface was treated as if it had crossed in 1/30 of a tick and
+    /// spent almost the whole step underwater. Passing `dt` in makes the unit
+    /// part of the signature: a crossing outside this step is not an entry.
     pub fn check_water_entry(
         &self,
         position: Vec3f,
         velocity: Vec3f,
         water_level: f32,
+        dt: f32,
     ) -> Option<WaterEntryResult> {
-        if !self.config.enable_water_physics {
+        if !self.config.enable_water_physics
+            || !dt.is_finite()
+            || dt <= 0.0
+            || !position.is_finite()
+            || !velocity.is_finite()
+        {
             return None;
         }
 
-        if position.y > water_level && velocity.y < 0.0 {
+        if position.y >= water_level && velocity.y < 0.0 {
             let time_to_water = (position.y - water_level) / -velocity.y;
-            if time_to_water > 0.0 && time_to_water < 1.0 {
+            if time_to_water >= 0.0 && time_to_water < dt {
+                // The straight-line crossing point is only a clock: the caller
+                // integrates the AIR part of the step first with the real
+                // integrator, then switches to water at that time. Gravity and
+                // drag therefore stay continuous across the boundary.
                 let entry_pos = position + velocity * time_to_water;
-                let entry_vel = velocity;
 
                 return Some(WaterEntryResult {
                     entry_position: entry_pos,
-                    entry_velocity: entry_vel,
+                    entry_velocity: velocity,
                     time_to_entry: time_to_water,
                 });
             }
@@ -518,65 +536,102 @@ impl BallisticsCalculator {
         0.5 * self.config.water_density * speed * speed * config.drag_coefficient * area * 10.0
     }
 
-    pub fn solve_ballistic_arc(
+    /// Both ideal (drag-free) arcs that hit `to` from `from`.
+    ///
+    /// Stage II: the old solver kept only one root and, worse, chose it with
+    /// `angle1 < angle2` — but the "+" root is ALWAYS the larger one, so the
+    /// high arc was unreachable by construction. It also refused a negative
+    /// angle, which made every downhill target unsolvable. Returning both
+    /// roots (low first) lets fire control price them against the real drag
+    /// integrator instead of guessing.
+    pub fn solve_ballistic_arcs(
         &self,
         from: Vec3f,
         to: Vec3f,
         projectile_type: ProjectileType,
-    ) -> Option<BallisticSolution> {
-        let config = self.projectile_configs.get(&projectile_type)?;
+    ) -> Vec<BallisticSolution> {
+        let Some(config) = self.projectile_configs.get(&projectile_type) else {
+            return Vec::new();
+        };
         let v0 = config.initial_velocity;
         let g = self.config.gravity;
 
         // Degenerate inputs: no muzzle velocity, no gravity, or a purely
         // vertical shot — the closed form divides by these.
-        if v0 <= 0.0 || g <= 0.0 {
-            return None;
+        if v0 <= 0.0 || g <= 0.0 || !v0.is_finite() || !g.is_finite() {
+            return Vec::new();
+        }
+        if !from.is_finite() || !to.is_finite() {
+            return Vec::new();
         }
 
         let dx = to.x - from.x;
         let dz = to.z - from.z;
         let horizontal_dist = (dx * dx + dz * dz).sqrt();
-        if horizontal_dist < 1e-3 {
-            return None;
+        if horizontal_dist < 1e-3 || !horizontal_dist.is_finite() {
+            return Vec::new();
         }
         let dy = to.y - from.y;
 
         let v0_sq = v0 * v0;
         let v0_quad = v0_sq * v0_sq;
         let discriminant = v0_quad - g * (g * horizontal_dist * horizontal_dist + 2.0 * dy * v0_sq);
-
-        if discriminant < 0.0 {
-            return None;
+        // A hair of round-off at the maximum-range tangent still has a real
+        // solution; anything further below zero is genuinely unreachable.
+        if discriminant < -1e-3 || !discriminant.is_finite() {
+            return Vec::new();
         }
+        let sqrt_disc = discriminant.max(0.0).sqrt();
 
-        let sqrt_disc = discriminant.sqrt();
-        let angle1 = (v0_sq + sqrt_disc) / (g * horizontal_dist);
-        let angle2 = (v0_sq - sqrt_disc) / (g * horizontal_dist);
-
-        let angle = if angle1 > 0.0 && angle1 < angle2 {
-            angle1
-        } else {
-            angle2
-        };
-
-        if angle <= 0.0 {
-            return None;
-        }
-
-        let pitch = angle.atan();
         let yaw = dz.atan2(dx);
+        let roots = [
+            (v0_sq - sqrt_disc) / (g * horizontal_dist),
+            (v0_sq + sqrt_disc) / (g * horizontal_dist),
+        ];
+        let mut solutions = Vec::with_capacity(2);
+        for (index, tangent) in roots.into_iter().enumerate() {
+            if !tangent.is_finite() {
+                continue;
+            }
+            let pitch = tangent.atan();
+            // A barrel at 90° has no horizontal component to divide by, and a
+            // pitch past 1.55 rad is not an aim a turret can reach anyway.
+            if pitch.abs() >= 1.55 {
+                continue;
+            }
+            let time_of_flight = horizontal_dist / (v0 * pitch.cos());
+            if !time_of_flight.is_finite() || time_of_flight < 0.0 {
+                continue;
+            }
+            let max_height = from.y + (v0 * pitch.sin()).powi(2) / (2.0 * g);
+            solutions.push(BallisticSolution {
+                arc: if index == 0 {
+                    BallisticArc::Low
+                } else {
+                    BallisticArc::High
+                },
+                pitch,
+                yaw,
+                time_of_flight,
+                max_height,
+                initial_velocity: v0,
+            });
+        }
+        solutions
+    }
 
-        let time_of_flight = horizontal_dist / (v0 * pitch.cos());
-        let max_height = from.y + (v0 * pitch.sin()).powi(2) / (2.0 * g);
-
-        Some(BallisticSolution {
-            pitch,
-            yaw,
-            time_of_flight,
-            max_height,
-            initial_velocity: v0,
-        })
+    /// The low-arc solution, kept as the simple answer for callers that do not
+    /// price drag. Fire control uses [`Self::solve_ballistic_arcs`] so the high
+    /// arc is not silently discarded.
+    pub fn solve_ballistic_arc(
+        &self,
+        from: Vec3f,
+        to: Vec3f,
+        projectile_type: ProjectileType,
+    ) -> Option<BallisticSolution> {
+        self.solve_ballistic_arcs(from, to, projectile_type)
+            .into_iter()
+            .next()
     }
 }
 
@@ -603,11 +658,20 @@ pub struct PenetrationResult {
 pub struct WaterEntryResult {
     pub entry_position: Vec3f,
     pub entry_velocity: Vec3f,
+    /// Seconds from the start of the caller's step to the surface crossing.
     pub time_to_entry: f32,
+}
+
+/// Which ideal parabola a solution describes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BallisticArc {
+    Low,
+    High,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BallisticSolution {
+    pub arc: BallisticArc,
     pub pitch: f32,
     pub yaw: f32,
     pub time_of_flight: f32,
@@ -703,6 +767,102 @@ mod tests {
         assert_eq!(
             ProjectileConfig::for_type(ProjectileType::DepthCharge).explosion_radius,
             ProjectileConfig::depth_charge().explosion_radius
+        );
+    }
+
+    /// Stage II: `time_to_entry` is a number of SECONDS, compared against the
+    /// caller's `dt`. It used to be compared against the bare literal `1.0`,
+    /// so a crossing half a second away was "this tick" and the tick then
+    /// multiplied that number by `dt` again. Passing `dt` into the query makes
+    /// the unit part of the contract, and this test pins both ends of it.
+    #[test]
+    fn a_water_crossing_is_bounded_by_the_step_not_by_one_second() {
+        let calculator = BallisticsCalculator::new(BallisticsConfig::default());
+        let dt = rfs_core::time::FIXED_DT;
+        let falling = Vec3f::new(0.0, -1.0, 0.0);
+
+        // Half a second is well outside one 1/30 s step. The old `time < 1.0`
+        // test accepted it as an entry.
+        assert!(
+            calculator
+                .check_water_entry(Vec3f::new(0.0, 0.5, 0.0), falling, 0.0, dt)
+                .is_none(),
+            "a crossing after the whole tick was reported as an entry"
+        );
+
+        let crossing = dt * 0.25;
+        let entry = calculator
+            .check_water_entry(Vec3f::new(0.0, crossing, 0.0), falling, 0.0, dt)
+            .expect("a crossing inside the step was missed");
+        assert!(
+            (entry.time_to_entry - crossing).abs() < 1e-6,
+            "time_to_entry={} was not seconds (expected {crossing})",
+            entry.time_to_entry
+        );
+        assert!(
+            entry.entry_position.y.abs() < 1e-6,
+            "the crossing point was not on the surface: {:?}",
+            entry.entry_position
+        );
+    }
+
+    /// Stage II: both ballistic roots must be reachable. The old solver chose
+    /// between them with `angle1 < angle2`, but the `+` root is always larger,
+    /// so the high arc could never win; it also rejected every negative angle,
+    /// which made a downhill target unsolvable.
+    #[test]
+    fn both_ballistic_arcs_hit_the_target_with_the_low_one_first() {
+        let calculator = BallisticsCalculator::new(BallisticsConfig::default());
+        let range = 1000.0_f32;
+        let from = Vec3f::ZERO;
+        let to = Vec3f::new(range, 0.0, 0.0);
+
+        let arcs = calculator.solve_ballistic_arcs(from, to, ProjectileType::Cannonball);
+        assert_eq!(arcs.len(), 2, "only one arc was reachable: {arcs:?}");
+        assert_eq!(arcs[0].arc, BallisticArc::Low);
+        assert_eq!(arcs[1].arc, BallisticArc::High);
+        assert!(arcs[0].pitch < arcs[1].pitch);
+
+        for solution in &arcs {
+            let cos = solution.pitch.cos();
+            let predicted_y = range * solution.pitch.tan()
+                - GRAVITY * range * range
+                    / (2.0 * solution.initial_velocity * solution.initial_velocity * cos * cos);
+            assert!(
+                predicted_y.abs() < 2.0,
+                "{:?} arc missed the target vertically by {} m",
+                solution.arc,
+                predicted_y
+            );
+            assert!(
+                solution.yaw.abs() < 1e-6,
+                "{:?} arc aimed off the target's bearing",
+                solution.arc
+            );
+        }
+    }
+
+    #[test]
+    fn downhill_targets_have_a_solution_and_unreachable_targets_have_none() {
+        let calculator = BallisticsCalculator::new(BallisticsConfig::default());
+        let downhill = calculator.solve_ballistic_arcs(
+            Vec3f::ZERO,
+            Vec3f::new(1000.0, -100.0, 0.0),
+            ProjectileType::Cannonball,
+        );
+        assert!(
+            downhill.iter().any(|solution| solution.pitch < 0.0),
+            "a downhill target had no downward arc: {downhill:?}"
+        );
+
+        let unreachable = calculator.solve_ballistic_arcs(
+            Vec3f::ZERO,
+            Vec3f::new(100_000.0, 0.0, 0.0),
+            ProjectileType::Cannonball,
+        );
+        assert!(
+            unreachable.is_empty(),
+            "a target well past the muzzle's range produced {unreachable:?}"
         );
     }
 

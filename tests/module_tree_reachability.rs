@@ -205,7 +205,7 @@ fn every_source_file_is_reachable_from_the_module_tree() {
                 .to_string();
             if let Some(dir) = Path::new(path).parent() {
                 if let Some(declared) = declared_stems(dir) {
-                    if declared.iter().any(|d| *d == stem) {
+                    if declared.contains(&stem) {
                         stale_allowlist.push(format!(
                             "{path} is allowlisted as dead but is now connected — \
                              drop the entry, it is no longer dead."

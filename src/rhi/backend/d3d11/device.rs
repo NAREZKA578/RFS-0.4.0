@@ -488,6 +488,7 @@ impl D3D11Device {
         (size / 4) as u32
     }
 
+    #[allow(clippy::type_complexity)] // the pair is the RHI's storage-view result
     pub(crate) fn create_storage_views(
         &self,
         buffer: &ID3D11Buffer,
@@ -653,7 +654,7 @@ impl D3D11Device {
             }
             TextureDimensions::D2 | TextureDimensions::Cube => {
                 if desc.dimensions == TextureDimensions::Cube
-                    && (desc.width != desc.height || desc.array_layers % 6 != 0)
+                    && (desc.width != desc.height || !desc.array_layers.is_multiple_of(6))
                 {
                     return Err(RhiError::TextureCreationError(
                         "a cube texture is square and its layer count a multiple of 6".into(),
@@ -943,8 +944,7 @@ impl BackendResource for D3D11Device {
             RhiError::BufferCreationError("CreateBuffer returned no object".into())
         })?;
         let (srv, uav) = if desc.usage.contains(BufferUsage::STORAGE) {
-            let views = self.create_storage_views(&buffer, &d3d_desc)?;
-            views
+            self.create_storage_views(&buffer, &d3d_desc)?
         } else {
             (None, None)
         };
@@ -1353,7 +1353,7 @@ impl BackendResource for D3D11Device {
             RhiError::BackendError("the descriptor set has no GPU backing".into())
         })?;
         let mut sets = self.sets.lock().unwrap();
-        let entries = sets.entry(gpu.handle).or_insert_with(Vec::new);
+        let entries = sets.entry(gpu.handle).or_default();
         for write in writes {
             let binding = write.dst_binding;
             let layout_binding = set.layout().binding(binding).ok_or_else(|| {
@@ -2272,6 +2272,7 @@ impl D3D11Device {
         }
     }
 
+    #[allow(clippy::type_complexity)] // shader stages + bytecode, the converter's result
     fn create_pipeline_shaders_graphics(
         &self,
         desc: &GraphicsPipelineDesc,

@@ -475,15 +475,47 @@ pub struct PlayerMeta {
     pub ship_id: EntityId,
     pub name: String,
     pub spawn_local: Vec3f,
+    /// STATION-01: whether this crew member may act at all. Set false when the
+    /// hull starts sinking (`broadcast_player_deaths`); a respawn builds a
+    /// fresh meta, so the flag cannot outlive the death. The per-ship command
+    /// translator does not see the players map, so the gate lives at the only
+    /// layer that does: the command/input drain in `main`.
+    pub alive: bool,
+}
+
+/// PLAYER-01: the connect packet already carries a name, but the server used
+/// a hardcoded "player" for everyone. The wire value is untrusted: a name is a
+/// label, not a payload, so it is trimmed, stripped of control characters (a
+/// newline in a name is a log-forger's comma), and capped at a bounded rune
+/// count. An empty or all-whitespace name falls back to "player" rather than
+/// producing a nameless crew member.
+pub fn display_name(raw: &str) -> String {
+    const MAX_NAME_CHARS: usize = 24;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "player".to_string()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 pub fn spawn_player(net: &NetServer, ship: &Ship, connection_id: u32, name: &str) -> PlayerMeta {
+    // One door for the label: every caller (first join and respawn) passes
+    // through the same sanitizer, so an untrusted `ConnectPacket` name cannot
+    // reach the snapshot, the journal or a log line unfiltered.
+    let name = display_name(name);
     let player_entity_id = EntityId::new(PLAYER_ID_BASE + connection_id as u64);
     let spawn_local = Vec3f::new(0.0, 4.0, -8.0);
     let player = PlayerEntity {
         entity_id: player_entity_id,
         player_id: connection_id,
-        name: name.to_string(),
+        name: name.clone(),
         team: 0,
         transform: Transform::new(
             ship.local_to_world(spawn_local),
@@ -510,8 +542,9 @@ pub fn spawn_player(net: &NetServer, ship: &Ship, connection_id: u32, name: &str
     PlayerMeta {
         player_entity_id,
         ship_id: ship.entity_id(),
-        name: name.to_string(),
+        name,
         spawn_local,
+        alive: true,
     }
 }
 
@@ -581,10 +614,14 @@ pub fn despawn_player(
 /// is one-to-many.
 pub fn broadcast_player_deaths(
     net: &NetServer,
-    players: &HashMap<u32, PlayerMeta>,
+    players: &mut HashMap<u32, PlayerMeta>,
     ship: EntityId,
 ) {
-    for meta in players.values().filter(|meta| meta.ship_id == ship) {
+    for meta in players.values_mut().filter(|meta| meta.ship_id == ship) {
+        // STATION-01: a dead crew member must not keep commanding the post
+        // they sat at before the hull went under. The respawn path builds a
+        // fresh `PlayerMeta` (alive), so this clears itself on rebinding.
+        meta.alive = false;
         net.broadcast_event(CoreGameEvent::PlayerDied {
             player: meta.player_entity_id,
             killer: None,
@@ -691,6 +728,7 @@ mod input_target_tests {
             ship_id,
             name: "tester".into(),
             spawn_local: Vec3f::ZERO,
+            alive: true,
         }
     }
 
@@ -959,6 +997,7 @@ mod respawn_tests {
             ship_id: EntityId::new(ship_id),
             name: "tester".into(),
             spawn_local: Vec3f::ZERO,
+            alive: true,
         }
     }
 

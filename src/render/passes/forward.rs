@@ -1226,4 +1226,4 @@ impl RenderPass for ForwardPass {
 /// The shader walks the slots of a cluster and skips the marked ones, so the
 /// number has to be the same on both sides: a shader that walked more slots
 /// than the buffer had would read past its end.
-pub const SLOTS_PER_CLUSTER: u32 = MAX_LIGHTS_PER_CLUSTER as u32;
+pub const SLOTS_PER_CLUSTER: u32 = MAX_LIGHTS_PER_CLUSTER;

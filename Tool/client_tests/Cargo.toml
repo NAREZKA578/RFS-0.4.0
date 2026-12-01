@@ -13,3 +13,9 @@ bitflags = "2.0"
 
 [dev-dependencies]
 naga = { version = "0.19", features = ["wgsl-in", "spv-out"] }
+
+[lints.clippy]
+# The pixel tests read back byte buffers and step through them in explicit
+# 4-byte (or 3-index) strides; `as_chunks` hides the stride that is the subject
+# of the assertion. QA-06 keeps this allowance scoped to the test crate.
+chunks_exact_to_as_chunks = "allow"

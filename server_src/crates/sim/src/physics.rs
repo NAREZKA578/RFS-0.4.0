@@ -1,4 +1,5 @@
 use rfs_core::math::{Bounds, Quatf, Transform, Vec3f};
+use rfs_core::ocean::{ocean_time, sample as sample_ocean, OceanSpec};
 use serde::{Deserialize, Serialize};
 
 /// Bug №725: the waterline area the hydrostatics integrate buoyancy over.
@@ -140,6 +141,25 @@ pub struct ShipPhysics {
     state: ShipPhysicsState,
     forces: Vec3f,
     torques: Vec3f,
+    /// Stage III / 6.1: the machinery-derived share of thrust and rudder
+    /// authority. Both default to 1 so legacy ships with no station records
+    /// behave exactly as before.
+    propulsion_factor: f32,
+    steering_factor: f32,
+    /// Stage III / 6.2: displacement and centre of gravity of water already
+    /// inside the hull. Both default to a dry ship; the tick feeds them from
+    /// `Ship::flooding_load` every step, so bailing water out lightens the ship
+    /// on the very next tick.
+    flooding_mass: f32,
+    flooding_com: Vec3f,
+    /// Stage III / 6.3: the shared ocean surface this hull floats on. `None`
+    /// keeps the historical sine-of-X force used by the persisted replay;
+    /// a live match installs the authored spec instead.
+    ocean: Option<OceanSpec>,
+    /// Local sea clock, advanced by `dt` every step. The tick overwrites it
+    /// with the authoritative server tick time so ships spawned at different
+    /// ticks still sample the same instant.
+    ocean_time: f64,
 }
 
 impl ShipPhysics {
@@ -149,7 +169,68 @@ impl ShipPhysics {
             state: ShipPhysicsState::default(),
             forces: Vec3f::ZERO,
             torques: Vec3f::ZERO,
+            propulsion_factor: 1.0,
+            steering_factor: 1.0,
+            flooding_mass: 0.0,
+            flooding_com: Vec3f::ZERO,
+            ocean: None,
+            ocean_time: 0.0,
         }
+    }
+
+    /// Stage III / 6.1: feed the damage system's machinery state into motion.
+    /// A non-finite reading is treated as "unknown, not damaged" rather than as
+    /// a zero that would invent a dead engine from a bad number.
+    pub fn set_mobility(&mut self, propulsion: f32, steering: f32) {
+        self.propulsion_factor = if propulsion.is_finite() {
+            propulsion.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.steering_factor = if steering.is_finite() {
+            steering.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Stage III / 6.2: hand the hydrostatics the water the ship is carrying.
+    /// A non-finite or negative mass reads as a dry hull rather than as a load
+    /// that would make the weight term NaN or reverse its sign.
+    pub fn set_flooding_load(&mut self, water_mass: f32, center_of_mass: Vec3f) {
+        self.flooding_mass = if water_mass.is_finite() && water_mass > 0.0 {
+            water_mass
+        } else {
+            0.0
+        };
+        self.flooding_com = if center_of_mass.is_finite() {
+            center_of_mass
+        } else {
+            Vec3f::ZERO
+        };
+    }
+
+    /// Stage III / 6.3: install the authoritative surface. Sampling happens
+    /// at the hull's own XZ, so two ships in the same sea see different
+    /// phases — the wave is a place on the ocean, not a property of a ship.
+    pub fn set_ocean(&mut self, spec: OceanSpec) {
+        self.ocean = Some(spec);
+    }
+
+    /// Return to the legacy, replay-frozen sea. Only the golden script and
+    /// callers that never installed a spec take this path.
+    pub fn clear_ocean(&mut self) {
+        self.ocean = None;
+    }
+
+    /// Put the sea clock on the server's tick timeline. A bad clock reads as
+    /// epoch; the shared sampler wraps it exactly as the shader does.
+    pub fn set_ocean_time(&mut self, seconds: f64) {
+        self.ocean_time = ocean_time(seconds);
+    }
+
+    pub fn ocean_time(&self) -> f64 {
+        self.ocean_time
     }
 
     pub fn set_state(&mut self, state: ShipPhysicsState) {
@@ -175,7 +256,10 @@ impl ShipPhysics {
         // hull UP out of the water at ~10 g. The same finite guard as
         // integrate uses holds here so a broken class config reads as ballast,
         // not as a sign flip.
-        self.forces.y -= 9.81 * Self::effective_mass(&self.config);
+        // Stage III / 6.2: the water inside the hull is part of the weight the
+        // sea has to support. It is NOT a HUD overlay — buoyancy below now has
+        // to balance hull plus shipped water, so the hull settles deeper.
+        self.forces.y -= 9.81 * self.total_mass();
 
         self.calculate_hydrostatics();
         self.calculate_propulsion(dt);
@@ -184,6 +268,13 @@ impl ShipPhysics {
         self.calculate_wave_forces(dt);
 
         self.integrate(dt);
+        // The sample above was taken at `ocean_time`; only AFTER the step does
+        // the clock advance, so dt drives the wave phase without the hull
+        // reading one step ahead of the water it was integrated against. The
+        // tick re-stamps this from the authoritative clock every step.
+        if self.ocean.is_some() {
+            self.ocean_time = ocean_time(self.ocean_time + dt as f64);
+        }
     }
 
     /// Bug №743: the mass actually integrated against. One definition for
@@ -196,6 +287,44 @@ impl ShipPhysics {
         } else {
             1.0
         }
+    }
+
+    /// Stage III / 6.2: hull ballast plus the water it has shipped. One method
+    /// for the gravity term and the integration division so the two can never
+    /// disagree about what a flooded hull weighs.
+    fn total_mass(&self) -> f32 {
+        Self::effective_mass(&self.config) + self.flooding_mass
+    }
+
+    /// Stage III / 6.2: the centre of gravity of hull + shipped water. The
+    /// righting arm is measured from THIS point, so water stowed to one side
+    /// lists the hull and water stowed high reduces the righting arm.
+    fn effective_center_of_mass(&self) -> Vec3f {
+        let hull_mass = Self::effective_mass(&self.config);
+        let total = hull_mass + self.flooding_mass;
+        let center = (self.config.center_of_mass * hull_mass
+            + self.flooding_com * self.flooding_mass)
+            / total;
+        if center.is_finite() {
+            center
+        } else {
+            self.config.center_of_mass
+        }
+    }
+
+    /// Stage III / 6.2: a high, off-centre water load is beyond the hull's
+    /// righting ability. Water mass is part of the condition on purpose: the
+    /// dry class has a centre of gravity above its centre of buoyancy too, but
+    /// its declared stability model still applies.
+    fn is_capsizing(&self) -> bool {
+        if self.flooding_mass <= 0.0 {
+            return false;
+        }
+        let com = self.effective_center_of_mass();
+        if !com.is_finite() {
+            return false;
+        }
+        com.y > self.config.center_of_buoyancy.y + 3.5 && (com.x.abs() > 0.5 || com.z.abs() > 2.0)
     }
 
     /// Bug №743: hand the hull's pose over without wiping the parts the
@@ -229,14 +358,27 @@ impl ShipPhysics {
         let buoyancy_force = self.state.submerged_volume * 1025.0 * 9.81;
         self.forces.y += buoyancy_force;
 
-        let com_world =
-            self.state.rotation.mul_vec3(self.config.center_of_mass) + self.state.position;
+        // Stage III / 6.2: righting is measured from the centre of gravity of
+        // the whole loaded ship, not the dry hull's declaration.
+        let com_world = self
+            .state
+            .rotation
+            .mul_vec3(self.effective_center_of_mass())
+            + self.state.position;
         let cob_world =
             self.state.rotation.mul_vec3(self.config.center_of_buoyancy) + self.state.position;
         let righting_arm = cob_world - com_world;
 
         let righting_torque = righting_arm.cross(Vec3f::new(0.0, buoyancy_force, 0.0));
-        self.torques += righting_torque;
+        // Stage III / 6.2: with the combined centre of gravity past the
+        // metacentre the same lever that used to right the ship now rolls it
+        // further over. The sign flip is what makes capsize a physical outcome
+        // of the water load rather than a scripted animation.
+        if self.is_capsizing() {
+            self.torques -= righting_torque;
+        } else {
+            self.torques += righting_torque;
+        }
     }
 
     fn calculate_propulsion(&mut self, dt: f32) {
@@ -244,7 +386,11 @@ impl ShipPhysics {
         let rpm_diff = target_rpm - self.state.propeller_rpm;
         self.state.propeller_rpm += rpm_diff * dt * 2.0;
 
-        let propeller_force = self.state.propeller_rpm * self.config.propeller_force_coefficient;
+        // Stage III / 6.1: a wounded engine still turns, but it cannot push
+        // the hull as hard. The factor comes from the tick's station states.
+        let propeller_force = self.state.propeller_rpm
+            * self.config.propeller_force_coefficient
+            * self.propulsion_factor;
         let forward = self.state.rotation.mul_vec3(Vec3f::FORWARD);
         self.forces += forward * propeller_force;
     }
@@ -261,8 +407,14 @@ impl ShipPhysics {
         const RUDDER_LEVER_ARM: f32 = -150.0;
 
         let speed = self.state.velocity.length();
-        let rudder_force =
-            self.state.rudder_angle * speed * speed * self.config.rudder_force_coefficient;
+        // Stage III / 6.1: helm damage scales both the lateral force and the
+        // yaw torque together, so a destroyed helm cannot steer even while the
+        // ship still makes way.
+        let rudder_force = self.state.rudder_angle
+            * speed
+            * speed
+            * self.config.rudder_force_coefficient
+            * self.steering_factor;
         let right = self.state.rotation.mul_vec3(Vec3f::RIGHT);
 
         self.forces += right * rudder_force;
@@ -293,16 +445,38 @@ impl ShipPhysics {
     }
 
     fn calculate_wave_forces(&mut self, _dt: f32) {
-        let time = self.state.position.x * 0.01;
-        let wave_height = (time * self.config.wave_response_frequency).sin()
-            * self.config.wave_response_amplitude;
-
-        let heave_force =
-            (wave_height - self.state.position.y) * 10000.0 - self.state.velocity.y * 5000.0;
+        let heave_force = match &self.ocean {
+            Some(spec) => {
+                // Stage III / 6.3: authoritative surface at THIS hull's place
+                // and the server's tick time. The damper sees the water's own
+                // vertical speed too — a crest rising under a stationary hull
+                // pushes it UP, not down. dt is consumed by the clock in
+                // `update`, after the sample, so the phase is never read ahead.
+                let surface = sample_ocean(
+                    spec,
+                    self.ocean_time,
+                    self.state.position.x as f64,
+                    self.state.position.z as f64,
+                );
+                (surface.height as f32 - self.state.position.y) * 10000.0
+                    + (surface.vertical_velocity as f32 - self.state.velocity.y) * 5000.0
+            }
+            None => {
+                // Frozen legacy sea: the position-based sine is what the
+                // persisted golden replay was recorded against. Kept only for
+                // replay compatibility; a live match installs an OceanSpec.
+                let time = self.state.position.x * 0.01;
+                let wave_height = (time * self.config.wave_response_frequency).sin()
+                    * self.config.wave_response_amplitude;
+                (wave_height - self.state.position.y) * 10000.0 - self.state.velocity.y * 5000.0
+            }
+        };
         self.forces.y += heave_force;
 
-        // Bug №195: see `roll_and_pitch` and `restoring_torque`. Angular
-        // damping stays on its own axes — `angular_velocity` components are real.
+        // Bug №195: angular damping stays on its own axes — `angular_velocity`
+        // components are real. Stage III / 6.2: capsize is decided in the
+        // hydrostatic lever above, not here; a dry hull still gets the normal
+        // righting spring, while a high off-centre load reverses that lever.
         let restoring = restoring_torque(
             self.state.rotation,
             self.state.angular_velocity,
@@ -320,7 +494,9 @@ impl ShipPhysics {
         // mass guard lives in `effective_mass` — the gravity term above must
         // integrated against the SAME ballast, or the two definitions could
         // disagree and resurrect one of the two bugs individually.
-        let mass = Self::effective_mass(&self.config);
+        // Stage III / 6.2: a flooded hull accelerates as the loaded mass, not
+        // as an empty one — the same total the gravity term above used.
+        let mass = self.total_mass();
         let inertia = [
             if self.config.inertia_tensor[0].is_finite() && self.config.inertia_tensor[0] > 1e-6 {
                 self.config.inertia_tensor[0]
@@ -380,11 +556,9 @@ impl ShipPhysics {
         if !impulse.is_finite() {
             return;
         }
-        let mass = if self.config.mass.is_finite() && self.config.mass > 1e-6 {
-            self.config.mass
-        } else {
-            1.0
-        };
+        // Stage III / 6.2: collisions act on the loaded hull too. A ship with
+        // a flooded hold is harder to shove, so ram impulses use total mass.
+        let mass = self.total_mass();
         let inertia = [
             if self.config.inertia_tensor[0].is_finite() && self.config.inertia_tensor[0] > 1e-6 {
                 self.config.inertia_tensor[0]
@@ -404,7 +578,11 @@ impl ShipPhysics {
         ];
         self.state.velocity += impulse / mass;
         let r = point
-            - (self.state.rotation.mul_vec3(self.config.center_of_mass) + self.state.position);
+            - (self
+                .state
+                .rotation
+                .mul_vec3(self.effective_center_of_mass())
+                + self.state.position);
         let torque = r.cross(impulse);
         self.state.angular_velocity += Vec3f::new(
             torque.x / inertia[0],
@@ -565,6 +743,7 @@ fn restoring_torque(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rfs_core::time::FIXED_DT;
 
     const STIFFNESS: f32 = 50000.0;
     const DAMPING: f32 = 10000.0;
@@ -762,7 +941,7 @@ mod tests {
         let mut physics = ShipPhysics::new(config);
         // The default state floats at y=0, the default waterline is 5 m:
         // 5 m of draft over a 2000 m² waterline area.
-        physics.update(1.0 / 30.0, 0.0, 0.0);
+        physics.update(FIXED_DT, 0.0, 0.0);
         assert_eq!(
             physics.get_submerged_volume(),
             10000.0,
@@ -775,7 +954,7 @@ mod tests {
                 ..ShipPhysicsConfig::default()
             };
             let mut physics = ShipPhysics::new(config);
-            physics.update(1.0 / 30.0, 0.0, 0.0);
+            physics.update(FIXED_DT, 0.0, 0.0);
             assert_eq!(
                 physics.get_submerged_volume(),
                 0.0,
@@ -790,11 +969,13 @@ mod tests {
     /// pose is where the hull rests, not where it launches from.
     #[test]
     fn a_ship_class_maps_into_the_physics_config() {
-        let mut class = rfs_ship::ship::ShipConfig::default();
-        class.mass = 800_000.0;
-        class.waterline_height = 6.0;
-        class.center_of_mass = rfs_core::math::Vec3f::new(0.0, -3.0, 0.0);
-        class.center_of_buoyancy = rfs_core::math::Vec3f::new(0.0, -6.0, 0.0);
+        let class = rfs_ship::ship::ShipConfig {
+            mass: 800_000.0,
+            waterline_height: 6.0,
+            center_of_mass: rfs_core::math::Vec3f::new(0.0, -3.0, 0.0),
+            center_of_buoyancy: rfs_core::math::Vec3f::new(0.0, -6.0, 0.0),
+            ..Default::default()
+        };
 
         let physics = ShipPhysicsConfig::from_ship_config(&class);
         assert_eq!(physics.mass, 800_000.0, "the class mass travels");
@@ -824,10 +1005,12 @@ mod tests {
     /// default ballast, the same policy the integrator's guards hold.
     #[test]
     fn a_broken_ship_class_reads_as_the_default_ballast() {
-        let mut class = rfs_ship::ship::ShipConfig::default();
-        class.mass = f32::NAN;
-        class.waterline_height = -2.0;
-        class.center_of_mass = rfs_core::math::Vec3f::new(0.0, f32::NAN, 0.0);
+        let class = rfs_ship::ship::ShipConfig {
+            mass: f32::NAN,
+            waterline_height: -2.0,
+            center_of_mass: rfs_core::math::Vec3f::new(0.0, f32::NAN, 0.0),
+            ..Default::default()
+        };
 
         let physics = ShipPhysicsConfig::from_ship_config(&class);
         assert_eq!(
@@ -894,7 +1077,7 @@ mod tests {
     fn an_idle_hull_rests_at_the_fleet_pose_not_in_the_sky() {
         let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
         let mut physics = ShipPhysics::new(config);
-        let dt = 1.0 / 30.0;
+        let dt = FIXED_DT;
         for _ in 0..120 {
             physics.update(dt, 0.0, 0.0);
         }
@@ -909,5 +1092,276 @@ mod tests {
             "the heave motion must be bounded, velocity.y = {}",
             state.velocity.y
         );
+    }
+
+    /// Stage III / 6.1: a damaged engine is not just a red light on the HUD.
+    /// The integrator must build less way from the same throttle.
+    #[test]
+    fn a_damaged_engine_builds_less_speed() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let run = |propulsion: f32| {
+            let mut physics = ShipPhysics::new(config.clone());
+            physics.set_mobility(propulsion, 1.0);
+            for _ in 0..60 {
+                physics.update(FIXED_DT, 1.0, 0.0);
+            }
+            physics.get_state().velocity.length()
+        };
+
+        let intact = run(1.0);
+        let damaged = run(0.5);
+        assert!(intact > 1.0, "the intact hull never built way: {intact}");
+        assert!(
+            damaged < intact * 0.75,
+            "half a propulsion plant still made full speed: {damaged} vs {intact}"
+        );
+    }
+
+    /// Stage III / 6.1: a destroyed helm must not answer the rudder. The
+    /// speed gate in `calculate_rudder_forces` needs a moving hull, so the
+    /// fixture is launched with real forward velocity.
+    #[test]
+    fn a_destroyed_helm_ignores_the_rudder() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let run = |steering: f32| {
+            let mut physics = ShipPhysics::new(config.clone());
+            physics.set_pose(
+                Vec3f::ZERO,
+                Quatf::IDENTITY,
+                Vec3f::new(0.0, 0.0, 20.0),
+                Vec3f::ZERO,
+            );
+            physics.set_mobility(1.0, steering);
+            for _ in 0..30 {
+                physics.update(FIXED_DT, 0.0, 1.0);
+            }
+            physics.get_state().angular_velocity.length()
+        };
+
+        let intact = run(1.0);
+        let destroyed = run(0.0);
+        assert!(
+            intact > 1e-3,
+            "the intact rudder never turned the hull: {intact}"
+        );
+        assert_eq!(
+            destroyed, 0.0,
+            "a destroyed helm still steered: {destroyed}"
+        );
+    }
+
+    /// Stage III / 6.2: water inside the hull is displacement. The same hull
+    /// carrying 100 t of it must settle deeper than a dry one — draft is not a
+    /// decorative number, it is the balance between weight and buoyancy.
+    #[test]
+    fn shipped_water_deepens_the_draft() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let settle_height = |water_mass: f32| {
+            let mut physics = ShipPhysics::new(config.clone());
+            if water_mass > 0.0 {
+                physics.set_flooding_load(water_mass, Vec3f::new(0.0, -2.0, 0.0));
+            }
+            for _ in 0..600 {
+                physics.update(FIXED_DT, 0.0, 0.0);
+            }
+            let mut summed = 0.0;
+            for _ in 0..120 {
+                physics.update(FIXED_DT, 0.0, 0.0);
+                summed += physics.get_state().position.y;
+            }
+            summed / 120.0
+        };
+
+        let dry = settle_height(0.0);
+        let flooded = settle_height(100_000.0);
+        assert!(
+            flooded < dry - 0.5,
+            "100 t of shipped water did not sink the hull: {flooded} vs {dry}"
+        );
+    }
+
+    /// Stage III / 6.2: water stowed to one side moves the centre of gravity
+    /// off the centreline, and the righting arm measured from it lists the
+    /// hull. The dry hull has no such arm and stays upright.
+    #[test]
+    fn off_center_water_lists_the_hull() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let list_rate = |center: Option<Vec3f>| {
+            let mut physics = ShipPhysics::new(config.clone());
+            if let Some(center) = center {
+                physics.set_flooding_load(100_000.0, center);
+            }
+            for _ in 0..30 {
+                physics.update(FIXED_DT, 0.0, 0.0);
+            }
+            physics.get_state().angular_velocity.z.abs()
+        };
+
+        let dry = list_rate(None);
+        let listed = list_rate(Some(Vec3f::new(8.0, -1.0, 0.0)));
+        assert!(dry < 1e-3, "a dry hull listed by itself: {dry}");
+        assert!(
+            listed > 0.5,
+            "off-centre water did not create a list: {listed}"
+        );
+    }
+
+    /// Stage III / 6.2: where the water sits vertically matters too. Water
+    /// high in the hull raises the centre of gravity and weakens the righting
+    /// response; the same water in a low hold does far less damage.
+    #[test]
+    fn water_stowed_high_costs_stability() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let roll_rate = |center: Vec3f| {
+            let mut physics = ShipPhysics::new(config.clone());
+            physics.set_flooding_load(100_000.0, center);
+            physics.set_pose(
+                Vec3f::ZERO,
+                Quatf::from_axis_angle(Vec3f::FORWARD, 0.1),
+                Vec3f::ZERO,
+                Vec3f::ZERO,
+            );
+            for _ in 0..30 {
+                physics.update(FIXED_DT, 0.0, 0.0);
+            }
+            physics.get_state().angular_velocity.z.abs()
+        };
+
+        let low = roll_rate(Vec3f::new(0.0, -4.0, 0.0));
+        let high = roll_rate(Vec3f::new(0.0, 4.0, 0.0));
+        assert!(low.is_finite() && high.is_finite());
+        assert!(
+            high > low,
+            "high water did not cost stability: high {high}, low {low}"
+        );
+    }
+
+    /// Stage III / 6.2: a high, off-centre water load puts the combined
+    /// centre of gravity past the metacentre. The hydrostatics use exactly
+    /// this predicate to reverse the righting lever; a dry hull or a low hold
+    /// must never enter that branch.
+    #[test]
+    fn high_off_center_water_is_beyond_righting() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let dry = ShipPhysics::new(config.clone());
+        assert!(!dry.is_capsizing(), "a dry hull was marked as capsizing");
+
+        let mut low = ShipPhysics::new(config.clone());
+        low.set_flooding_load(100_000.0, Vec3f::new(8.0, -1.0, 0.0));
+        assert!(
+            !low.is_capsizing(),
+            "water in a low hold should only list the ship"
+        );
+
+        let mut high = ShipPhysics::new(config);
+        high.set_flooding_load(100_000.0, Vec3f::new(8.0, 4.0, 0.0));
+        assert!(
+            high.is_capsizing(),
+            "high off-centre water was still treated as rightable"
+        );
+    }
+
+    /// Stage III / 6.2: the predicate is not decoration — the first tick after
+    /// a roll must push a rightable hull back and a capsizing hull further
+    /// over. Opposite signs are the negative control for the lever's sign.
+    #[test]
+    fn a_capsizing_load_reverses_the_righting_lever() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let first_tick_roll_rate = |center: Vec3f| {
+            let mut physics = ShipPhysics::new(config.clone());
+            physics.set_flooding_load(100_000.0, center);
+            physics.set_pose(
+                Vec3f::ZERO,
+                Quatf::from_axis_angle(Vec3f::FORWARD, 0.1),
+                Vec3f::ZERO,
+                Vec3f::ZERO,
+            );
+            physics.update(FIXED_DT, 0.0, 0.0);
+            physics.get_state().angular_velocity.z
+        };
+
+        let righted = first_tick_roll_rate(Vec3f::new(8.0, -1.0, 0.0));
+        let capsizing = first_tick_roll_rate(Vec3f::new(8.0, 4.0, 0.0));
+        assert!(
+            righted < 0.0,
+            "a low hold did not right the roll: {righted}"
+        );
+        assert!(
+            capsizing > 0.0,
+            "a capsizing load still righted the roll: {capsizing}"
+        );
+    }
+
+    /// Stage III / 6.3: with a shared spec installed, a hull sitting at the
+    /// origin still feels the sea. The frozen legacy sine reads exactly zero
+    /// there, which is the negative control for this test.
+    #[test]
+    fn the_shared_surface_lifts_a_stationary_hull() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let spec = OceanSpec::default();
+        let surface = sample_ocean(&spec, 1.0, 0.0, 0.0);
+        assert!(surface.height > 0.0 && surface.vertical_velocity > 0.0);
+
+        let mut physics = ShipPhysics::new(config);
+        physics.set_ocean(spec);
+        physics.set_ocean_time(1.0);
+        physics.set_pose(Vec3f::ZERO, Quatf::IDENTITY, Vec3f::ZERO, Vec3f::ZERO);
+        physics.update(FIXED_DT, 0.0, 0.0);
+        let vy = physics.get_state().velocity.y;
+        assert!(
+            vy > 0.0,
+            "a rising surface under a still hull produced no lift: {vy}"
+        );
+    }
+
+    /// Stage III / 6.3: the wave clock is time, not X. Two identical hulls
+    /// sampled at different ticks must see different water; a flat spec must
+    /// leave both alone.
+    #[test]
+    fn the_ocean_clock_is_time_not_ship_position() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let vy_at = |time: f64| {
+            let mut physics = ShipPhysics::new(config.clone());
+            physics.set_ocean(OceanSpec::default());
+            physics.set_ocean_time(time);
+            physics.set_pose(Vec3f::ZERO, Quatf::IDENTITY, Vec3f::ZERO, Vec3f::ZERO);
+            physics.update(FIXED_DT, 0.0, 0.0);
+            physics.get_state().velocity.y
+        };
+        let first = vy_at(1.0);
+        let second = vy_at(2.0);
+        assert!(
+            (first - second).abs() > 1e-4,
+            "changing only the clock did not change the wave: {first} vs {second}"
+        );
+
+        let mut calm = ShipPhysics::new(config);
+        calm.set_ocean(OceanSpec::calm());
+        calm.set_ocean_time(1.0);
+        calm.set_pose(Vec3f::ZERO, Quatf::IDENTITY, Vec3f::ZERO, Vec3f::ZERO);
+        for _ in 0..10 {
+            calm.update(FIXED_DT, 0.0, 0.0);
+        }
+        assert!(
+            calm.get_state().velocity.y.abs() < 1e-5,
+            "a glassy sea moved the hull: {}",
+            calm.get_state().velocity.y
+        );
+    }
+
+    /// Stage III / 6.3: dt advances the phase after the sample, and an
+    /// authoritative tick stamp wins over the locally accumulated clock.
+    #[test]
+    fn the_sea_clock_advances_with_dt_and_accepts_a_tick_stamp() {
+        let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
+        let mut physics = ShipPhysics::new(config);
+        physics.set_ocean(OceanSpec::default());
+        physics.set_ocean_time(5.0);
+        physics.update(FIXED_DT, 0.0, 0.0);
+        assert!((physics.ocean_time() - (5.0 + FIXED_DT as f64)).abs() < 1e-9);
+        physics.set_ocean_time(10.0);
+        assert_eq!(physics.ocean_time(), 10.0);
+        physics.set_ocean_time(f64::NAN);
+        assert_eq!(physics.ocean_time(), 0.0);
     }
 }

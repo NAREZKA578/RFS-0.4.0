@@ -28,4 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
 thiserror = "1.0"
+# SEC-02: the control token is a security primitive and must come from the
+# operating system's CSPRNG, not from a hash of clocks and process ids.
+getrandom = "0.2"
 criterion = "0.5"
