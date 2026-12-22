@@ -210,10 +210,12 @@ impl FormatConversion for Format {
             R32_UINT => 42,
             R32_SINT => 43,
             R32_SFLOAT => 41,
-            R32G32_UINT => 45,
-            R32G32_SINT => 46,
+            R32G32_UINT => 16,
+            R32G32_SINT => 17,
+            R32G32_SFLOAT => 15,
             R32G32B32_UINT => 7,
             R32G32B32_SINT => 8,
+            R32G32B32_SFLOAT => 6,
             RGBA8_UNORM => 28,
             RGBA8_SNORM => 31,
             RGBA8_UINT => 30,
@@ -282,7 +284,7 @@ impl FormatConversion for Format {
             B8G8R8A8_UNORM => 0x8058, // GL_RGBA8 (GL has no BGRA internal
             // format; the component order is the
             // upload's GL_BGRA type's business)
-            B8G8R8A8_SRGB => 0x8C41,      // GL_SRGB8_ALPHA8
+            B8G8R8A8_SRGB => 0x8C43,      // GL_SRGB8_ALPHA8
             RGBA16_UNORM => 0x805B,       // GL_RGBA16
             RGBA16_SFLOAT => 0x881A,      // GL_RGBA16F
             RGBA32_SFLOAT => 0x8814,      // GL_RGBA32F

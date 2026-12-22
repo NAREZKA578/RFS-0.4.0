@@ -170,5 +170,14 @@ fn fixed_dt_approx() {
 fn tick_ordering() {
     assert!(Tick::new(1) < Tick::new(2));
     assert!(Tick::new(5) > Tick::new(3));
-    assert_eq!(Tick::new(7), Tick::new(7));
+    // №364: this used to be `assert_eq!(Tick::new(7), Tick::new(7))` - one
+    // expression compared with itself, so the assertion could never fail
+    // unless the test itself was rewritten. Equality is pinned across two
+    // construction paths and against a different value instead.
+    assert_eq!(
+        Tick::new(7),
+        Tick::default() + 7u64,
+        "Tick::new must agree with the default+arithmetic path"
+    );
+    assert_ne!(Tick::new(7), Tick::new(8), "different ticks must differ");
 }

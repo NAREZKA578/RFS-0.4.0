@@ -8,9 +8,9 @@ use std::time::Duration;
 use super::settings::GraphicsSettings;
 use crate::render::core::resource_manager::ResourceManager;
 use crate::rhi::core::Queue;
-use crate::rhi::resource::{Texture, TextureView, TextureViewDesc, TextureViewType};
+use crate::rhi::resource::TextureView;
 use crate::rhi::swapchain::{SwapChain, SwapChainDesc};
-use crate::rhi::types::{Extent2D, Format, QueueFlags, TextureAspectFlags, TextureUsage};
+use crate::rhi::types::{Extent2D, Format, QueueFlags};
 use crate::rhi::Device;
 use glam::Vec3;
 
@@ -53,10 +53,6 @@ pub struct RenderContext {
     /// quietly duplicate every pipeline.
     pub resources: ResourceManager,
 
-    /// Depth texture for current frame
-    pub depth_texture: Option<Texture>,
-    /// Depth texture view
-    pub depth_view: Option<TextureView>,
     /// Current render target (swapchain image)
     pub render_target: Option<TextureView>,
     /// Incremented every time the swapchain is replaced. Bug №289.
@@ -108,6 +104,8 @@ pub struct RenderContext {
     pub presentation_texture_views: Vec<TextureView>,
     /// Frame number (increments every frame)
     pub frame_number: u64,
+    /// Clock values before the current frame began, for `abort_frame`.
+    frame_start: Option<(u32, u64, Duration)>,
     camera_position_value: Vec3,
 }
 
@@ -162,8 +160,6 @@ impl RenderContext {
             resolution,
             settings,
             config,
-            depth_texture: None,
-            depth_view: None,
             render_target: None,
             swapchain_generation: 0,
             presentation_format: None,
@@ -172,115 +168,36 @@ impl RenderContext {
             presentation_views: Vec::new(),
             presentation_texture_views: Vec::new(),
             frame_number: 0,
+            frame_start: None,
             camera_position_value: Vec3::ZERO,
         }
     }
 
     /// Update context for a new frame
     pub fn begin_frame(&mut self, delta_time: Duration) {
+        self.frame_start = Some((self.frame_index, self.frame_number, self.total_time));
         self.frame_index = (self.frame_index + 1) % 3;
         self.delta_time = delta_time;
         self.total_time += delta_time;
         self.frame_number += 1;
         // self.render_target = self.swapchain.get_current_view();
-
-        // Update depth texture if resolution changed
-        if self.depth_texture.is_none()
-            || (self.depth_texture.as_ref().is_some_and(|t| {
-                t.width() != self.resolution.width || t.height() != self.resolution.height
-            }))
-        {
-            self.create_depth_texture();
-        }
+        // No context-wide depth target is created here. The live depth is the
+        // frame's shared `DepthTarget`, owned and sized by the passes that
+        // write and read it; the old full-screen image was allocated every
+        // frame and read by nothing.
     }
 
-    /// Create depth texture
+    /// Take back the frame clock for a frame that began but was never
+    /// rendered.
     ///
-    /// Through the device, because `Texture::new` builds a CPU-side handle with
-    /// no GPU backing. `depth_view()` is public and any pass that binds it
-    /// would then fail at framebuffer or bind time with "no GPU backing",
-    /// reported from the draw rather than from the creation. Same defect as
-    /// №261, in a different place.
-    fn create_depth_texture(&mut self) {
-        let depth_format = Format::D32_SFLOAT;
-
-        // A zero-sized depth target cannot be created by any backend. This can
-        // happen transiently during resize/minimize; leaving stale depth state
-        // around would bind a mismatched size, so drop it and let a later
-        // non-zero frame recreate it.
-        if self.resolution.width == 0 || self.resolution.height == 0 {
-            if let Some(old) = self.depth_view.take() {
-                self.device.release_texture_view(&old);
-            }
-            if let Some(old) = self.depth_texture.take() {
-                self.device.release_texture(&old);
-            }
-            self.depth_texture = None;
-            self.depth_view = None;
-            return;
-        }
-
-        // Bug №289: the previous depth texture is released here, not dropped.
-        // Assigning over `depth_texture`/`depth_view` used to look like cleanup and
-        // was not: dropping the Rust handle leaves the Vulkan image and its view in
-        // the teardown list, so every resolution change added a pair of objects
-        // that survived to the end of the process. Measured on `cube` with the
-        // resize self-check — the summary went from `image=2 image view=2` to
-        // `image=3 image view=3` after a single resize and kept climbing.
-        //
-        // View before image: the view is created from the image, so freeing the
-        // image first leaves the view pointing at freed memory.
-        if let Some(old) = self.depth_view.take() {
-            self.device.release_texture_view(&old);
-        }
-        if let Some(old) = self.depth_texture.take() {
-            self.device.release_texture(&old);
-        }
-
-        let texture = match self.device.create_texture(
-            self.resolution.width,
-            self.resolution.height,
-            1,
-            depth_format,
-            TextureUsage::DEPTH_STENCIL_ATTACHMENT | TextureUsage::SAMPLED,
-            1,
-        ) {
-            Ok(texture) => texture,
-            Err(e) => {
-                // Bug №642: the backend's refusal has nowhere to hide. The old
-                // CPU stand-in looked like a texture and drew nothing; the
-                // failure is reported here, from the creation, and the frame
-                // is left without a depth target — which any pass that needs
-                // one will report honestly instead of failing later.
-                crate::error!("render_context", "depth texture creation failed: {e}");
-                self.depth_texture = None;
-                self.depth_view = None;
-                return;
-            }
-        };
-
-        let desc = TextureViewDesc {
-            texture: texture.clone(),
-            format: None,
-            view_type: TextureViewType::D2,
-            aspects: TextureAspectFlags::DEPTH,
-            base_mip_level: 0,
-            mip_level_count: 1,
-            base_array_layer: 0,
-            array_layer_count: 1,
-        };
-        match self.device.create_texture_view(&texture, &desc) {
-            Ok(view) => {
-                self.depth_texture = Some(texture);
-                self.depth_view = Some(view);
-            }
-            Err(e) => {
-                // Reported here rather than left as a silent CPU stub: a depth
-                // view that looks valid and is not is worse than none at all.
-                crate::error!("render_context", "depth view creation failed: {e}");
-                self.depth_texture = None;
-                self.depth_view = None;
-            }
+    /// `begin_frame` advances the ring index, the total time and the frame
+    /// number. A cancelled frame must not leave those advanced: the next real
+    /// frame would otherwise skip a ring slot and a frame number for nothing.
+    pub fn abort_frame(&mut self) {
+        if let Some((frame_index, frame_number, total_time)) = self.frame_start.take() {
+            self.frame_index = frame_index;
+            self.frame_number = frame_number;
+            self.total_time = total_time;
         }
     }
 
@@ -301,11 +218,6 @@ impl RenderContext {
             "bindless" => self.config.supports_bindless,
             _ => false,
         }
-    }
-
-    /// Get current frame depth texture view
-    pub fn depth_view(&self) -> Option<&TextureView> {
-        self.depth_view.as_ref()
     }
 
     /// Current camera position, updated by the renderer each frame from the

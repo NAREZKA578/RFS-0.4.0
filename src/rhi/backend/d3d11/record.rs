@@ -189,6 +189,11 @@ impl Recorder {
                             .into(),
                     ));
                 }
+                if *instance_count == 0 {
+                    // Vulkan semantics: zero instances draw nothing. The old
+                    // `<= 1` branch called Draw, which draws one.
+                    return Ok(());
+                }
                 unsafe {
                     if *instance_count <= 1 {
                         ctx.Draw(*vertex_count, *first_vertex);
@@ -217,6 +222,9 @@ impl Recorder {
                          a non-zero first_instance"
                             .into(),
                     ));
+                }
+                if *instance_count == 0 {
+                    return Ok(());
                 }
                 unsafe {
                     if *instance_count <= 1 {
@@ -280,11 +288,10 @@ impl Recorder {
                     ));
                 }
                 let dsv = view_dsv(device, texture)?;
-                let flags = if *stencil != 0 {
-                    D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL
-                } else {
-                    D3D11_CLEAR_DEPTH
-                };
+                // 0 is a valid stencil clear value, not "do not clear": the
+                // flag decides, and D3D11 ignores it for formats without
+                // stencil.
+                let flags = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
                 unsafe { ctx.ClearDepthStencilView(Some(&dsv.0), flags.0, *depth, *stencil as u8) };
                 Ok(())
             }
@@ -461,11 +468,7 @@ impl Recorder {
         for value in &info.clear_values {
             if let ClearValue::DepthStencil { depth, stencil } = value {
                 if let Some(dsv) = &self.dsv {
-                    let flags = if *stencil != 0 {
-                        D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL
-                    } else {
-                        D3D11_CLEAR_DEPTH
-                    };
+                    let flags = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
                     unsafe {
                         ctx.ClearDepthStencilView(Some(&dsv.0), flags.0, *depth, *stencil as u8)
                     };
@@ -656,12 +659,16 @@ fn view_rtv(device: &D3D11Device, view: &TextureView) -> RhiResult<DxCom<ID3D11R
         ));
     };
     device.with_object(gpu.handle, "texture view", |object| {
-        let D3DObject::Texture(entry) = object else {
-            return Err(RhiError::InternalError(
-                "a texture view handle lost its kind".into(),
-            ));
+        let roles = match object {
+            D3DObject::Texture(entry) => &entry.roles,
+            D3DObject::View(entry) => entry,
+            _ => {
+                return Err(RhiError::InternalError(
+                    "a texture view handle lost its kind".into(),
+                ));
+            }
         };
-        entry.roles.rtv.clone().ok_or_else(|| {
+        roles.rtv.clone().ok_or_else(|| {
             RhiError::BackendError(
                 "the view has no render target view; colour clears need one".into(),
             )
@@ -676,12 +683,16 @@ fn view_dsv(device: &D3D11Device, view: &TextureView) -> RhiResult<DxCom<ID3D11D
         ));
     };
     device.with_object(gpu.handle, "texture view", |object| {
-        let D3DObject::Texture(entry) = object else {
-            return Err(RhiError::InternalError(
-                "a texture view handle lost its kind".into(),
-            ));
+        let roles = match object {
+            D3DObject::Texture(entry) => &entry.roles,
+            D3DObject::View(entry) => entry,
+            _ => {
+                return Err(RhiError::InternalError(
+                    "a texture view handle lost its kind".into(),
+                ));
+            }
         };
-        entry.roles.dsv.clone().ok_or_else(|| {
+        roles.dsv.clone().ok_or_else(|| {
             RhiError::BackendError(
                 "the view has no depth stencil view; depth clears need one".into(),
             )

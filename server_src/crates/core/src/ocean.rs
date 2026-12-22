@@ -27,6 +27,12 @@ pub const OCEAN_TIME_WRAP: f64 = 3600.0;
 /// the sum order deterministic and the spec cheap to copy into every hull.
 pub const OCEAN_WAVE_COUNT: usize = 4;
 
+/// Sea water's mass per cubic metre. One statement for every model that reads
+/// the same water: the ocean itself, the hull's hydrostatics, the flooding
+/// weight in the ship crate and the drag in ballistics. A second literal would
+/// let them disagree about how heavy the sea is.
+pub const SEAWATER_DENSITY_KG_PER_M3: f32 = 1025.0;
+
 /// One wave of the shared spectrum.
 ///
 /// `wavelength` is metres, `angular_frequency` is radians per second (the
@@ -264,6 +270,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "exact float equality after a phase wrap; Miri's libm differs from MSVC by one ulp"
+    )]
     fn the_shared_clock_wraps_where_the_shader_wraps() {
         assert_eq!(ocean_time(OCEAN_TIME_WRAP + 2.0), 2.0);
         assert_eq!(ocean_time(f64::INFINITY), 0.0);

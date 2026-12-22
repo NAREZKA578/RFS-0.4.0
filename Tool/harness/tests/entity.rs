@@ -7,6 +7,7 @@ fn make_ship() -> ShipEntity {
         entity_id: EntityId::new(1),
         ship_class_id: 0,
         transform: Transform::from_position(Vec3f::new(10.0, 20.0, 30.0)),
+        position_exact: rfs_core::world_position::WorldPosition::new(10.0, 20.0, 30.0),
         velocity: Vec3f::ZERO,
         angular_velocity: Vec3f::ZERO,
         health: 100.0,
@@ -77,6 +78,9 @@ fn make_projectile() -> ProjectileEntity {
         entity_id: EntityId::new(4),
         projectile_type: ProjectileType::Cannonball,
         position: Vec3f::new(100.0, 200.0, 300.0),
+        position_exact: rfs_core::world_position::WorldPosition::from_vec3(Vec3f::new(
+            100.0, 200.0, 300.0,
+        )),
         velocity: Vec3f::new(0.0, 0.0, -50.0),
         spawn_tick: 0,
         lifetime: 5.0,

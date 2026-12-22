@@ -126,6 +126,40 @@ impl CameraController {
         self.movement.clone()
     }
 
+    /// Integrate the rotation keys into `yaw`/`pitch`, clamped.
+    ///
+    /// Shared by every mode: looking around is the same gesture whether the
+    /// camera itself or a focus point moves.
+    fn integrate_look(&mut self, delta_seconds: f32) {
+        // The signs match `handle_mouse`: positive yaw looks left and positive
+        // pitch looks down, so turning right is -yaw and looking up is -pitch.
+        // Before this the arrow keys turned the opposite way to the mouse they
+        // sit next to.
+        if self.movement.rotate_left {
+            self.yaw += self.rotate_speed * delta_seconds;
+        }
+        if self.movement.rotate_right {
+            self.yaw -= self.rotate_speed * delta_seconds;
+        }
+        if self.movement.rotate_up {
+            self.pitch -=
+                self.rotate_speed * delta_seconds * if self.invert_y { -1.0 } else { 1.0 };
+        }
+        if self.movement.rotate_down {
+            self.pitch +=
+                self.rotate_speed * delta_seconds * if self.invert_y { -1.0 } else { 1.0 };
+        }
+
+        // Clamp pitch
+        self.pitch = self.pitch.clamp(-1.5, 1.5); // ~86 degrees up/down
+    }
+
+    /// The orientation `yaw`/`pitch` describe, in the cameras' convention
+    /// (`forward = rotation * Vec3::Z`).
+    fn look_rotation(&self) -> Quat {
+        Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+    }
+
     /// Update the camera based on input and time
     pub fn update(&mut self, delta_time: Duration) {
         if !self.enabled {
@@ -133,31 +167,8 @@ impl CameraController {
         }
 
         let delta_seconds = delta_time.as_secs_f32();
-
-        // Handle rotation
-        if self.movement.rotate_left {
-            self.yaw -= self.rotate_speed * delta_seconds;
-        }
-        if self.movement.rotate_right {
-            self.yaw += self.rotate_speed * delta_seconds;
-        }
-        if self.movement.rotate_up {
-            self.pitch +=
-                self.rotate_speed * delta_seconds * if self.invert_y { -1.0 } else { 1.0 };
-        }
-        if self.movement.rotate_down {
-            self.pitch -=
-                self.rotate_speed * delta_seconds * if self.invert_y { -1.0 } else { 1.0 };
-        }
-
-        // Clamp pitch
-        self.pitch = self.pitch.clamp(-1.5, 1.5); // ~86 degrees up/down
-
-        // Calculate rotation quaternion
-        let rotation = Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0);
-
-        // Apply rotation to camera
-        self.camera.set_rotation(rotation);
+        self.integrate_look(delta_seconds);
+        self.camera.set_rotation(self.look_rotation());
 
         // Handle movement
         let forward = self.camera.forward();
@@ -310,16 +321,67 @@ impl CameraController {
         }
     }
 
+    /// Third person: the camera trails a focus point at `orbital_distance`.
+    ///
+    /// Unlike first person, the movement keys move the focus, not the camera:
+    /// the camera stays behind it along the look direction. That is the whole
+    /// difference between the two modes, and calling `update` here made them
+    /// literally the same mode.
     fn update_third_person(&mut self, delta_time: Duration) {
-        self.update(delta_time);
+        if !self.enabled {
+            return;
+        }
+        let delta_seconds = delta_time.as_secs_f32();
+        self.integrate_look(delta_seconds);
+        let rotation = self.look_rotation();
+        let forward = rotation * Vec3::Z;
+        let right = rotation * Vec3::X;
+
+        let mut move_dir = Vec3::ZERO;
+        if self.movement.forward {
+            move_dir += forward;
+        }
+        if self.movement.backward {
+            move_dir -= forward;
+        }
+        if self.movement.left {
+            move_dir -= right;
+        }
+        if self.movement.right {
+            move_dir += right;
+        }
+        if self.movement.up {
+            move_dir += Vec3::Y;
+        }
+        if self.movement.down {
+            move_dir -= Vec3::Y;
+        }
+        if move_dir != Vec3::ZERO {
+            self.orbital_target += move_dir.normalize() * self.move_speed * delta_seconds;
+        }
+
+        let distance = self.orbital_distance.max(0.1);
+        self.camera
+            .set_position(self.orbital_target - forward * distance);
+        self.camera.set_rotation(rotation);
     }
 
-    fn update_orbital(&mut self, _delta_time: Duration) {
-        let forward =
-            Quat::from_euler(glam::EulerRot::YXZ, self.yaw, self.pitch, 0.0) * Vec3::NEG_Z;
-        let position = self.orbital_target - forward * self.orbital_distance;
-        self.camera.set_position(position);
-        let rotation = Quat::from_rotation_arc(Vec3::Z, forward);
+    /// Orbital: the camera circles `orbital_target` at `orbital_distance`.
+    ///
+    /// The rotation is the same yaw/pitch orientation the mirror builds, so
+    /// the scene's camera and this one cannot drift apart. The old
+    /// `from_rotation_arc` had an arbitrary roll and ignored pitch's sign
+    /// convention.
+    fn update_orbital(&mut self, delta_time: Duration) {
+        if !self.enabled {
+            return;
+        }
+        self.integrate_look(delta_time.as_secs_f32());
+        let rotation = self.look_rotation();
+        let forward = rotation * Vec3::Z;
+        let distance = self.orbital_distance.max(0.1);
+        self.camera
+            .set_position(self.orbital_target - forward * distance);
         self.camera.set_rotation(rotation);
     }
 }
@@ -350,6 +412,80 @@ pub struct CameraControllerBuilder {
     controller: CameraController,
 }
 
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use crate::render::camera::camera::CameraMode;
+    use crate::render::camera::PerspectiveCamera;
+
+    fn controller() -> CameraController {
+        CameraController::new(Box::new(PerspectiveCamera::new(
+            Vec3::ZERO,
+            std::f32::consts::FRAC_PI_3,
+            1.0,
+            0.1,
+            100.0,
+        )))
+    }
+
+    /// Third person used to call first person's update: the two modes were
+    /// one. In third person the camera trails the focus instead of being the
+    /// moved object.
+    #[test]
+    fn third_person_trails_the_moved_focus_instead_of_moving_the_camera() {
+        let mut first = controller();
+        first.handle_keyboard(CameraKey::Forward, true);
+        first.update_with_mode(Duration::from_millis(100));
+        let first_position = first.camera().position();
+
+        let mut third = controller();
+        third.set_mode(CameraMode::ThirdPerson);
+        third.set_orbital_distance(5.0);
+        third.handle_keyboard(CameraKey::Forward, true);
+        third.update_with_mode(Duration::from_millis(100));
+        let third_position = third.camera().position();
+
+        assert!(
+            !third_position.abs_diff_eq(first_position, 1e-5),
+            "third person must not be first person: both moved the camera to {first_position:?}"
+        );
+        // The focus moved 0.5 forward (+Z at identity) and the camera sits
+        // five behind it.
+        assert!(
+            third_position.abs_diff_eq(Vec3::new(0.0, 0.0, -4.5), 1e-4),
+            "got {third_position:?}"
+        );
+    }
+
+    /// Orbital's rotation used to come from `from_rotation_arc`, which is not
+    /// the yaw/pitch orientation the scene mirror rebuilds. It is now the same
+    /// euler rotation.
+    #[test]
+    fn orbital_rotation_is_the_yaw_pitch_orientation() {
+        let mut orbital = controller();
+        orbital.set_mode(CameraMode::Orbital);
+        orbital.handle_mouse(120.0, 40.0);
+        orbital.update_with_mode(Duration::from_millis(16));
+        let expected = Quat::from_euler(glam::EulerRot::YXZ, orbital.yaw, orbital.pitch, 0.0);
+        assert!(
+            orbital.camera().rotation().abs_diff_eq(expected, 1e-5),
+            "orbital rotation {:?} != yaw/pitch {:?}",
+            orbital.camera().rotation(),
+            expected
+        );
+        // It looks at the target: the forward axis points from the camera to it.
+        let toward = (orbital.orbital_target - orbital.camera().position()).normalize();
+        assert!(
+            orbital.camera().forward().abs_diff_eq(toward, 1e-4),
+            "the orbital camera must face its target"
+        );
+    }
+}
+
+// The mode tests above predate this builder; they are a test module followed
+// by an impl only because of where they were appended. The lint is stylistic,
+// and moving the whole module is churn with no behaviour change.
+#[allow(clippy::items_after_test_module)]
 impl CameraControllerBuilder {
     pub fn new(camera: Box<dyn Camera>) -> Self {
         Self {

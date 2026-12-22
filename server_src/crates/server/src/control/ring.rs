@@ -54,17 +54,6 @@ pub fn level_rank(name: &str) -> Option<u8> {
     }
 }
 
-pub fn rank_of(level: &Level) -> u8 {
-    match *level {
-        Level::TRACE => 0,
-        Level::DEBUG => 1,
-        Level::INFO => 2,
-        Level::WARN => 3,
-        Level::ERROR => 4,
-        // Exhaustive, but a decorator keeps a new level a compile error.
-    }
-}
-
 struct Shared {
     buf: Mutex<VecDeque<LogEvent>>,
     tx: broadcast::Sender<LogEvent>,
@@ -143,14 +132,9 @@ impl LogRing {
 }
 
 fn rank_of_str(level: &str) -> u8 {
-    match level {
-        "TRACE" => 0,
-        "DEBUG" => 1,
-        "INFO" => 2,
-        "WARN" => 3,
-        "ERROR" => 4,
-        _ => 0,
-    }
+    // One table (`level_rank`), not a second copy: an unknown level ranks at
+    // the bottom, so a minimum-level filter never silently passes it.
+    level_rank(level).unwrap_or(0)
 }
 
 /// The field visitor: the `message` field becomes the text; remaining fields
@@ -160,24 +144,55 @@ struct FieldVisitor {
     pairs: Vec<String>,
 }
 
+impl FieldVisitor {
+    /// One field, whichever `record_*` method carried it: `message` is the
+    /// text, everything else is a `k=v` pair after it.
+    fn push(&mut self, field: &tracing::field::Field, rendered: String) {
+        if field.name() == "message" {
+            self.message = Some(rendered);
+        } else {
+            self.pairs.push(format!("{}={rendered}", field.name()));
+        }
+    }
+}
+
 impl tracing::field::Visit for FieldVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            self.pairs.push(format!("{}={:?}", field.name(), value));
-        }
+        self.push(field, format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         // record_str is what `info!("{}", x)` actually hits most of the time;
         // routing it to the same shape as record_debug keeps both paths one
         // format.
-        if field.name() == "message" {
-            self.message = Some(value.to_string());
-        } else {
-            self.pairs.push(format!("{}={value}", field.name()));
-        }
+        self.push(field, value.to_string());
+    }
+
+    // The typed methods are not optional: `Visit`'s defaults drop the field,
+    // so a `u64` counter or a `bool` flag would vanish from the panel's copy
+    // of the line while the printed log still showed it.
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.push(field, value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.push(field, value.to_string());
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.push(field, value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.push(field, value.to_string());
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &(dyn std::error::Error + 'static),
+    ) {
+        self.push(field, value.to_string());
     }
 }
 
@@ -287,6 +302,40 @@ mod ring_tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].level, "INFO");
         assert_eq!(events[0].text, "ring reaches the control port: 1 items");
+    }
+
+    /// Every `Value` kind the visitor can receive must survive into the ring.
+    /// The old visitor implemented only `record_debug`/`record_str`, so the
+    /// typed methods fell back to `Visit`'s no-op defaults and the panel's
+    /// copy of a line silently lost its numbers, flags and error text.
+    #[tokio::test]
+    async fn typed_fields_keep_their_values_in_the_ring() {
+        let (layer, ring) = RingLayer::new(10);
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            let err = std::io::Error::other("boom");
+            tracing::error!(
+                counter = 42u64,
+                signed = -7i64,
+                ratio = 1.5f64,
+                flag = true,
+                error = &err as &dyn std::error::Error,
+                "typed fields"
+            );
+        });
+        let events = ring.snapshot_tail(1, None);
+        assert_eq!(events.len(), 1);
+        let text = &events[0].text;
+        for expected in [
+            "typed fields",
+            "counter=42",
+            "signed=-7",
+            "ratio=1.5",
+            "flag=true",
+            "error=boom",
+        ] {
+            assert!(text.contains(expected), "{expected} missing from {text}");
+        }
     }
 
     /// A zero-cap ring must not wedge the emitter: the only acceptable

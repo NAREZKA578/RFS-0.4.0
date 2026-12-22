@@ -2,6 +2,7 @@
 name = "rfs_net"
 version = "0.4.0"
 edition = "2021"
+publish = false
 
 [dependencies]
 rfs_core = { path = "../core" }
@@ -28,6 +29,10 @@ socket2 = "0.6"
 # remains an open plan item, not silently implied by these crates.
 hmac = "0.12"
 sha2 = "0.10"
+# Bug №1057 (item 1.2): ephemeral X25519 on the connect handshake, and the OS
+# CSPRNG for the ephemeral secret. The PSK stays the authentication root.
+x25519-dalek = { workspace = true }
+getrandom = { workspace = true }
 
 [dev-dependencies]
 # The crate itself only needs net/sync/time; the end-to-end tests need a

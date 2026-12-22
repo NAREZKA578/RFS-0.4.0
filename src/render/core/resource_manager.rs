@@ -207,6 +207,14 @@ impl ResourceManager {
                 data
             }
             ProceduralTextureGenerator::Gradient { direction, colors } => {
+                // An empty palette has no colour to interpolate: one flat
+                // white is the honest answer, not a panic on `len() - 1`.
+                let fallback = [glam::Vec4::ONE];
+                let colors: &[glam::Vec4] = if colors.is_empty() {
+                    &fallback
+                } else {
+                    colors.as_slice()
+                };
                 let mut data = Vec::with_capacity((width * height) as usize);
                 for y in 0..height {
                     for x in 0..width {
@@ -247,7 +255,12 @@ impl ResourceManager {
                         let nx = (x as f32 / width as f32 * strength).sin();
                         let ny = (y as f32 / height as f32 * strength).cos();
                         let nz = (1.0 - nx * nx - ny * ny).sqrt().max(0.0);
-                        data.push(Vec4::new(nx, ny, nz, 1.0));
+                        // An 8-bit UNORM cannot hold a negative component, so
+                        // x and y use the usual [0,1] encoding (a shader reads
+                        // them back as 2*x-1). z is non-negative and stays as
+                        // it is. Before this, every negative x or y saturated
+                        // to 0 and the map pointed nowhere.
+                        data.push(Vec4::new(nx * 0.5 + 0.5, ny * 0.5 + 0.5, nz, 1.0));
                     }
                 }
                 data
@@ -286,9 +299,20 @@ impl ResourceManager {
         Ok(self.texture_library.add(name, texture))
     }
 
-    /// Loads a material
+    /// Looks a material up by name.
+    ///
+    /// It is a lookup, not a load: there is no material file format or
+    /// decoder, so the old name promised work that never happened. A miss is
+    /// reported instead of returning `None` into silence.
     pub fn load_material(&mut self, path: &str) -> Option<Material> {
-        self.material_library.get(path).cloned()
+        let material = self.material_library.get(path).cloned();
+        if material.is_none() {
+            crate::warn!(
+                "render",
+                "material `{path}` is not in the library; nothing can load it yet"
+            );
+        }
+        material
     }
 
     /// Creates a PBR material
@@ -446,13 +470,13 @@ impl ResourceManager {
         let mut stages = vec![PipelineShaderStage {
             stage: RhiShaderStage::VERTEX,
             module: (*vertex_shader).clone(),
-            entry_point: "main".to_string(),
+            entry_point: crate::render::shaders::VERTEX_ENTRY.to_string(),
         }];
         if let Some(fs) = fragment_shader {
             stages.push(PipelineShaderStage {
                 stage: RhiShaderStage::FRAGMENT,
                 module: (*fs).clone(),
-                entry_point: "main".to_string(),
+                entry_point: crate::render::shaders::FRAGMENT_ENTRY.to_string(),
             });
         }
 

@@ -145,6 +145,9 @@ pub struct Swapchain {
     /// The queue this chain presents on. Captured at creation because a
     /// swapchain belongs to the queue family it was built for.
     queue: vk::Queue,
+    /// Keeps the instance (and through it the surface's loader) alive for the
+    /// chain's life: the doc above promised it, the field did not exist.
+    _instance: Arc<DestroyableInstance>,
 
     acquire_fence: vk::Fence,
     /// Set once this chain's handle has been handed to a successor through
@@ -196,8 +199,14 @@ impl Swapchain {
             pick_surface_format(&surface_loader, surface.handle, physical_device)?;
         let extent = pick_extent(&caps, request.width, request.height)?;
         // One image beyond the minimum so the CPU can prepare the next frame
-        // while the GPU finishes the current one.
-        let image_count = caps.min_image_count.saturating_add(1).max(2);
+        // while the GPU finishes the current one. Clamped to the surface's own
+        // ceiling (0 means "no ceiling"): a surface whose max equals its min
+        // rejects anything larger with VUID-VkSwapchainCreateInfoKHR-
+        // minImageCount-01271, and the window would never open.
+        let mut image_count = caps.min_image_count.saturating_add(1).max(2);
+        if caps.max_image_count > 0 {
+            image_count = image_count.min(caps.max_image_count.max(caps.min_image_count));
+        }
         let present_mode = pick_present_mode(
             &surface_loader,
             surface.handle,
@@ -212,7 +221,19 @@ impl Swapchain {
             image_color_space: color_space,
             image_extent: extent,
             image_array_layers: 1,
-            image_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            // TRANSFER_SRC when the surface allows it: the presented-frame
+            // dump copies the acquired image out, and a copy source without
+            // that usage bit is a validation error rather than a dump.
+            image_usage: {
+                let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+                if caps
+                    .supported_usage_flags
+                    .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                {
+                    usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+                }
+                usage
+            },
             // One queue family presents, so EXCLUSIVE sharing needs no index
             // list. Supplying indices alongside EXCLUSIVE is a validation error.
             image_sharing_mode: vk::SharingMode::EXCLUSIVE,
@@ -338,6 +359,7 @@ impl Swapchain {
             color_space,
             extent,
             queue,
+            _instance: instance.clone(),
             acquire_fence,
             handed_over: false,
         })
@@ -430,6 +452,11 @@ impl Swapchain {
         }
 
         if index as usize >= self.image_views.len() {
+            // A successful acquire signalled the semaphore even though the
+            // index cannot be used: leaving it signalled breaks the next
+            // acquire of that slot (the same Bug #648 the suboptimal branch
+            // drains for).
+            self.drain_acquired_semaphore(image_acquired);
             return Err(RhiError::BackendError(format!(
                 "acquire returned image {index} but the swapchain has {} images",
                 self.image_views.len()
@@ -492,8 +519,14 @@ impl Swapchain {
         if semaphore == vk::Semaphore::null() {
             return;
         }
-        // SAFETY: device/queue/semaphore are valid; temporary fence is created,
-        // used, and destroyed; no pointers escape; `stage_masks`/`semaphores`
+        // Bug №648: waiting forever on the drain would turn a driver delay
+        // into a frozen application. The drain is cleanup for an already
+        // out-of-date chain, so a bounded wait that gives up with a log is
+        // strictly better than an unbounded one that cannot.
+        let timeout = drain_timeout_ns();
+        // SAFETY: device/queue/semaphore are valid; a temporary fence is created
+        // and used, and destroyed only once no pending operation can reference
+        // it (see the match below); no pointers escape; `stage_masks`/`semaphores`
         // live across `queue_submit`.
         let drain = || -> Result<(), vk::Result> {
             let fence = unsafe {
@@ -508,10 +541,20 @@ impl Swapchain {
                 p_wait_dst_stage_mask: stage_masks.as_ptr(),
                 ..Default::default()
             };
-            let result = unsafe { self.device.queue_submit(self.queue, &[submit], fence) }
-                .and_then(|_| unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) });
-            unsafe { self.device.destroy_fence(fence, None) };
-            result
+            let result = unsafe { self.device.queue_submit(self.queue, &[submit], fence) };
+            // Bug №373: the fence may be destroyed only once nothing can
+            // still use it. A failed `queue_submit` never handed it to the
+            // queue, so it is safe to destroy there; the wait's outcome is
+            // classified separately below.
+            if let Err(e) = result {
+                unsafe { self.device.destroy_fence(fence, None) };
+                return Err(e);
+            }
+            let waited = unsafe { self.device.wait_for_fences(&[fence], true, timeout) };
+            if fence_disposition(waited) == FenceDisposition::Destroy {
+                unsafe { self.device.destroy_fence(fence, None) };
+            }
+            waited
         };
         if let Err(e) = drain() {
             eprintln!(
@@ -641,6 +684,28 @@ fn create_fence(device: &ash::Device) -> RhiResult<vk::Fence> {
         .map_err(|e| RhiError::BackendError(format!("create fence: {e}")))
 }
 
+/// What to do with a temporary fence once the wait on it returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceDisposition {
+    Destroy,
+    Leak,
+}
+
+/// Bug №373: destroying a fence that a pending submission still references is
+/// `VUID-vkDestroyFence-fence-01120` and a use-after-free, so the wait's
+/// outcome decides the disposition instead of "any error but one".
+fn fence_disposition(wait: Result<(), vk::Result>) -> FenceDisposition {
+    match wait {
+        Ok(()) => FenceDisposition::Destroy,
+        // A lost device signals every fence, so nothing can still use it.
+        Err(vk::Result::ERROR_DEVICE_LOST) => FenceDisposition::Destroy,
+        // TIMEOUT (and a memory error) leave the submission possibly pending:
+        // leak one fence on a degenerate path rather than free it under the
+        // driver.
+        Err(_) => FenceDisposition::Leak,
+    }
+}
+
 fn pick_surface_format(
     surface: &SurfaceLoader,
     handle: vk::SurfaceKHR,
@@ -650,6 +715,17 @@ fn pick_surface_format(
     // by the caller of the FFI call, no dangling pointers to driver memory.
     let formats = unsafe { surface.get_physical_device_surface_formats(physical_device, handle) }
         .map_err(|e| RhiError::BackendError(format!("surface formats: {e}")))?;
+    choose_surface_format(&formats)
+}
+
+/// The format pair a surface's offer resolves to.
+///
+/// `VK_FORMAT_UNDEFINED` means "no preferred format" and is never a usable
+/// swapchain format: picking it just because it came first made the chain
+/// uncreatable. It is skipped, and an offer with nothing else is refused.
+fn choose_surface_format(
+    formats: &[vk::SurfaceFormatKHR],
+) -> RhiResult<(vk::Format, vk::ColorSpaceKHR)> {
     if formats.is_empty() {
         return Err(RhiError::BackendError(
             "surface reports no supported formats".into(),
@@ -657,20 +733,23 @@ fn pick_surface_format(
     }
     // B8G8R8A8 sRGB is what the desktop compositor wants, so it needs no
     // conversion on the way out.
-    for f in &formats {
+    for f in formats {
         if f.format == vk::Format::B8G8R8A8_SRGB
             && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
         {
             return Ok((f.format, f.color_space));
         }
     }
-    let only = formats[0];
-    if formats.len() == 1 && only.format == vk::Format::UNDEFINED {
-        return Err(RhiError::BackendError(
-            "surface exposes no usable format (only VK_FORMAT_UNDEFINED)".into(),
-        ));
-    }
-    Ok((only.format, only.color_space))
+    formats
+        .iter()
+        .copied()
+        .find(|f| f.format != vk::Format::UNDEFINED)
+        .map(|f| (f.format, f.color_space))
+        .ok_or_else(|| {
+            RhiError::BackendError(
+                "surface exposes no usable format (every format is VK_FORMAT_UNDEFINED)".into(),
+            )
+        })
 }
 
 fn pick_extent(
@@ -686,6 +765,15 @@ fn pick_extent(
     let current = caps.current_extent;
     if current.width != u32::MAX && current.width > 0 && current.height > 0 {
         return Ok(current);
+    }
+    // No extent at all (max == 0): the surface is not ready -- a minimised
+    // window on some drivers. 1x1 is outside maxImageExtent
+    // (VUID-VkSwapchainCreateInfoKHR-pNext-07781), so there is no legal
+    // chain to make; the caller keeps the old one.
+    if caps.max_image_extent.width == 0 || caps.max_image_extent.height == 0 {
+        return Err(RhiError::BackendError(
+            "the surface has no usable extent (is the window minimised?)".into(),
+        ));
     }
     let clamp = |value: u32, lo: u32, hi: u32| {
         let lo = lo.max(1);
@@ -734,10 +822,22 @@ fn pick_composite_alpha(caps: &vk::SurfaceCapabilitiesKHR) -> vk::CompositeAlpha
         vk::CompositeAlphaFlagsKHR::OPAQUE,
         vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
         vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        // A surface that supports nothing else (some embedded/composited
+        // ones) still supports INHERIT: falling back to OPAQUE there asked
+        // for an unsupported mode.
+        vk::CompositeAlphaFlagsKHR::INHERIT,
     ]
     .into_iter()
     .find(|a| caps.supported_composite_alpha.contains(*a))
     .unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE)
+}
+
+/// Bug №648: how long the suboptimal-acquire drain waits for its one-shot
+/// submission. The spec says the wait should be satisfied immediately (the
+/// acquire already signalled the semaphore), so a second is generous; the
+/// point is that it is finite, unlike `u64::MAX`.
+fn drain_timeout_ns() -> u64 {
+    1_000_000_000
 }
 
 /// What a `queue_present` result means for the caller. Bug #640.
@@ -770,6 +870,20 @@ mod present_result {
 
     fn ext(width: u32, height: u32) -> vk::Extent2D {
         vk::Extent2D { width, height }
+    }
+
+    /// Bug №648: the drain after a suboptimal acquire is cleanup, not a
+    /// render step. Waiting without a bound turns a driver delay into a
+    /// frozen window; the wait must stay finite.
+    #[test]
+    fn the_suboptimal_drain_wait_is_bounded() {
+        let timeout = super::drain_timeout_ns();
+        assert!(timeout > 0, "a zero timeout would not drain anything");
+        assert_ne!(
+            timeout,
+            u64::MAX,
+            "an unbounded wait can freeze the application on a driver stall"
+        );
     }
 
     /// Bug #640: a suboptimal present is out-of-date, not success.
@@ -824,6 +938,19 @@ mod present_result {
         );
     }
 
+    /// A surface with no extent at all (min == max == 0) is not ready: the
+    /// old clamp turned that into a 1x1 chain, which is outside
+    /// maxImageExtent (VUID-VkSwapchainCreateInfoKHR-pNext-07781) and left
+    /// the window stuck at 1x1.
+    #[test]
+    fn an_unready_surface_is_refused_not_clamped_to_one_pixel() {
+        let caps = caps(ext(0, 0), ext(0, 0), ext(0, 0));
+        assert!(
+            super::pick_extent(&caps, 1920, 1001).is_err(),
+            "an unready surface must not produce a swapchain extent"
+        );
+    }
+
     /// The fix must not replace a real surface size with the caller's guess:
     /// DPI and compositor changes make the surface the authority.
     #[test]
@@ -840,5 +967,104 @@ mod present_result {
         let caps = caps(ext(u32::MAX, u32::MAX), ext(320, 240), ext(1920, 1080));
         let extent = super::pick_extent(&caps, 4000, 2000).expect("a usable extent");
         assert_eq!(extent, ext(1920, 1080));
+    }
+
+    /// `VK_FORMAT_UNDEFINED` means "no preference" and can never name a
+    /// swapchain format: an offer that lists it first must not resolve to it.
+    #[test]
+    fn an_undefined_surface_format_is_skipped_not_picked() {
+        let undefined = vk::SurfaceFormatKHR {
+            format: vk::Format::UNDEFINED,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        };
+        let usable = vk::SurfaceFormatKHR {
+            format: vk::Format::R8G8B8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        };
+        let chosen = super::choose_surface_format(&[undefined, usable]).expect("a usable format");
+        assert_eq!(chosen.0, vk::Format::R8G8B8A8_UNORM);
+
+        // With nothing else on offer the surface is unusable and says so.
+        assert!(super::choose_surface_format(&[undefined]).is_err());
+        assert!(super::choose_surface_format(&[]).is_err());
+    }
+
+    /// The desktop compositor's pair still wins when it is offered.
+    #[test]
+    fn the_compositor_pair_still_wins() {
+        let wanted = vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_SRGB,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        };
+        let other = vk::SurfaceFormatKHR {
+            format: vk::Format::R8G8B8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        };
+        let chosen = super::choose_surface_format(&[other, wanted]).expect("a format");
+        assert_eq!(chosen, (wanted.format, wanted.color_space));
+    }
+
+    /// A surface that supports only INHERIT must get INHERIT, not an
+    /// unsupported OPAQUE.
+    #[test]
+    fn composite_alpha_falls_back_to_what_the_surface_supports() {
+        let with = |alpha: vk::CompositeAlphaFlagsKHR| vk::SurfaceCapabilitiesKHR {
+            supported_composite_alpha: alpha,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::pick_composite_alpha(&with(vk::CompositeAlphaFlagsKHR::INHERIT)),
+            vk::CompositeAlphaFlagsKHR::INHERIT
+        );
+        assert_eq!(
+            super::pick_composite_alpha(&with(
+                vk::CompositeAlphaFlagsKHR::OPAQUE | vk::CompositeAlphaFlagsKHR::INHERIT
+            )),
+            vk::CompositeAlphaFlagsKHR::OPAQUE,
+            "OPAQUE stays the preferred mode when it is supported"
+        );
+        assert_eq!(
+            super::pick_composite_alpha(&with(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED)),
+            vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED
+        );
+    }
+}
+
+#[cfg(test)]
+mod drain_fence_disposition {
+    //! Bug №373: a temporary fence is destroyed only when nothing can still
+    //! use it. The dangerous direction is destroying too eagerly: a leak is
+    //! inert, a use-after-free is not.
+
+    use super::{fence_disposition, FenceDisposition};
+    use ash::vk;
+
+    #[test]
+    fn a_completed_wait_destroys_the_fence() {
+        assert_eq!(fence_disposition(Ok(())), FenceDisposition::Destroy);
+    }
+
+    #[test]
+    fn a_lost_device_leaves_nothing_using_the_fence() {
+        // The spec says a lost device signals all fences, so teardown must
+        // not be left with a handle it believes is in use.
+        assert_eq!(
+            fence_disposition(Err(vk::Result::ERROR_DEVICE_LOST)),
+            FenceDisposition::Destroy
+        );
+    }
+
+    #[test]
+    fn a_timeout_or_memory_error_leaks_the_fence() {
+        assert_eq!(
+            fence_disposition(Err(vk::Result::TIMEOUT)),
+            FenceDisposition::Leak
+        );
+        // A wait failure that does not imply completion must be treated like
+        // a timeout, not destroyed.
+        assert_eq!(
+            fence_disposition(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)),
+            FenceDisposition::Leak
+        );
     }
 }

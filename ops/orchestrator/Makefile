@@ -33,7 +33,6 @@ vet:
 
 clean:
 	@rm -f $(BINARY) $(BINARY).exe
-	@rm -rf profiles/
 
 run: build
 	@if [ -z "$(SERVER)" ]; then \

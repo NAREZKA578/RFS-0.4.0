@@ -21,11 +21,120 @@ use crate::backend::vulkan::convert;
 use crate::command::commands::Command;
 use crate::error::{RhiError, RhiResult};
 use ash::vk::Handle;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
-/// A handle plus the device needed to emit calls, resolved once up front.
+/// Where an overlay gets an image's state the first time it touches it.
+///
+/// A trait rather than a concrete device reference so the overlay's chaining
+/// is testable without a GPU: the test seeds it with a plain map.
+trait LayoutSeed {
+    fn seed(&self, image: u64) -> Option<super::device::LayoutState>;
+}
+
+impl LayoutSeed for super::device::VulkanLogicalDeviceResource {
+    fn seed(&self, image: u64) -> Option<super::device::LayoutState> {
+        self.layout_state(image)
+    }
+}
+
+/// What the layouts are inside this command list, before it is submitted.
+///
+/// The device's tracker only learns a list's effects after a successful
+/// submit (a failed one must not leave it wrong), so during recording a
+/// barrier that reads it sees the state before the list started. Two
+/// `auto_layout` barriers on one image in one list would both name the same
+/// old layout, and the second would be a lie. This overlay starts from the
+/// tracker's state and applies each recorded command as it goes; it is
+/// discarded when the list ends and never written back.
+struct LayoutOverlay<'a, S: LayoutSeed + ?Sized> {
+    seed: &'a S,
+    states: RefCell<HashMap<u64, super::device::LayoutState>>,
+}
+
+impl<'a, S: LayoutSeed + ?Sized> LayoutOverlay<'a, S> {
+    fn new(seed: &'a S) -> Self {
+        Self {
+            seed,
+            states: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Run `f` on one image's state, seeding it on first touch.
+    fn with_state<T>(&self, image: u64, f: impl FnOnce(&mut super::device::LayoutState) -> T) -> T {
+        let seed = self.seed;
+        let mut states = self.states.borrow_mut();
+        let state = states
+            .entry(image)
+            .or_insert_with(|| seed.seed(image).unwrap_or_default());
+        f(state)
+    }
+
+    fn whole(&self, image: u64) -> Option<ash::vk::ImageLayout> {
+        self.with_state(image, |state| state.whole())
+    }
+
+    /// The layout of one subresource window, when every subresource in it
+    /// agrees. `aspects` uses the layout map's bit encoding.
+    fn window(
+        &self,
+        image: u64,
+        aspects: u32,
+        base_mip: u32,
+        mips: u32,
+        base_layer: u32,
+        layers: u32,
+    ) -> Option<ash::vk::ImageLayout> {
+        self.with_state(image, |state| {
+            state.query(aspects, base_mip, mips, base_layer, layers)
+        })
+    }
+}
+
+impl<S: LayoutSeed + ?Sized> super::device::LayoutSink for LayoutOverlay<'_, S> {
+    fn note_whole(&self, image: u64, layout: ash::vk::ImageLayout) {
+        self.with_state(image, |state| state.note_whole(layout));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn note_window(
+        &self,
+        image: u64,
+        layout: ash::vk::ImageLayout,
+        aspects: u32,
+        required_aspects: u32,
+        base_mip: u32,
+        mips: u32,
+        base_layer: u32,
+        layers: u32,
+        mip_levels: u32,
+        array_layers: u32,
+    ) {
+        self.with_state(image, |state| {
+            state.note(
+                layout,
+                aspects,
+                required_aspects,
+                base_mip,
+                mips,
+                base_layer,
+                layers,
+                mip_levels,
+                array_layers,
+            )
+        });
+    }
+}
+
+/// A handle plus the device needed to emit calls, resolved once up front, the
+/// layout tracker the barriers consult, and this list's speculative view of it.
 struct Translated<'a> {
     cb: ash::vk::CommandBuffer,
     device: &'a ash::Device,
+    resource: &'a super::device::VulkanLogicalDeviceResource,
+    overlay: LayoutOverlay<'a, super::device::VulkanLogicalDeviceResource>,
+    /// The marker entry points, when the instance enabled debug utils.
+    debug_utils: Option<&'a ash::ext::debug_utils::Device>,
 }
 
 impl Translated<'_> {
@@ -41,13 +150,22 @@ impl Translated<'_> {
 /// The caller owns recording: this only emits the calls between `cmd_begin_*`
 /// and `cmd_end_*`, never the begin/end of the command buffer itself.
 pub fn record(
-    device: &ash::Device,
+    resource: &super::device::VulkanLogicalDeviceResource,
     cb: ash::vk::CommandBuffer,
     commands: &[Command],
 ) -> RhiResult<()> {
-    let t = Translated { cb, device };
+    let t = Translated {
+        cb,
+        device: resource.raw_device(),
+        resource,
+        overlay: LayoutOverlay::new(resource),
+        debug_utils: resource.debug_utils(),
+    };
     for command in commands {
         replay(&t, command)?;
+        // After, not before: the command's own barrier must read the state it
+        // starts from, and only the next one may see its effect.
+        super::device::note_command_layouts(&t.overlay, command);
     }
     Ok(())
 }
@@ -311,7 +429,7 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                     texture.texture().backend(),
                 )?);
                 let aspect = clear_aspect_for(texture.texture().desc().format);
-                let ranges = subresource_ranges(texture.mip_level_count(), aspect);
+                let ranges = view_subresource_ranges(texture, aspect);
                 let raw = match value {
                     crate::types::ClearValue::Color { r, g, b, a } => ash::vk::ClearColorValue {
                         float32: [*r, *g, *b, *a],
@@ -327,7 +445,7 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                         ));
                     }
                 };
-                transition_whole_image_to_transfer_dst(device, cb, image, aspect);
+                transition_ranges_to_transfer_dst(device, cb, image, &ranges);
                 device.cmd_clear_color_image(
                     cb,
                     image,
@@ -349,8 +467,8 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                     texture.texture().backend(),
                 )?);
                 let aspect = clear_aspect_for(texture.texture().desc().format);
-                let ranges = subresource_ranges(texture.mip_level_count(), aspect);
-                transition_whole_image_to_transfer_dst(device, cb, image, aspect);
+                let ranges = view_subresource_ranges(texture, aspect);
+                transition_ranges_to_transfer_dst(device, cb, image, &ranges);
                 device.cmd_clear_depth_stencil_image(
                     cb,
                     image,
@@ -394,10 +512,8 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                     "upload source buffer",
                     src.backend(),
                 )?);
-                let image = ash::vk::Image::from_raw(Translated::handle(
-                    "upload destination texture",
-                    dst.backend(),
-                )?);
+                let image_handle = Translated::handle("upload destination texture", dst.backend())?;
+                let image = ash::vk::Image::from_raw(image_handle);
                 // 1D images are legal Vulkan copy targets, so this is a note
                 // rather than a refusal; the extent below is already 2D.
                 let is_1d = dst.desc().dimensions == crate::types::TextureDimensions::D1;
@@ -408,10 +524,15 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                             && r.image_extent.height == 0
                             && r.image_extent.depth == 0
                         {
+                            // The core contract: the extent of the mip the
+                            // copy names, not of mip 0. A copy into mip > 0
+                            // with a mip-0 extent runs past the subresource.
+                            let (width, height, depth) =
+                                dst.mip_size(r.image_subresource.mip_level);
                             ash::vk::Extent3D {
-                                width: dst.desc().width,
-                                height: dst.desc().height,
-                                depth: dst.desc().depth.max(1),
+                                width,
+                                height,
+                                depth: depth.max(1),
                             }
                         } else {
                             ash::vk::Extent3D {
@@ -420,11 +541,8 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                                 depth: r.image_extent.depth.max(1),
                             }
                         };
-                        let aspects = if r.image_subresource.aspects.is_empty() {
-                            clear_aspect_for(dst.desc().format)
-                        } else {
-                            convert::image_aspects(r.image_subresource.aspects)
-                        };
+                        let aspects =
+                            copy_aspect_for(dst.desc().format, r.image_subresource.aspects);
                         let layer_count = if r.image_subresource.layer_count == 0 {
                             1
                         } else {
@@ -458,6 +576,15 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                          the copy extent is still 2D"
                     );
                 }
+                // The durable tracker's one fact for the whole image, if it
+                // has one. The overlay is consulted per region below: it is
+                // the only source that knows what earlier commands in *this*
+                // list did, while the durable tracker is what survives
+                // between submissions. A mixed or never-seen image falls back
+                // to UNDEFINED, which discards contents exactly as this path
+                // always did (Bug #999 already narrowed it to the affected
+                // ranges).
+                let tracked_whole = t.resource.image_layout(image_handle);
                 // Bug #999: transition only affected subresource ranges.
                 // Whole-image UNDEFINED discards untouched mips/layers on partial uploads.
                 let mut seen: std::collections::HashSet<(
@@ -476,11 +603,27 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                     if !seen.insert(key) {
                         continue;
                     }
+                    // The layout of exactly this window: what the overlay
+                    // says (it starts from the durable tracker and applies
+                    // this list's earlier commands), else the tracker's
+                    // whole-image fact, else "unknown" -> UNDEFINED.
+                    let old_layout = t
+                        .overlay
+                        .window(
+                            image_handle,
+                            super::device::aspect_key_from_vk(r.image_subresource.aspect_mask),
+                            r.image_subresource.mip_level,
+                            1,
+                            r.image_subresource.base_array_layer,
+                            r.image_subresource.layer_count,
+                        )
+                        .or(tracked_whole)
+                        .unwrap_or(ash::vk::ImageLayout::UNDEFINED);
                     let barriers = [ash::vk::ImageMemoryBarrier {
                         src_access_mask: ash::vk::AccessFlags::MEMORY_READ
                             | ash::vk::AccessFlags::MEMORY_WRITE,
                         dst_access_mask: ash::vk::AccessFlags::TRANSFER_WRITE,
-                        old_layout: ash::vk::ImageLayout::UNDEFINED,
+                        old_layout,
                         new_layout: ash::vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         src_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
                         dst_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
@@ -569,10 +712,8 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                             b.src_queue_family_index, b.dst_queue_family_index
                         )));
                     }
-                    let image = ash::vk::Image::from_raw(Translated::handle(
-                        "barrier texture",
-                        b.texture.backend(),
-                    )?);
+                    let handle = Translated::handle("barrier texture", b.texture.backend())?;
+                    let image = ash::vk::Image::from_raw(handle);
                     let format = b.texture.desc().format;
                     let format_aspects = match (format.is_depth(), format.is_stencil()) {
                         (true, true) => {
@@ -601,10 +742,21 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                     } else {
                         b.subresource_range.layer_count
                     };
+                    // The overlay knows what earlier commands in THIS list did
+                    // (the durable tracker only learns them after submit); a
+                    // pass does not. It falls back to the named layout
+                    // whenever there is no single answer for the image.
+                    let old_layout = if b.auto_layout {
+                        t.overlay
+                            .whole(handle)
+                            .unwrap_or(convert::texture_layout(b.old_layout))
+                    } else {
+                        convert::texture_layout(b.old_layout)
+                    };
                     tex.push(ash::vk::ImageMemoryBarrier {
                         src_access_mask: convert::access_flags(b.src_access),
                         dst_access_mask: convert::access_flags(b.dst_access),
-                        old_layout: convert::texture_layout(b.old_layout),
+                        old_layout,
                         new_layout: convert::texture_layout(b.new_layout),
                         src_queue_family_index: b.src_queue_family_index,
                         dst_queue_family_index: b.dst_queue_family_index,
@@ -645,24 +797,27 @@ fn replay(t: &Translated<'_>, command: &Command) -> RhiResult<()> {
                 );
             }
 
-            Command::BeginDebugLabel { label, .. } => {
-                // Reported rather than dropped. The command entry points live on
-                // the `VK_EXT_debug_utils` device extension loader, not on
-                // `ash::Device`, and this translator is handed a plain
-                // `ash::Device` — so there is nothing to call, and silently
-                // ignoring the marker would make a capture tool show unnamed
-                // regions with no hint that markers were ever requested.
-                return Err(RhiError::NotSupported(format!(
-                    "debug label {label:?} cannot be recorded: the translator has no \
-                     VK_EXT_debug_utils device loader, so markers would be dropped"
-                )));
+            Command::BeginDebugLabel { label, color } => {
+                // Markers are diagnostics, not draw commands: without the
+                // extension they are dropped, never turned into a frame error
+                // (a debug flag used to fail the whole UI frame).
+                if let Some(debug_utils) = t.debug_utils {
+                    // A label is free-form text; an interior NUL would
+                    // truncate it, so it is replaced rather than refused.
+                    let name = std::ffi::CString::new(label.replace('\0', " ")).unwrap_or_default();
+                    let info = ash::vk::DebugUtilsLabelEXT {
+                        p_label_name: name.as_ptr(),
+                        color: *color,
+                        ..Default::default()
+                    };
+                    debug_utils.cmd_begin_debug_utils_label(cb, &info);
+                }
             }
 
             Command::EndDebugLabel => {
-                return Err(RhiError::NotSupported(
-                    "EndDebugLabel cannot be recorded for the same reason as BeginDebugLabel"
-                        .into(),
-                ));
+                if let Some(debug_utils) = t.debug_utils {
+                    debug_utils.cmd_end_debug_utils_label(cb);
+                }
             }
 
             Command::DispatchRays {
@@ -725,9 +880,9 @@ fn refuse_partial_clear(command: &str, rects: &[crate::types::Rect2D]) -> RhiRes
 /// through one failed validation before writing a single pixel — the second of
 /// the two `VUID`s behind `a_registered_image_is_actually_sampled_and_drawn`.
 ///
-/// `oldLayout` is `UNDEFINED` deliberately. All three commands discard the
-/// image's previous contents from end to end, so there is nothing to preserve
-/// and no availability to arrange for the content itself — and
+/// `oldLayout` is `UNDEFINED` deliberately, for exactly the ranges the clear
+/// covers: a clear discards them, so there is nothing to preserve there, and
+/// no availability to arrange for their content — and
 /// `UNDEFINED -> TRANSFER_DST_OPTIMAL` is a legal transition from *any* real
 /// layout, which makes it the one statement about the past that cannot be
 /// stated wrongly. Execution order against earlier accesses in the same command
@@ -739,29 +894,28 @@ fn refuse_partial_clear(command: &str, rects: &[crate::types::Rect2D]) -> RhiRes
 /// `TRANSFER_DST` image — is the UI's barrier before the render pass, kept on
 /// its side by AGENT-SBF2; neither side must add the other's, or the second
 /// barrier would name a stale `oldLayout`.
-fn transition_whole_image_to_transfer_dst(
+fn transition_ranges_to_transfer_dst(
     device: &ash::Device,
     cb: ash::vk::CommandBuffer,
     image: ash::vk::Image,
-    aspect_mask: ash::vk::ImageAspectFlags,
+    ranges: &[ash::vk::ImageSubresourceRange],
 ) {
-    let barriers = [ash::vk::ImageMemoryBarrier {
-        src_access_mask: ash::vk::AccessFlags::MEMORY_READ | ash::vk::AccessFlags::MEMORY_WRITE,
-        dst_access_mask: ash::vk::AccessFlags::TRANSFER_WRITE,
-        old_layout: ash::vk::ImageLayout::UNDEFINED,
-        new_layout: ash::vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        src_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
-        dst_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
-        image,
-        subresource_range: ash::vk::ImageSubresourceRange {
-            aspect_mask,
-            base_mip_level: 0,
-            level_count: ash::vk::REMAINING_MIP_LEVELS,
-            base_array_layer: 0,
-            layer_count: ash::vk::REMAINING_ARRAY_LAYERS,
-        },
-        ..Default::default()
-    }];
+    // One barrier per range the clear writes: `UNDEFINED` discards exactly
+    // that window, never the mips and layers the view does not cover.
+    let barriers: Vec<ash::vk::ImageMemoryBarrier> = ranges
+        .iter()
+        .map(|range| ash::vk::ImageMemoryBarrier {
+            src_access_mask: ash::vk::AccessFlags::MEMORY_READ | ash::vk::AccessFlags::MEMORY_WRITE,
+            dst_access_mask: ash::vk::AccessFlags::TRANSFER_WRITE,
+            old_layout: ash::vk::ImageLayout::UNDEFINED,
+            new_layout: ash::vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            src_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: ash::vk::QUEUE_FAMILY_IGNORED,
+            image,
+            subresource_range: *range,
+            ..Default::default()
+        })
+        .collect();
     unsafe {
         // SAFETY: `barriers` is a local array living across the call ash
         // borrows it for; the image handle was resolved by the caller from a
@@ -814,18 +968,86 @@ fn clear_aspect_for(format: crate::types::Format) -> ash::vk::ImageAspectFlags {
 }
 
 fn subresource_ranges(
+    base_mip: u32,
     mip_levels: u32,
+    base_layer: u32,
+    layer_count: u32,
     aspect_mask: ash::vk::ImageAspectFlags,
 ) -> Vec<ash::vk::ImageSubresourceRange> {
     (0..mip_levels.max(1))
         .map(|mip| ash::vk::ImageSubresourceRange {
             aspect_mask,
-            base_mip_level: mip,
+            base_mip_level: base_mip + mip,
             level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
+            base_array_layer: base_layer,
+            layer_count,
         })
         .collect()
+}
+
+/// The subresource window a view selects, with the "0 means remaining"
+/// convention resolved against the viewed texture.
+///
+/// A clear takes the image plus a range, and the range has to be the view's
+/// window, not the whole image: the old code passed only `mip_level_count`
+/// and always started at mip 0 / layer 0, so a view of mips 2..4 cleared mips
+/// 0..2 instead, and a view with `mip_level_count == 0` ("remaining") cleared
+/// only mip 0 and left the rest uninitialised while the tracker called them
+/// cleared.
+fn view_subresource_ranges(
+    view: &crate::resource::TextureView,
+    aspect_mask: ash::vk::ImageAspectFlags,
+) -> Vec<ash::vk::ImageSubresourceRange> {
+    let view_desc = view.desc();
+    let texture = view.texture().desc();
+    let base_mip = view_desc.base_mip_level;
+    let mip_levels = if view_desc.mip_level_count == 0 {
+        texture.mip_levels.saturating_sub(base_mip)
+    } else {
+        view_desc.mip_level_count
+    };
+    let base_layer = view_desc.base_array_layer;
+    let layer_count = if view_desc.array_layer_count == 0 {
+        texture.array_layers.saturating_sub(base_layer)
+    } else {
+        view_desc.array_layer_count
+    };
+    subresource_ranges(base_mip, mip_levels, base_layer, layer_count, aspect_mask)
+}
+
+/// The single aspect a buffer-image copy may name, resolved against the
+/// destination format.
+///
+/// `VUID-VkBufferImageCopy-aspectMask-00212`: a buffer-image copy names
+/// exactly one plane. The format owns the truth about which planes exist, so
+/// a default `COLOR` aspect on a depth image (accepted by
+/// `TextureSubresourceLayers::validate` for convenience) must become
+/// `DEPTH`, and a combined depth/stencil request has to pick one plane rather
+/// than pass both bits to `vkCmdCopyBufferToImage`.
+///
+/// Shared with the layout tracker: the barrier it emits and the statement the
+/// tracker records must name the same plane, or the tracker calls a stencil
+/// plane moved when the copy only touched depth.
+pub(crate) fn copy_aspect_for(
+    format: crate::types::Format,
+    requested: crate::types::TextureAspectFlags,
+) -> ash::vk::ImageAspectFlags {
+    use crate::types::TextureAspectFlags as A;
+    match (format.is_depth(), format.is_stencil()) {
+        // Combined depth/stencil: one plane per copy. An explicit request
+        // wins; the default (and an ambiguous both-bits request) is DEPTH,
+        // the first plane in the upload contract.
+        (true, true) => {
+            if requested.contains(A::STENCIL) && !requested.contains(A::DEPTH) {
+                ash::vk::ImageAspectFlags::STENCIL
+            } else {
+                ash::vk::ImageAspectFlags::DEPTH
+            }
+        }
+        (true, false) => ash::vk::ImageAspectFlags::DEPTH,
+        (false, true) => ash::vk::ImageAspectFlags::STENCIL,
+        (false, false) => ash::vk::ImageAspectFlags::COLOR,
+    }
 }
 
 fn clear_value(value: &crate::types::ClearValue) -> ash::vk::ClearValue {
@@ -850,8 +1072,50 @@ fn clear_value(value: &crate::types::ClearValue) -> ash::vk::ClearValue {
 
 #[cfg(test)]
 mod clear_subresources {
-    use super::subresource_ranges;
+    use super::{copy_aspect_for, subresource_ranges, view_subresource_ranges};
+    use crate::resource::{Texture, TextureDesc, TextureView, TextureViewDesc};
+    use crate::types::{Format, TextureAspectFlags};
     use ash::vk;
+
+    /// A view of the texture, with the "0 means remaining" conventions left
+    /// to the caller.
+    fn view(
+        texture: &Texture,
+        base_mip: u32,
+        mip_count: u32,
+        base_layer: u32,
+        layer_count: u32,
+    ) -> TextureView {
+        let format = texture.desc().format;
+        let aspects = if format.is_depth() {
+            TextureAspectFlags::DEPTH
+        } else if format.is_stencil() {
+            TextureAspectFlags::STENCIL
+        } else {
+            TextureAspectFlags::COLOR
+        };
+        TextureView::from_parts(
+            texture.clone(),
+            TextureViewDesc {
+                base_mip_level: base_mip,
+                mip_level_count: mip_count,
+                base_array_layer: base_layer,
+                array_layer_count: layer_count,
+                aspects,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn texture(mips: u32, layers: u32) -> Texture {
+        Texture::new(TextureDesc {
+            width: 8,
+            height: 8,
+            mip_levels: mips,
+            array_layers: layers,
+            ..Default::default()
+        })
+    }
 
     /// Bug #639: a clear has to name every mip level it covers, and each range
     /// has to name **its own** level.
@@ -863,7 +1127,13 @@ mod clear_subresources {
     /// render pass.
     #[test]
     fn every_mip_level_gets_its_own_range() {
-        let ranges = subresource_ranges(4, vk::ImageAspectFlags::COLOR);
+        let ranges = subresource_ranges(
+            0,
+            4,
+            0,
+            vk::REMAINING_ARRAY_LAYERS,
+            vk::ImageAspectFlags::COLOR,
+        );
         assert_eq!(ranges.len(), 4, "one range per mip level");
         for (mip, range) in ranges.iter().enumerate() {
             let mip = mip as u32;
@@ -886,7 +1156,13 @@ mod clear_subresources {
     /// at best and a validation error at worst.
     #[test]
     fn a_texture_without_mips_still_gets_one_range() {
-        let ranges = subresource_ranges(0, vk::ImageAspectFlags::COLOR);
+        let ranges = subresource_ranges(
+            0,
+            0,
+            0,
+            vk::REMAINING_ARRAY_LAYERS,
+            vk::ImageAspectFlags::COLOR,
+        );
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].base_mip_level, 0);
         assert_eq!(ranges[0].level_count, 1);
@@ -901,9 +1177,304 @@ mod clear_subresources {
     /// nobody widens it by accident.
     #[test]
     fn the_aspect_is_carried_through_unchanged() {
-        let ranges = subresource_ranges(2, vk::ImageAspectFlags::DEPTH);
+        let ranges = subresource_ranges(
+            0,
+            2,
+            0,
+            vk::REMAINING_ARRAY_LAYERS,
+            vk::ImageAspectFlags::DEPTH,
+        );
         for range in &ranges {
             assert_eq!(range.aspect_mask, vk::ImageAspectFlags::DEPTH);
         }
+    }
+
+    /// The clear covers the view's window, not the whole image: a view of
+    /// mips 2..4 must clear mips 2 and 3, not 0 and 1.
+    #[test]
+    fn a_view_clears_only_its_window() {
+        let texture = texture(8, 4);
+        let view = view(&texture, 2, 2, 1, 2);
+        let ranges = view_subresource_ranges(&view, vk::ImageAspectFlags::COLOR);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].base_mip_level, 2);
+        assert_eq!(ranges[1].base_mip_level, 3);
+        for range in &ranges {
+            assert_eq!(range.base_array_layer, 1);
+            assert_eq!(range.layer_count, 2);
+        }
+    }
+
+    /// "0 means remaining" resolves against the texture: a view starting at
+    /// mip 1 of a 4-mip texture covers mips 1..4, not just mip 0.
+    #[test]
+    fn a_remaining_count_resolves_against_the_texture() {
+        let texture = texture(4, 3);
+        let view = view(&texture, 1, 0, 1, 0);
+        let ranges = view_subresource_ranges(&view, vk::ImageAspectFlags::COLOR);
+        assert_eq!(ranges.len(), 3, "mips 1, 2 and 3 remain");
+        assert_eq!(ranges[0].base_mip_level, 1);
+        assert_eq!(ranges[2].base_mip_level, 3);
+        for range in &ranges {
+            assert_eq!(range.base_array_layer, 1);
+            assert_eq!(range.layer_count, 2, "layers 1 and 2 remain");
+        }
+    }
+
+    /// A buffer-image copy names exactly one plane
+    /// (`VUID-VkBufferImageCopy-aspectMask-00212`), and the format decides
+    /// which planes exist: a default COLOR on a depth image is DEPTH, and a
+    /// combined depth/stencil request collapses to one plane.
+    #[test]
+    fn a_copy_names_exactly_one_plane_of_the_format() {
+        assert_eq!(
+            copy_aspect_for(Format::D32_SFLOAT, TextureAspectFlags::COLOR),
+            vk::ImageAspectFlags::DEPTH,
+            "a default COLOR on a depth image must become DEPTH"
+        );
+        assert_eq!(
+            copy_aspect_for(
+                Format::D24_UNORM_S8_UINT,
+                TextureAspectFlags::DEPTH | TextureAspectFlags::STENCIL
+            ),
+            vk::ImageAspectFlags::DEPTH,
+            "a combined request must pick one plane, not pass both bits"
+        );
+        assert_eq!(
+            copy_aspect_for(Format::D24_UNORM_S8_UINT, TextureAspectFlags::STENCIL),
+            vk::ImageAspectFlags::STENCIL
+        );
+        assert_eq!(
+            copy_aspect_for(Format::S8_UINT, TextureAspectFlags::COLOR),
+            vk::ImageAspectFlags::STENCIL
+        );
+        assert_eq!(
+            copy_aspect_for(Format::RGBA8_UNORM, TextureAspectFlags::DEPTH),
+            vk::ImageAspectFlags::COLOR,
+            "a depth request on a colour image must become COLOR"
+        );
+    }
+}
+
+#[cfg(test)]
+mod layout_statements {
+    use super::*;
+    use crate::backend::vulkan::device::{note_command_layouts, LayoutSink};
+    use crate::resource::TextureLayout;
+    use crate::resource::{GpuResource, Texture, TextureDesc};
+    use crate::sync::barrier::{PipelineBarrier, TextureBarrier, TextureSubresourceRange};
+
+    #[derive(Default)]
+    struct Recorded {
+        whole: RefCell<Vec<(u64, ash::vk::ImageLayout)>>,
+        windows: RefCell<Vec<(u64, ash::vk::ImageLayout, u32, u32)>>,
+    }
+
+    impl LayoutSink for Recorded {
+        fn note_whole(&self, image: u64, layout: ash::vk::ImageLayout) {
+            self.whole.borrow_mut().push((image, layout));
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn note_window(
+            &self,
+            image: u64,
+            layout: ash::vk::ImageLayout,
+            _aspects: u32,
+            _required_aspects: u32,
+            base_mip: u32,
+            _mips: u32,
+            base_layer: u32,
+            _layers: u32,
+            _mip_levels: u32,
+            _array_layers: u32,
+        ) {
+            self.windows
+                .borrow_mut()
+                .push((image, layout, base_mip, base_layer));
+        }
+    }
+
+    fn backed_texture(handle: u64) -> Texture {
+        let mut texture = Texture::new(TextureDesc {
+            width: 8,
+            height: 8,
+            mip_levels: 4,
+            array_layers: 2,
+            ..Default::default()
+        });
+        texture.backend = Some(GpuResource {
+            handle,
+            ..Default::default()
+        });
+        texture
+    }
+
+    /// A buffer-to-texture copy transitions only the regions it copies (the
+    /// translator emits one barrier per aspect/mip/layer window), so the
+    /// tracker statement must be about the same windows. A whole-image note
+    /// claimed untouched mips and layers had moved to TRANSFER_DST.
+    #[test]
+    fn a_buffer_to_texture_copy_states_its_regions() {
+        let dst = backed_texture(43);
+        let command = Command::CopyBufferToTexture {
+            src: crate::resource::Buffer::new(Default::default()),
+            dst,
+            regions: vec![crate::sync::barrier::BufferTextureCopy {
+                image_subresource: crate::sync::barrier::TextureSubresourceLayers {
+                    aspects: crate::types::TextureAspectFlags::COLOR,
+                    mip_level: 1,
+                    base_array_layer: 1,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            }],
+        };
+        let sink = Recorded::default();
+        note_command_layouts(&sink, &command);
+        assert!(
+            sink.whole.borrow().is_empty(),
+            "a region copy must not claim the whole image"
+        );
+        assert_eq!(
+            sink.windows.borrow().as_slice(),
+            &[(43, ash::vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1, 1)]
+        );
+    }
+
+    /// The statement is about the barrier's window, not the whole image.
+    #[test]
+    fn a_barrier_states_its_window() {
+        let command = Command::PipelineBarrier(PipelineBarrier {
+            src_stage: crate::PipelineStage::COLOR_ATTACHMENT_OUTPUT,
+            dst_stage: crate::PipelineStage::FRAGMENT_SHADER,
+            memory_barriers: vec![],
+            buffer_barriers: vec![],
+            texture_barriers: vec![TextureBarrier {
+                texture: backed_texture(42),
+                new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                subresource_range: TextureSubresourceRange::new(
+                    crate::types::TextureAspectFlags::COLOR,
+                    1,
+                    2,
+                    1,
+                    1,
+                ),
+                ..Default::default()
+            }],
+        });
+        let sink = Recorded::default();
+        note_command_layouts(&sink, &command);
+        assert_eq!(
+            sink.windows.borrow().as_slice(),
+            &[(42, ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1, 1)]
+        );
+        assert!(sink.whole.borrow().is_empty());
+    }
+
+    /// A texture with no backend handle says nothing: an untracked image must
+    /// not invent a layout statement.
+    #[test]
+    fn an_untracked_texture_states_nothing() {
+        let command = Command::PipelineBarrier(PipelineBarrier {
+            src_stage: crate::PipelineStage::TOP_OF_PIPE,
+            dst_stage: crate::PipelineStage::BOTTOM_OF_PIPE,
+            memory_barriers: vec![],
+            buffer_barriers: vec![],
+            texture_barriers: vec![TextureBarrier {
+                texture: Texture::new(TextureDesc::default()),
+                new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                ..Default::default()
+            }],
+        });
+        let sink = Recorded::default();
+        note_command_layouts(&sink, &command);
+        assert!(sink.windows.borrow().is_empty());
+        assert!(sink.whole.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod overlay_chain {
+    use super::*;
+    use crate::backend::vulkan::device::{LayoutSink, LayoutState};
+
+    /// Stands in for the device's tracker: a fixed map.
+    struct Seed(HashMap<u64, LayoutState>);
+
+    impl LayoutSeed for Seed {
+        fn seed(&self, image: u64) -> Option<LayoutState> {
+            self.0.get(&image).cloned()
+        }
+    }
+
+    fn seeded(layout: ash::vk::ImageLayout) -> Seed {
+        let mut state = LayoutState::default();
+        state.note_whole(layout);
+        Seed(HashMap::from([(7u64, state)]))
+    }
+
+    /// The point of the overlay: a note recorded inside the list is what the
+    /// next barrier query sees, not the state the list started in.
+    #[test]
+    fn a_note_is_visible_to_the_next_query() {
+        let seed = seeded(ash::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let overlay = LayoutOverlay::new(&seed);
+        assert_eq!(
+            overlay.whole(7),
+            Some(ash::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            "before any note the seeded fact is the answer"
+        );
+
+        overlay.note_window(
+            7,
+            ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            1,
+            1,
+            0,
+            1,
+            0,
+            1,
+            1,
+            1,
+        );
+        assert_eq!(
+            overlay.whole(7),
+            Some(ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            "the overlay must apply a recorded note before the next read"
+        );
+    }
+
+    /// A partial note moves only its window: the rest keeps the seeded fact,
+    /// and the whole-image query honestly answers "mixed".
+    #[test]
+    fn a_partial_note_keeps_the_untouched_subresources() {
+        let seed = seeded(ash::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        let overlay = LayoutOverlay::new(&seed);
+
+        overlay.note_window(
+            7,
+            ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            1,
+            1,
+            1,
+            1,
+            0,
+            1,
+            2,
+            1,
+        );
+
+        assert_eq!(overlay.whole(7), None, "the image is mixed now");
+        assert_eq!(
+            overlay.with_state(7, |state| state.query(1, 0, 1, 0, 1)),
+            Some(ash::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            "mip 0 was not part of the note"
+        );
+        assert_eq!(
+            overlay.with_state(7, |state| state.query(1, 1, 1, 0, 1)),
+            Some(ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            "mip 1 is what the note moved"
+        );
     }
 }

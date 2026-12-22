@@ -76,6 +76,10 @@ pub struct NetStatus {
     pub dropped_outbox: u64,
     pub first_fulls_total: u64,
     pub session_rejects: u64,
+    /// The causes behind `session_rejects`, in `SESSION_REJECT_LABELS` order
+    /// (session mismatch, future tick, poison tick, malformed, other).
+    #[serde(default)]
+    pub session_rejects_by_reason: Vec<u64>,
     pub pending_challenges: usize,
 }
 
@@ -148,22 +152,8 @@ pub struct ServerStatus {
     /// `in_progress` (идёт бой), `ending` (завершается).
     #[serde(default)]
     pub match_state: String,
-    /// Players per side (filled when teams are tracked — stage 4).
-    #[serde(default)]
-    pub team1_players: u32,
-    #[serde(default)]
-    pub team2_players: u32,
-    /// Players waiting in the queue / in reserve (stage 4).
-    #[serde(default)]
-    pub queue_count: u32,
-    #[serde(default)]
-    pub reserve_count: u32,
-    /// Match tickets per side (stage 4).
-    #[serde(default)]
-    pub tickets_team1: u32,
-    #[serde(default)]
-    pub tickets_team2: u32,
-    /// Current weather (stage 4).
+    /// The match's weather, published once at start: one roll for the whole
+    /// match, so this is a fact, not a per-tick counter.
     #[serde(default)]
     pub weather: String,
 }
@@ -257,6 +247,19 @@ impl StatusHandle {
     pub fn set_match_state(&self, state: &str) {
         self.inner.write().match_state = state.to_string();
     }
+
+    /// The one weather roll of the match, written once at start-up: it does
+    /// not change during a match by design.
+    pub fn set_weather(&self, weather: &str) {
+        self.inner.write().weather = weather.to_string();
+    }
+
+    /// MATCH-02: the match id follows the live server, not the one it had when
+    /// the door opened. `status` would otherwise keep reporting the id of a
+    /// match that no longer exists.
+    pub fn set_match_id(&self, match_id: &str) {
+        self.inner.write().match_id = match_id.to_string();
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +325,16 @@ mod status_tests {
     }
 
     #[test]
+    fn the_weather_is_published_once_and_readable() {
+        let handle = StatusHandle::new(ServerStatus::starting("m".into(), String::new(), 1));
+        assert_eq!(handle.snapshot().weather, "");
+        handle.set_weather("Storm (force 0.90, visibility 4600 m)");
+        let snap = handle.snapshot();
+        assert!(snap.weather.contains("Storm"));
+        assert!(snap.weather.contains("4600"));
+    }
+
+    #[test]
     fn publish_perf_stores_the_window_and_the_entity_counts_untouched() {
         let handle = StatusHandle::new(ServerStatus::starting("m".into(), String::new(), 1));
         let perf = PerfStatus {
@@ -339,6 +352,20 @@ mod status_tests {
         assert_eq!(snap.perf.loop_avg_ms, 9.7);
         assert_eq!(snap.perf.window_rounds, 5);
         assert_eq!(snap.entities.projectiles, 7);
+    }
+
+    /// MATCH-02 + stage 4: the match id and the lifecycle word follow the
+    /// live match, so `status` never reports a match that no longer exists.
+    #[test]
+    fn the_match_id_and_state_follow_the_live_match() {
+        let handle = StatusHandle::new(ServerStatus::starting("old".into(), String::new(), 1));
+        handle.set_match_id("new");
+        handle.set_match_state("in_progress");
+        let snap = handle.snapshot();
+        assert_eq!(snap.match_id, "new");
+        assert_eq!(snap.match_state, "in_progress");
+        handle.set_match_state("waiting");
+        assert_eq!(handle.snapshot().match_state, "waiting");
     }
 
     /// A snapshot and a locked writer must not deadlock a reader: the clone

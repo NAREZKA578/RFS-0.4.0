@@ -95,10 +95,14 @@ fn the_water_pass_draws_a_water_surface() {
     )
     .expect("water pass");
 
-    // The reflection and the refraction: the scene from the mirrored camera,
-    // and the scene under the water.
+    // The reflection: the scene from the mirrored camera.
+    //
+    // There is no second colour image any more. The refraction binding was
+    // removed from the water shader on purpose: the client always supplied the
+    // same image for both, and that second sampled-image descriptor was the
+    // one validation read back as a null view (Bаг№1053's neighbour defect).
+    // The shader now reads the one image it is given.
     let reflection = flat_texture(&device, [255, 0, 0, 255]);
-    let refraction = flat_texture(&device, [0, 0, 255, 255]);
     let reflection_view = device
         .create_texture_view(
             &reflection,
@@ -114,27 +118,7 @@ fn the_water_pass_draws_a_water_surface() {
             },
         )
         .expect("reflection view");
-    let refraction_view = device
-        .create_texture_view(
-            &refraction,
-            &rhi::TextureViewDesc {
-                texture: refraction.clone(),
-                format: None,
-                view_type: rhi::TextureViewType::D2,
-                aspects: rhi::TextureAspectFlags::COLOR,
-                base_mip_level: 0,
-                mip_level_count: 1,
-                base_array_layer: 0,
-                array_layer_count: 1,
-            },
-        )
-        .expect("refraction view");
-    WaterPass::set_textures(
-        &state,
-        &device,
-        Some(reflection_view),
-        Some(refraction_view),
-    );
+    WaterPass::set_textures(&state, &device, Some(reflection_view), None);
 
     let mut graph = RenderGraph::new();
     graph.add_pass(RenderPassNode::new("water", Box::new(pass)));
@@ -186,9 +170,9 @@ fn the_water_pass_draws_a_water_surface() {
     let alpha = pixel[3] as f32 / 255.0;
 
     assert!(
-        blue > 0.3,
-        "the centre of the water is (r {red}, g {green}, b {blue}): looking almost \
-         straight down, the surface shows the refraction, which is blue"
+        red > 0.3,
+        "the centre of the water is (r {red}, g {green}, b {blue}): the surface must \
+         show the colour image the pass was given, which is red here"
     );
     assert!(
         (alpha - 0.85).abs() < 0.15,

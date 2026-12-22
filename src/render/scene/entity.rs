@@ -43,8 +43,29 @@ impl Entity {
         }
     }
 
-    /// Set entity ID (called by scene when adding)
-    pub fn set_id(&mut self, id: EntityId) {
+    /// Set the entity id, if it is still unassigned.
+    ///
+    /// A live entity's id is its key in the scene's `entity_map`; changing it
+    /// behind the scene's back made lookups (and `cull`) index the wrong
+    /// entity or panic. So the public setter only assigns an id to an entity
+    /// that has none yet (or confirms the current one) and reports whether it
+    /// did. [`EntityBuilder::with_id`] is honoured when the entity is added:
+    /// the scene keeps a free requested id instead of silently overwriting it.
+    pub fn set_id(&mut self, id: EntityId) -> bool {
+        if self.id == 0 || self.id == id {
+            self.id = id;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Assign an id regardless of the current one.
+    ///
+    /// The scene owns the id mapping and calls this when it inserts an
+    /// entity; nothing outside the scene may, which is what keeps the map and
+    /// the entities' ids one fact.
+    pub(crate) fn assign_id(&mut self, id: EntityId) {
         self.id = id;
     }
 
@@ -68,9 +89,17 @@ impl Entity {
         self.active = active;
     }
 
-    /// Check if entity is visible
+    /// Check if entity is visible.
+    ///
+    /// Both flags count: the entity's own and the `Renderable`'s. The
+    /// component carried a `visible` field that nothing read, so setting it
+    /// changed nothing.
     pub fn is_visible(&self) -> bool {
         self.visible
+            && self
+                .renderable()
+                .map(|renderable| renderable.visible)
+                .unwrap_or(true)
     }
 
     /// Set visible state
@@ -200,6 +229,7 @@ impl Entity {
     }
 
     /// Get distance from camera
+    #[allow(dead_code)]
     pub fn distance_from_camera(&self, context: &crate::render::core::RenderContext) -> f32 {
         if let Some(transform) = self.transform() {
             let camera_pos = context.camera_position();
@@ -327,5 +357,28 @@ impl EntityBuilder {
 
     pub fn build(self) -> Entity {
         self.entity
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use crate::render::scene::components::Renderable;
+
+    #[test]
+    fn the_renderable_visibility_flag_is_honoured() {
+        let mut entity = Entity::new("thing");
+        assert!(entity.is_visible(), "an entity is visible by default");
+
+        let mut renderable = Renderable::new();
+        renderable.visible = false;
+        entity.add_component(renderable);
+        assert!(
+            !entity.is_visible(),
+            "the Renderable's visible flag must reach is_visible"
+        );
+
+        entity.set_visible(false);
+        assert!(!entity.is_visible());
     }
 }

@@ -209,21 +209,105 @@ impl RenderPassNode {
 }
 
 /// Helper macro to implement RenderPass for a struct
+///
+/// The trait hands out borrows tied to `self`, so the dependency and output
+/// lists have to outlive every call. Taking `&$deps` of a caller's
+/// `vec![...]` borrowed a temporary that dies at the end of the method and
+/// did not compile at all; each impl keeps its lists in its own `OnceLock`
+/// instead, which accepts the natural `vec![...]` form exactly once.
 #[macro_export]
 macro_rules! impl_render_pass {
     ($type:ty, $name:expr, $deps:expr, $outputs:expr) => {
-        impl RenderPass for $type {
+        // Without an execute body the pass is metadata only: say so when it
+        // runs rather than refusing to compile or panicking.
+        $crate::impl_render_pass!($type, $name, $deps, $outputs, |_, _, _, _, _| {
+            $crate::render::graph::node::PassOutcome::skipped(
+                "no execute body was given to impl_render_pass!",
+            )
+        });
+    };
+    ($type:ty, $name:expr, $deps:expr, $outputs:expr, $execute:expr) => {
+        impl $crate::render::graph::node::RenderPass for $type {
             fn name(&self) -> &str {
                 $name
             }
 
-            fn dependencies(&self) -> &[PassDependency] {
-                &$deps
+            fn dependencies(&self) -> &[$crate::render::graph::node::PassDependency] {
+                static DEPS: ::std::sync::OnceLock<
+                    ::std::vec::Vec<$crate::render::graph::node::PassDependency>,
+                > = ::std::sync::OnceLock::new();
+                DEPS.get_or_init(|| ::std::convert::Into::into($deps))
             }
 
-            fn outputs(&self) -> &[String] {
-                &$outputs
+            fn outputs(&self) -> &[::std::string::String] {
+                static OUTPUTS: ::std::sync::OnceLock<::std::vec::Vec<::std::string::String>> =
+                    ::std::sync::OnceLock::new();
+                OUTPUTS.get_or_init(|| ::std::convert::Into::into($outputs))
+            }
+
+            fn execute(
+                &mut self,
+                encoder: &mut $crate::rhi::CommandEncoder,
+                context: &mut $crate::render::core::RenderContext,
+                scene: &mut $crate::render::scene::Scene,
+                resources: &::std::collections::HashMap<
+                    ::std::string::String,
+                    $crate::render::graph::resource::GraphResource,
+                >,
+            ) -> $crate::render::graph::node::PassOutcome {
+                let execute = $execute;
+                execute(self, encoder, context, scene, resources)
             }
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyPass;
+
+    // The natural call form: temporary values, not named statics. This is
+    // what used to fail to compile ("temporary value dropped while
+    // borrowed").
+    impl_render_pass!(
+        DummyPass,
+        "dummy",
+        vec![PassDependency::new(
+            "first",
+            "target",
+            ResourceUsage::SAMPLED
+        )],
+        vec!["out".to_string()]
+    );
+
+    struct ExecutingPass;
+
+    impl_render_pass!(
+        ExecutingPass,
+        "executing",
+        Vec::<PassDependency>::new(),
+        Vec::<String>::new(),
+        |_, _, _, _, _| PassOutcome::recorded()
+    );
+
+    #[test]
+    fn the_macro_produces_a_working_impl() {
+        let pass = DummyPass;
+        assert_eq!(pass.name(), "dummy");
+        assert_eq!(pass.dependencies().len(), 1);
+        assert_eq!(pass.dependencies()[0].pass_name, "first");
+        assert_eq!(pass.outputs(), &["out".to_string()]);
+    }
+
+    #[test]
+    fn the_optional_execute_form_compiles() {
+        // Compilation is the assertion: the five-argument form used to leave
+        // `execute` unimplemented (E0046).
+        let pass = ExecutingPass;
+        assert_eq!(pass.name(), "executing");
+        assert!(pass.dependencies().is_empty());
+        assert!(pass.outputs().is_empty());
+    }
 }

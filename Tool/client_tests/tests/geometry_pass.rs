@@ -450,7 +450,7 @@ fn the_geometry_pass_records_a_full_draw_sequence() {
     // for the whole pass would mean every item was drawn with the last one's
     // matrix and `GeometryItem::model` would change nothing.
     let (uniform_buffers, descriptor_layout, descriptor_sets) =
-        build_uniforms(&device, 1).expect("uniforms");
+        build_uniforms(&device, 1, None).expect("uniforms");
 
     let module = device
         .create_shader_module(&ShaderModuleDesc {

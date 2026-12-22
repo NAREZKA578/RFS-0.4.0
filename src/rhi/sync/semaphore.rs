@@ -124,13 +124,18 @@ impl TimelineSemaphore {
             Some(ms) => std::time::Duration::from_millis(ms),
             None => TIMELINE_DEFAULT_WAIT,
         };
-        let deadline = std::time::Instant::now() + budget;
+        // `Instant + Duration` panics on overflow; no deadline = wait forever.
+        let deadline = std::time::Instant::now().checked_add(budget);
 
         loop {
             if self.value.load(Ordering::Acquire) >= value {
                 return Ok(true);
             }
             let now = std::time::Instant::now();
+            let Some(deadline) = deadline else {
+                std::thread::sleep(TIMELINE_POLL);
+                continue;
+            };
             if now >= deadline {
                 return Ok(false);
             }

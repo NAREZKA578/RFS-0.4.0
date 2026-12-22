@@ -8,6 +8,19 @@ use super::texture::{Texture, TextureFormat, TextureUsage};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Byte length of an RGBA8 image, or `None` when the product does not fit in
+/// `usize`.
+///
+/// `width * height * 4` in `u32` panics with overflow checks on (the dev
+/// profile enables them) and wraps in release, handing a short buffer to an
+/// upload that believes it is full. Checked arithmetic in `usize` is the only
+/// answer that neither panics nor lies.
+fn rgba8_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 /// Texture loader
 pub struct TextureLoader {
     /// Device reference
@@ -35,8 +48,18 @@ impl TextureLoader {
             .to_lowercase();
 
         match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "bmp" | "tga" | "dds" | "ktx2" => {
-                self.load_image(path, device)
+            "png" | "jpg" | "jpeg" | "bmp" | "tga" => self.load_image(path, device),
+            // The `image` crate is built with exactly the decoders above (see
+            // the root manifest). Naming dds/ktx2 here used to promise formats
+            // the build cannot decode: `image::open` failed at runtime and the
+            // caller only saw "failed to load".
+            "dds" | "ktx2" => {
+                crate::error!(
+                    "texture_loader",
+                    "{}: {ext} is not compiled into this build; enable its `image` feature first",
+                    path.display()
+                );
+                None
             }
             _ => None,
         }
@@ -96,24 +119,58 @@ impl TextureLoader {
         Some(texture)
     }
 
-    /// Load a cube map
+    /// Load a cube map from six images, one per face.
+    ///
+    /// `paths` is in face order (+X, -X, +Y, -Y, +Z, -Z) and every image must
+    /// have the same size: a cube map is one square per face. The layers are
+    /// uploaded face after face, which the backend's multi-layer upload now
+    /// carries; the old body uploaded white placeholder data and called it a
+    /// cube map.
     pub fn load_cube(
         &self,
         paths: [&Path; 6],
         device: &Arc<crate::rhi::Device>,
     ) -> Option<Texture> {
-        if paths.iter().any(|p| !p.exists()) {
+        let mut images = Vec::with_capacity(6);
+        for path in paths {
+            match image::open(path) {
+                Ok(image) => images.push(image.to_rgba8()),
+                Err(e) => {
+                    crate::error!(
+                        "texture_loader",
+                        "cube_map: failed to load/decode '{}': {e}",
+                        path.display()
+                    );
+                    return None;
+                }
+            }
+        }
+        let (width, height) = images[0].dimensions();
+        if width == 0 || height == 0 || width != height {
+            crate::error!(
+                "texture_loader",
+                "cube_map: face 0 is {width}x{height}; a cube map needs square faces"
+            );
+            return None;
+        }
+        if let Some((index, bad)) = images
+            .iter()
+            .enumerate()
+            .find(|(_, image)| image.dimensions() != (width, height))
+        {
+            let (w, h) = bad.dimensions();
+            crate::error!(
+                "texture_loader",
+                "cube_map: face {index} is {w}x{h}, face 0 is {width}x{height}; \
+                 every face must match"
+            );
             return None;
         }
 
-        // In actual implementation, this would load 6 images
-        // and create a cube map texture
-
-        // For now, create a placeholder cube map
         let texture = match Texture::new_cube(
             "cube_map",
             TextureFormat::RGBA8,
-            256,
+            width,
             1,
             TextureUsage::Diffuse,
             device,
@@ -122,15 +179,19 @@ impl TextureLoader {
             Err(e) => {
                 crate::error!(
                     "texture_loader",
-                    "cube_map: the device refused to create the placeholder cube map: {e}"
+                    "cube_map: the device refused to create the cube map: {e}"
                 );
                 return None;
             }
         };
 
-        // Upload placeholder data
-        let data = vec![255u8; 256 * 256 * 4 * 6];
+        // Face after face: the upload contract is layer-major within a mip.
+        let mut data = Vec::with_capacity(images.iter().map(|i| i.as_raw().len()).sum());
+        for image in &images {
+            data.extend_from_slice(image.as_raw());
+        }
         if !texture.upload_data(&data, device) {
+            crate::error!("texture_loader", "cube_map: failed to upload the faces");
             return None;
         }
 
@@ -206,7 +267,17 @@ impl TextureLoader {
             }
         };
 
-        let data: Vec<u8> = (0..width * height).flat_map(|_| color.to_vec()).collect();
+        let Some(byte_len) = rgba8_len(width, height) else {
+            crate::error!(
+                "texture_loader",
+                "{name}: {width}x{height} RGBA8 overflows the address space"
+            );
+            return None;
+        };
+        let mut data = Vec::with_capacity(byte_len);
+        for _ in 0..byte_len / 4 {
+            data.extend_from_slice(&color);
+        }
         if !texture.upload_data(&data, device) {
             return None;
         }
@@ -239,16 +310,21 @@ impl TextureLoader {
             }
         };
 
-        let mut data = vec![0u8; (size * size * 4) as usize];
-        for y in 0..size {
-            for x in 0..size {
-                let index = ((y * size + x) * 4) as usize;
-                if (x + y) % 2 == 0 {
-                    data[index..index + 4].copy_from_slice(&[255, 255, 255, 255]);
-                } else {
-                    data[index..index + 4].copy_from_slice(&[0, 0, 0, 255]);
-                }
-            }
+        let Some(byte_len) = rgba8_len(size, size) else {
+            crate::error!(
+                "texture_loader",
+                "{name}: {size}x{size} checkerboard overflows the address space"
+            );
+            return None;
+        };
+        let mut data = vec![0u8; byte_len];
+        let side = size as usize;
+        // Walk the pixels through chunks: the index arithmetic is bounded by
+        // the allocation itself, so it cannot overflow independently.
+        for (index, texel) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (index % side, index / side);
+            let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+            texel.copy_from_slice(&[value, value, value, 255]);
         }
 
         if !texture.upload_data(&data, device) {
@@ -262,5 +338,19 @@ impl TextureLoader {
 impl Default for TextureLoader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// The multiplication used to run in `u32` and panic under the dev
+    /// profile's overflow checks; it must report the overflow instead.
+    #[test]
+    fn an_oversized_rgba8_image_is_refused_not_wrapped() {
+        assert_eq!(rgba8_len(2, 3), Some(24));
+        assert_eq!(rgba8_len(0, 5), Some(0));
+        assert_eq!(rgba8_len(u32::MAX, u32::MAX), None);
     }
 }

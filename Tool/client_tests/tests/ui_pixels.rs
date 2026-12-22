@@ -36,6 +36,15 @@ use rfs_client::rhi::{
 
 const EXTENT: u32 = 256;
 
+/// One GPU test at a time: the validation error count is process-wide, so
+/// parallel tests in this binary would read each other's errors into their
+/// before/after window.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gpu_guard() -> std::sync::MutexGuard<'static, ()> {
+    GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A rectangle at a fixed offset, sized so the expected pixel count is exact.
 const RECT_X: f32 = 32.0;
 const RECT_Y: f32 = 32.0;
@@ -193,6 +202,7 @@ fn record(target: &mut UiTarget) -> Vec<Command> {
 /// same readback is trustworthy there and was not here.
 #[test]
 fn the_offscreen_pass_ends_where_the_readback_expects() {
+    let _gpu = gpu_guard();
     let target = build_target();
     let desc = target.ui.render_pass().expect("render pass").desc().clone();
     let attachment = &desc.attachments[0];
@@ -217,6 +227,7 @@ fn the_offscreen_pass_ends_where_the_readback_expects() {
 /// driver discards the whole command buffer at `vkEndCommandBuffer`.
 #[test]
 fn the_ui_records_a_balanced_render_pass() {
+    let _gpu = gpu_guard();
     let mut target = build_target();
     let commands = record(&mut target);
 
@@ -248,12 +259,14 @@ fn the_ui_records_a_balanced_render_pass() {
 /// is legal Vulkan.
 #[test]
 fn the_ui_rasterises_exactly_its_rectangle() {
+    let _gpu = gpu_guard();
     let mut target = build_target();
     let commands = record(&mut target);
 
-    // Sampled around this test's own submission. The count is global and the
-    // other two tests in this binary record but do not submit, so nothing else
-    // can move it concurrently.
+    // Sampled around this test's own submission. The count is process-wide,
+    // so every GPU test in this binary holds `GPU` while it runs: without
+    // that, a parallel test's device creation or submission lands inside
+    // this before/after window.
     //
     // Pixel assertions alone are not enough: an invalid submission can still
     // produce the right pixels. A frame with an empty `clear_values` list while
@@ -324,17 +337,24 @@ fn the_ui_rasterises_exactly_its_rectangle() {
     );
 
     let validation_after = rhi::validation_error_count();
-    assert_eq!(
-        validation_after,
-        validation_before,
-        "the validator reported {} error(s) for a submission that produced the right \
-         pixels — correct output does not mean correct API use",
-        validation_after - validation_before
-    );
+    // The layer is best-effort (the loader may decline it): without it the
+    // counter cannot move, so a zero delta would prove nothing. The pixel
+    // assertions above stay either way.
+    if rhi::validation_layer_active() {
+        assert_eq!(
+            validation_after - validation_before,
+            0,
+            "the validator reported {} error(s) for a submission that produced the right \
+             pixels — correct output does not mean correct API use",
+            validation_after - validation_before
+        );
+    } else {
+        eprintln!("note: the validation layer is not active; the API-use assertion is skipped");
+    }
 
     // The presentation path, recorded and submitted here rather than in its own
-    // test: this is the one test in this binary that submits, and a second
-    // submitting test would race the global counter the assertion above uses.
+    // test: both submissions share the process-wide validation counter, and
+    // the GPU mutex makes the two before/after windows of this test safe.
     //
     // What is checked is that a draw lands in the image it was handed.
     // `record_into_view` keeps one framebuffer per image view; a single
@@ -396,7 +416,9 @@ fn the_ui_rasterises_exactly_its_rectangle() {
             assert!(
                 target
                     .ui
-                    .record_into_view(&mut encoder, view, EXTENT, EXTENT)
+                    // The test has no live swapchain; generation 0 is the
+                    // stable identity of its two fixed views.
+                    .record_into_view(&mut encoder, view, EXTENT, EXTENT, 0)
                     .expect("record into the image"),
                 "the UI reported nothing to draw into the image"
             );
@@ -430,37 +452,30 @@ fn the_ui_rasterises_exactly_its_rectangle() {
         "the second image does not match the first — the draw went to whichever image \
          was cached instead of the one this call was given"
     );
-    assert_eq!(
-        rhi::validation_error_count(),
-        validation_before_view,
-        "the presentation path reported {} error(s)",
-        rhi::validation_error_count() - validation_before_view
-    );
+    let validation_after_view = rhi::validation_error_count();
+    if rhi::validation_layer_active() {
+        assert_eq!(
+            validation_after_view - validation_before_view,
+            0,
+            "the presentation path reported {} error(s)",
+            validation_after_view - validation_before_view
+        );
+    } else {
+        eprintln!("note: the validation layer is not active; the API-use assertion is skipped");
+    }
 }
 
 /// A registered image is sampled and drawn, not merely recorded.
 ///
 /// The builder tests already cover that an image command produces the right
-/// vertices and UVs, but none of that says the texture reaches the sampler. This
-/// submits a real image and reads it back.
-///
-/// The source texture is filled with `Command::ClearColor` rather than uploaded:
-/// a solid colour gives an unambiguous expected pixel, and a clear needs no
-/// staging buffer and no copy layout to get wrong.
-/// A registered image is sampled and drawn, not merely recorded.
-///
-/// **Not implemented.** It is here as the specification of what still has to
-/// exist, so nobody reads the missing coverage as an oversight.
-///
-/// The blocker is `Command::ClearColor`, not the image path. Filling the source
-/// texture needs *some* way to put known pixels in it, and `ClearColor` is the
-/// one that does not need a staging buffer and a copy layout. As it stands it
-/// emits a range whose aspect mask is not `COLOR`:
-/// `VUID-vkCmdClearColorImage-aspectMask-02498`, and the clear is rejected.
-/// That translation is in the shared backend, not in `src/rhi/ui/`.
+/// vertices and UVs, but none of that says the texture reaches the sampler.
+/// This submits a real image and reads it back: the source is filled with
+/// `Command::ClearColor` (an unambiguous expected pixel, and no staging buffer
+/// or copy layout to get wrong), registered, drawn over the whole target and
+/// compared pixel by pixel.
 #[test]
-#[ignore = "blocked on the ClearColor aspect mask in the shared Vulkan backend"]
 fn a_registered_image_is_actually_sampled_and_drawn() {
+    let _gpu = gpu_guard();
     const IMAGE_ID: u64 = 42;
     // Pure blue, in the same order `ClearValue::color` takes, and chosen so no
     // channel matches the rectangle colour used by the other tests.
@@ -615,11 +630,16 @@ fn a_registered_image_is_actually_sampled_and_drawn() {
         "the image did not cover the target: {correct} of {total} pixels are {expected:?}"
     );
 
-    assert_eq!(
-        rhi::validation_error_count(),
-        validation_before,
-        "the validator reported an error while drawing the image"
-    );
+    let validation_after = rhi::validation_error_count();
+    if rhi::validation_layer_active() {
+        assert_eq!(
+            validation_after - validation_before,
+            0,
+            "the validator reported an error while drawing the image"
+        );
+    } else {
+        eprintln!("note: the validation layer is not active; the API-use assertion is skipped");
+    }
 }
 
 /// Builds the renderer without any queued commands.
@@ -688,6 +708,7 @@ fn build_empty_target() -> UiTarget {
 /// because `input::update` was never the broken part.
 #[test]
 fn a_hover_event_reaches_the_element_the_renderer_paints_from() {
+    let _gpu = gpu_guard();
     let mut target = build_empty_target();
 
     // A button sitting where the cursor will be.
@@ -739,6 +760,7 @@ fn a_hover_event_reaches_the_element_the_renderer_paints_from() {
 /// merely happens to be the wrong one.
 #[test]
 fn an_image_with_an_unregistered_id_is_skipped_not_drawn() {
+    let _gpu = gpu_guard();
     let mut target = build_empty_target();
     target
         .ui
@@ -792,6 +814,7 @@ fn an_image_with_an_unregistered_id_is_skipped_not_drawn() {
 /// that paints with it exists.
 #[test]
 fn a_named_theme_can_be_selected() {
+    let _gpu = gpu_guard();
     let mut target = build_empty_target();
 
     let names = target.ui.theme_names();

@@ -3,10 +3,11 @@
 //! # Why this exists
 //!
 //! The simulation had no world. `check_collisions` compared projectiles against
-//! ships and nothing else, `CollisionSystem` was never called from anywhere, and
-//! a ship that pointed at `+X` left the universe and kept its velocity. The
-//! server worked because it placed every ship on a line with nothing around
-//! them, which is a scenario, not a world.
+//! ships and nothing else, `CollisionSystem` was never called from anywhere (it
+//! is a declared library API, deliberately not the tick's collision path - see
+//! its module docs), and a ship that pointed at `+X` left the universe and kept
+//! its velocity. The server worked because it placed every ship on a line with
+//! nothing around them, which is a scenario, not a world.
 //!
 //! # Scope, deliberately
 //!
@@ -456,32 +457,38 @@ impl WorldMap {
         I: Iterator<Item = &'a MapObstacle>,
     {
         let mut best: Option<(f32, EntityId, &'static ObstacleKind, f32)> = None;
+        let total = curr - prev;
+        let length_sq = total.dot(total);
         for obstacle in obstacles {
-            if !crate::tick::segment_intersects_bounds(prev, curr, &obstacle.bounds) {
+            // The point the segment first enters the box, not the projection
+            // of the box's centre: for boxes of different sizes the centre is
+            // not the near face, so centre order can name the rock a shell
+            // reaches second. The entry parameter is the physical first hit.
+            let Some(entry) = crate::tick::segment_entry_point(prev, curr, &obstacle.bounds) else {
                 continue;
-            }
+            };
             // Parameter along the segment, clamped, so ordering is comparable.
-            let total = curr - prev;
-            let length_sq = total.dot(total);
             let t = if length_sq > 0.0 {
-                ((obstacle.bounds.center() - prev).dot(total) / length_sq).clamp(0.0, 1.0)
+                ((entry - prev).dot(total) / length_sq).clamp(0.0, 1.0)
             } else {
                 0.0
             };
             let kind: &'static ObstacleKind = &STRUCTURE_KIND;
             let better = best.is_none_or(|(best_t, _, _, _)| t < best_t);
             if better {
-                // Depth is measured where the shell arrived, not where the tick
-                // ended. A shell that crossed the whole box in one tick ends
-                // outside it, and scoring that position gives zero for every
-                // hit that mattered and non-zero for none of them.
-                let impact = prev + (curr - prev) * t;
-                best = Some((
-                    t,
-                    EntityId::new(obstacle.id),
-                    kind,
-                    obstacle.penetration_depth(impact),
-                ));
+                // Depth is measured inside the box, not at the entry face
+                // (where it is zero by definition) and not where the tick
+                // ended (a shell that crossed the whole box ends outside it).
+                // The segment point nearest the box's centre is the
+                // representative interior sample; a zero-length segment is
+                // already inside when it got here, so it scores at `prev`.
+                let depth_t = if length_sq > 0.0 {
+                    ((obstacle.bounds.center() - prev).dot(total) / length_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let depth = obstacle.penetration_depth(prev + total * depth_t);
+                best = Some((t, EntityId::new(obstacle.id), kind, depth));
             }
         }
         best.map(|(t, id, kind, depth)| (id, kind, prev + (curr - prev) * t, depth))
@@ -658,11 +665,13 @@ impl ObstacleGrid {
         // Seat belt: on a validated map the per-axis spans bound the walk, so
         // the cap only ever matters if f64 drift manufactures a pathological
         // step. The honest ceiling is the sum of the axis spans (~513 each).
+        let mut capped_out = true;
         for _ in 0..2048 {
             let axis = (0..3)
                 .min_by(|a, b| t_next[*a].total_cmp(&t_next[*b]))
                 .unwrap();
             if t_next[axis] > 1.0 {
+                capped_out = false;
                 break;
             }
             cell_at[axis] += steps[axis] as f64;
@@ -673,6 +682,12 @@ impl ObstacleGrid {
             {
                 indices.extend_from_slice(bucket);
             }
+        }
+        if capped_out {
+            // The walk did not reach the segment's end inside the cap. The
+            // doc promises None here; a partial candidate list would silently
+            // lose obstacles the full-scan fallback would have found.
+            return None;
         }
         indices.sort_unstable();
         indices.dedup();
@@ -1033,6 +1048,53 @@ mod tests {
         );
     }
 
+    /// Regression: the hit order was the projection of each box's CENTRE, so
+    /// a long rock whose near face a shell reaches first could lose to a
+    /// small rock whose centre is earlier but whose entry is later. The
+    /// entry parameter is the physical order.
+    #[test]
+    fn the_first_rock_is_ordered_by_entry_not_by_centre() {
+        let map = WorldMap {
+            name: "entry-order".into(),
+            bounds: Bounds::new(
+                Vec3f::new(-1000.0, -1000.0, -1000.0),
+                Vec3f::new(1000.0, 1000.0, 1000.0),
+            ),
+            obstacles: vec![
+                // Long rock: entered at x = 100, centred at x = 400.
+                MapObstacle {
+                    id: 1,
+                    bounds: Bounds::new(
+                        Vec3f::new(100.0, -10.0, -10.0),
+                        Vec3f::new(700.0, 10.0, 10.0),
+                    ),
+                    kind: ObstacleKind::Structure,
+                },
+                // Small rock: centred at x = 300, entered at x = 290.
+                MapObstacle {
+                    id: 2,
+                    bounds: Bounds::new(
+                        Vec3f::new(290.0, -10.0, -10.0),
+                        Vec3f::new(310.0, 10.0, 10.0),
+                    ),
+                    kind: ObstacleKind::Structure,
+                },
+            ],
+        };
+
+        let (id, _, hit, _) = swept(&map, Vec3f::ZERO, Vec3f::new(900.0, 0.0, 0.0))
+            .expect("the shell crosses both rocks");
+        assert_eq!(
+            id,
+            EntityId::new(1),
+            "the rock entered first was not the one reported"
+        );
+        assert!(
+            (hit.x - 100.0).abs() < 1e-3,
+            "impact reported at {hit:?}, not the long rock's near face"
+        );
+    }
+
     /// Grid and full scan parity for a single segment. Where a finite answer
     /// is expected this is plain equality, but a degenerate or non-finite
     /// segment can produce NaN in its own right, and NaN == NaN is the fact
@@ -1167,6 +1229,29 @@ mod tests {
             map.swept_obstacle(prev, curr, Some(&grid)),
             map.swept_obstacle(prev, curr, None),
             "the broadphase's few candidates changed the answer"
+        );
+    }
+
+    /// The doc says a walk that outgrows the seat-belt cap answers None. The
+    /// loop used to fall through and return a partial (here empty) list.
+    #[test]
+    fn a_walk_past_the_seat_belt_cap_falls_back_to_the_full_scan() {
+        let map = WorldMap {
+            name: "cap".to_string(),
+            bounds: Bounds::new(
+                Vec3f::new(-1000.0, -1000.0, -1000.0),
+                Vec3f::new(1000.0, 1000.0, 1000.0),
+            ),
+            obstacles: Vec::new(),
+        };
+        let grid = map.broadphase();
+        assert_eq!(
+            grid.sweep_candidates(
+                Vec3f::new(-50_000.0, 0.0, 0.0),
+                Vec3f::new(50_000.0, 0.0, 0.0)
+            ),
+            None,
+            "an over-long walk must fall back, not return a partial list"
         );
     }
 

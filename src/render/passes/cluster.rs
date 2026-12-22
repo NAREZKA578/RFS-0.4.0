@@ -154,7 +154,7 @@ impl ClusterPass {
     pub fn create(
         device: &crate::rhi::Device,
         config: ClusterConfig,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         use crate::rhi::error::RhiError;
         use crate::rhi::pipeline::compute::ComputePipelineDesc;
@@ -270,9 +270,12 @@ impl ClusterPass {
             ],
         )?;
 
+        // The compute stage's own bytes: SPIR-V carries them in one module,
+        // DXIL does not.
+        let stages: crate::rhi::ShaderStages = spirv.into();
         let module = device
             .create_shader_module(&ShaderModuleDesc {
-                code: spirv.to_vec(),
+                code: stages.compute,
                 format: ShaderFormat::SpirV,
                 entry_point: Some("cs_main".into()),
                 name: Some("cluster".into()),
@@ -402,7 +405,6 @@ impl ClusterPass {
         // Bug №802: the lights buffer has fixed capacity (1024). Clamp the count
         // so the shader never indexes past the uploaded/stored light data.
         let light_count = light_count.min(1024);
-        state.light_count = light_count;
         let view_projection = projection * view;
         let mut data = [0f32; 40];
         data[..16].copy_from_slice(&view_projection.to_cols_array());
@@ -428,6 +430,11 @@ impl ClusterPass {
         if ok {
             state.uniform_staging = data;
             state.uniform_uploaded = true;
+            // Bug №362: the count is committed only after the bytes landed.
+            // It used to be written before the upload, so a failed upload left
+            // the CPU believing a light count the GPU never saw - the shader
+            // then indexed lights that were not in the buffer.
+            state.light_count = light_count;
         }
         ok
     }
@@ -474,16 +481,30 @@ impl ClusterPass {
             }
         }
 
-        state.light_count = count_u32;
         // Bug #802: keep the uniform's light_count in sync with the uploaded lights.
         // The shader reads light_count from uniforms; a stale value can skip lights
         // or read past the effective light set.
+        //
+        // Patched whatever `uniform_uploaded` says: a later `update_uniforms`
+        // re-uploads the same value, while a stale count here can never be
+        // repaired if the uniforms were already uploaded this frame. The
+        // state is committed only when the patch landed, or the CPU would
+        // believe a count the GPU never saw.
         let mut uniform_ok = true;
-        if state.uniform_uploaded && state.uniform_staging[39] != count_u32 as f32 {
+        if state.uniform_staging[39] != count_u32 as f32 {
+            let previous = state.uniform_staging[39];
             state.uniform_staging[39] = count_u32 as f32;
             uniform_ok = device
                 .upload_buffer(&state.uniform_buffer, &state.uniform_staging)
                 .is_ok();
+            if !uniform_ok {
+                // The GPU still holds `previous`: leave staging there so the
+                // next attempt sees a difference and retries (Bug №362).
+                state.uniform_staging[39] = previous;
+            }
+        }
+        if uniform_ok {
+            state.light_count = count_u32;
         }
 
         if !changed {
@@ -494,14 +515,16 @@ impl ClusterPass {
         for (i, (position, color, intensity, radius)) in lights.iter().take(count).enumerate() {
             let (position, color, intensity, radius) =
                 Self::sanitize_light(*position, *color, *intensity, *radius);
-            let _ = crate::render::lighting::light_buffer::pack_light(
+            if !crate::render::lighting::light_buffer::pack_light(
                 &mut state.lights_staging,
                 i,
                 position,
                 color,
                 intensity,
                 radius,
-            );
+            ) {
+                crate::warn!("cluster", "light {i} does not fit the staging buffer");
+            }
         }
         let lights_ok = device
             .upload_buffer(&state.lights_buffer, &state.lights_staging)
@@ -636,19 +659,30 @@ impl ClusterPass {
         if !changed && state.light_count != count {
             changed = true;
         }
-        state.light_count = count;
-        state.scene_lights_synced = true;
         // Bug #802: keep the uniform's light_count in sync with the uploaded lights.
         // The shader reads light_count from uniforms; execute() syncs lights from
         // scene but does not rebuild uniforms, so the count can go stale.
+        // Same rule as `update_lights`: patch regardless of `uniform_uploaded`,
+        // and never claim the scene is synced before the upload landed.
         let mut uniform_ok = true;
-        if state.uniform_uploaded && state.uniform_staging[39] != count as f32 {
+        if state.uniform_staging[39] != count as f32 {
+            let previous = state.uniform_staging[39];
             state.uniform_staging[39] = count as f32;
             uniform_ok = device
                 .upload_buffer(&state.uniform_buffer, &state.uniform_staging)
                 .is_ok();
+            if !uniform_ok {
+                // The GPU still holds `previous`; leave staging there so the
+                // next frame sees a difference and retries the upload.
+                state.uniform_staging[39] = previous;
+            }
         }
         if !changed {
+            // Committed only once the count's uniform landed.
+            if uniform_ok {
+                state.light_count = count;
+            }
+            state.scene_lights_synced = uniform_ok;
             return uniform_ok;
         }
 
@@ -673,14 +707,19 @@ impl ClusterPass {
             };
             let (position, color, intensity, radius) =
                 Self::sanitize_light(position, light.color, light.intensity, radius);
-            let _ = crate::render::lighting::light_buffer::pack_light(
+            if !crate::render::lighting::light_buffer::pack_light(
                 &mut state.lights_staging,
                 pack_index,
                 position,
                 color,
                 intensity,
                 radius,
-            );
+            ) {
+                crate::warn!(
+                    "cluster",
+                    "light {pack_index} does not fit the staging buffer"
+                );
+            }
             pack_index += 1;
             if pack_index >= 1024 {
                 break;
@@ -696,6 +735,12 @@ impl ClusterPass {
         if ok {
             state.lights_uploaded = true;
         }
+        if ok && uniform_ok {
+            // The count describes the data that actually landed.
+            state.light_count = count;
+        }
+        // Only a fully landed sync may be remembered as one.
+        state.scene_lights_synced = uniform_ok && ok;
         uniform_ok && ok
     }
 }
@@ -743,7 +788,9 @@ impl RenderPass for ClusterPass {
                     .create_buffer(16, BufferUsage::STORAGE | BufferUsage::UNIFORM, true)
                     .ok();
                 if let Some(buf) = config_buffer {
-                    let _ = device.upload_buffer(&buf, &bytes);
+                    if let Err(e) = device.upload_buffer(&buf, &bytes) {
+                        crate::error!("cluster", "the cluster config upload failed: {e}");
+                    }
                     let name = "cluster_config";
                     let mut resource = GraphResource::new_buffer(
                         name.to_string(),
@@ -797,8 +844,13 @@ impl RenderPass for ClusterPass {
             .map(|s| s.scene_lights_synced)
             .unwrap_or(false);
         let device = context.device().clone();
-        if has_scene_lights || scene_lights_synced {
-            let _ = Self::update_lights_from_scene(state_handle, device.as_ref(), scene);
+        if (has_scene_lights || scene_lights_synced)
+            && !Self::update_lights_from_scene(state_handle, device.as_ref(), scene)
+        {
+            crate::warn!(
+                "cluster",
+                "the scene's lights could not be uploaded; the last buffer is reused"
+            );
         }
         let Ok(mut state) = state_handle.lock() else {
             return PassOutcome::skipped("the state lock is poisoned");
@@ -920,5 +972,99 @@ mod tests {
         assert_eq!(c, Vec3::new(0.0, 0.0, 2.0));
         assert_eq!(i, 0.0);
         assert_eq!(r, 0.1);
+    }
+
+    /// A backend with no GPU: its `upload_buffer` is the trait's default, which
+    /// refuses with `NotSupported` - exactly the failed-upload case Bug №362 is
+    /// about.
+    struct CpuBackend;
+
+    impl crate::rhi::backend::common::BackendResource for CpuBackend {
+        fn as_raw(&self) -> *const () {
+            std::ptr::null()
+        }
+
+        fn backend_type(&self) -> crate::rhi::GraphicsApi {
+            crate::rhi::GraphicsApi::Vulkan
+        }
+    }
+
+    fn cpu_device() -> Arc<crate::rhi::Device> {
+        Arc::new(crate::rhi::Device::from_parts(
+            crate::rhi::PhysicalDevice {
+                name: "cluster uniform test".into(),
+                vendor_id: 0,
+                device_id: 0,
+                device_type: crate::rhi::PhysicalDeviceType::Cpu,
+                features: Default::default(),
+                limits: Default::default(),
+                memory_properties: Default::default(),
+                queue_families: Vec::new(),
+            },
+            vec![crate::rhi::Queue {
+                family_index: 0,
+                index: 0,
+                flags: crate::rhi::QueueFlags::GRAPHICS,
+            }],
+            Box::new(CpuBackend),
+        ))
+    }
+
+    fn state_for_uniforms() -> ClusterPassState {
+        let buffer = |size: u64| {
+            crate::rhi::Buffer::from_desc(crate::rhi::BufferDesc {
+                size,
+                usage: BufferUsage::UNIFORM | BufferUsage::STORAGE,
+                ..Default::default()
+            })
+        };
+        ClusterPassState {
+            pipeline: crate::rhi::pipeline::compute::ComputePipeline::new(Default::default()),
+            descriptor_layout: DescriptorSetLayout::new(Default::default()),
+            descriptor_set: None,
+            uniform_buffer: buffer(UNIFORM_SIZE),
+            lights_buffer: buffer(1024 * LIGHT_STRIDE),
+            cluster_indices_buffer: buffer(64),
+            cluster_counts_buffer: buffer(64),
+            config: ClusterConfig::default(),
+            light_count: 2,
+            uniform_staging: [0.0; 40],
+            uniform_uploaded: false,
+            lights_staging: crate::render::lighting::light_buffer::buffer_for(1024),
+            lights_uploaded: false,
+            scene_lights_synced: false,
+            command_scratch: Vec::new(),
+        }
+    }
+
+    /// Bug №362: the count is committed only after the bytes land. The old
+    /// order set `light_count` first, so a refused upload told the shader
+    /// there were lights that were never written to its buffer.
+    #[test]
+    fn a_failed_uniform_upload_does_not_commit_the_light_count() {
+        let device = cpu_device();
+        let shared: SharedState = Arc::new(Mutex::new(state_for_uniforms()));
+        let uploaded = ClusterPass::update_uniforms(
+            &shared,
+            device.as_ref(),
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+            7,
+            0.1,
+            100.0,
+            1920,
+            1080,
+        );
+        assert!(!uploaded, "the CPU backend refuses the upload");
+        let state = shared.lock().expect("the state lock");
+        assert_eq!(
+            state.light_count, 2,
+            "the count must stay at the last value the GPU actually holds"
+        );
+        assert!(!state.uniform_uploaded);
+        assert_eq!(
+            state.uniform_staging[39], 0.0,
+            "the staging must not claim bytes that never landed"
+        );
     }
 }

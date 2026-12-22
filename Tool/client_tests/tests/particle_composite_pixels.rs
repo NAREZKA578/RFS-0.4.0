@@ -685,4 +685,50 @@ fn the_composite_composites_nothing_when_nothing_is_live() {
              nothing into"
         );
     }
+
+    // Frame 3: particles are live again, but the particle PASS is switched
+    // off. The decision must follow what the pass recorded, not the count:
+    // with the count as the gate the composite blends frame 1's stale sprite
+    // over the red frame.
+    {
+        let mut system = system.lock().expect("system");
+        // `clear` removed the emitters too: a fresh burst is the live particle
+        // the count-based gate would act on.
+        system.add_emitter(ParticleEmitter::new(ParticleEmitterConfig {
+            name: "burst again".into(),
+            max_particles: 64,
+            emission_rate: 0.0,
+            particle_lifetime: 10.0,
+            particle_size: Vec2::new(0.6, 0.6),
+            particle_color: Vec4::ONE,
+            emitter_shape: EmitterShape::Point,
+            gravity: Vec3::ZERO,
+            ..Default::default()
+        }));
+        system.get_emitter_mut(0).expect("emitter").burst(1);
+        system.update(Duration::ZERO);
+    }
+    assert_eq!(
+        system.lock().expect("system").particle_count(),
+        1,
+        "frame 3 must have a live particle for the count-based gate to misfire"
+    );
+    graph
+        .get_pass_mut("particles")
+        .expect("the particle node")
+        .set_enabled(false);
+    graph.execute(&device, &mut context, &mut scene);
+    device.wait_idle().expect("wait after frame 3");
+
+    let bytes = device
+        .download_texture(&background, 0, 0)
+        .expect("the background could not be read back");
+    for (x, y) in [(31u32, 31u32), (32u32, 32u32)] {
+        let centre = pixel(&bytes, x, y);
+        assert!(
+            centre[0] > 200 && centre[1] < 60 && centre[2] < 60,
+            "the target's centre at ({x}, {y}) is {centre:?} — the composite \
+             blended the stale image although the particle pass was disabled"
+        );
+    }
 }

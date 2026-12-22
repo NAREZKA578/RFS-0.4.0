@@ -70,8 +70,10 @@ pub struct Material {
     pub name: String,
     /// Material type
     pub material_type: MaterialType,
-    /// Shader module
-    pub shader: Option<Arc<ShaderModule>>,
+    /// Vertex shader module
+    pub vertex_shader: Option<Arc<ShaderModule>>,
+    /// Fragment shader module
+    pub fragment_shader: Option<Arc<ShaderModule>>,
     /// Pipeline
     pub pipeline: Option<Pipeline>,
     /// Descriptor set layout
@@ -102,7 +104,8 @@ impl Material {
         Self {
             name: name.to_string(),
             material_type,
-            shader: None,
+            vertex_shader: None,
+            fragment_shader: None,
             pipeline: None,
             descriptor_set_layout: None,
             descriptor_set: None,
@@ -117,9 +120,14 @@ impl Material {
         }
     }
 
-    /// Set shader
-    pub fn set_shader(&mut self, shader: Arc<ShaderModule>) {
-        self.shader = Some(shader);
+    /// Set the vertex shader
+    pub fn set_vertex_shader(&mut self, shader: Arc<ShaderModule>) {
+        self.vertex_shader = Some(shader);
+    }
+
+    /// Set the fragment shader
+    pub fn set_fragment_shader(&mut self, shader: Arc<ShaderModule>) {
+        self.fragment_shader = Some(shader);
     }
 
     /// Create pipeline for this material.
@@ -136,68 +144,89 @@ impl Material {
         render_pass: &crate::rhi::command::pass::render::RenderPass,
         set_layouts: &[&crate::rhi::descriptor::DescriptorSetLayout],
     ) {
-        if let Some(shader) = &self.shader {
-            // Create pipeline
-            // This is a placeholder - actual implementation would create
-            // a pipeline with the appropriate shader stages, vertex input, etc.
+        // A graphics pipeline is vertex + fragment. Building it from the
+        // vertex stage alone was not a pipeline the driver would ever accept:
+        // the create call failed and the material silently stayed unpaintable.
+        let (Some(vertex), Some(fragment)) = (&self.vertex_shader, &self.fragment_shader) else {
+            crate::error!(
+                "material",
+                "{}: a pipeline needs both a vertex and a fragment shader",
+                self.name
+            );
+            return;
+        };
+        // Bug №231: the opaque blend state must carry exactly as many
+        // no-blend attachments as the pass has colour attachments, or the
+        // blend info's attachmentCount is 0 while the pass draws into
+        // colour targets (invalid on the Vulkan side).
+        let colour_attachment_count = render_pass
+            .desc()
+            .attachments
+            .iter()
+            .filter(|a| !a.format.is_depth() && !a.format.is_stencil())
+            .count();
 
-            // Bug №231: the opaque blend state must carry exactly as many
-            // no-blend attachments as the pass has colour attachments, or the
-            // blend info's attachmentCount is 0 while the pass draws into
-            // colour targets (invalid on the Vulkan side).
-            let colour_attachment_count = render_pass
-                .desc()
-                .attachments
-                .iter()
-                .filter(|a| !a.format.is_depth() && !a.format.is_stencil())
-                .count();
-
-            let pipeline_desc = crate::rhi::PipelineDesc {
-                shader_stages: vec![crate::rhi::PipelineShaderStage {
+        let pipeline_desc = crate::rhi::PipelineDesc {
+            shader_stages: vec![
+                crate::rhi::PipelineShaderStage {
                     stage: crate::rhi::ShaderStage::VERTEX,
-                    module: (**shader).clone(),
-                    entry_point: "main".to_string(),
-                }],
-                vertex_input_state: Some(crate::rhi::VertexInputDesc::default()),
-                rasterizer_state: Some(crate::rhi::RasterizerDesc {
-                    polygon_mode: if self.wireframe {
-                        crate::rhi::PolygonMode::Line
-                    } else {
-                        crate::rhi::PolygonMode::Fill
-                    },
-                    cull_mode: match self.cull_mode {
+                    module: (**vertex).clone(),
+                    entry_point: crate::render::shaders::VERTEX_ENTRY.to_string(),
+                },
+                crate::rhi::PipelineShaderStage {
+                    stage: crate::rhi::ShaderStage::FRAGMENT,
+                    module: (**fragment).clone(),
+                    entry_point: crate::render::shaders::FRAGMENT_ENTRY.to_string(),
+                },
+            ],
+            // The mesh layout, not an empty one: a vertex shader that reads
+            // location 0 against a pipeline declaring no attributes is a
+            // pipeline the driver refuses to create.
+            vertex_input_state: Some(crate::render::meshes::Vertex::input_state()),
+            rasterizer_state: Some(crate::rhi::RasterizerDesc {
+                polygon_mode: if self.wireframe {
+                    crate::rhi::PolygonMode::Line
+                } else {
+                    crate::rhi::PolygonMode::Fill
+                },
+                // A two-sided material draws both faces by definition; the
+                // declared cull mode only applies to one-sided ones. The
+                // flag used to be stored and never read.
+                cull_mode: if self.two_sided {
+                    crate::rhi::CullMode::None
+                } else {
+                    match self.cull_mode {
                         CullMode::None => crate::rhi::CullMode::None,
                         CullMode::Front => crate::rhi::CullMode::Front,
                         CullMode::Back => crate::rhi::CullMode::Back,
-                    },
-                    front_face: crate::rhi::FrontFace::CounterClockwise,
-                    depth_clamp_enable: false,
-                    ..Default::default()
-                }),
-                depth_stencil_state: Some(crate::rhi::DepthStencilDesc {
-                    depth_test_enable: self.depth_test,
-                    depth_write_enable: self.depth_write,
-                    depth_compare_op: crate::rhi::CompareOp::Less,
-                    ..Default::default()
-                }),
-                color_blend_state: Some(match self.blend_mode {
-                    BlendMode::Opaque => crate::rhi::BlendDesc::disabled(colour_attachment_count),
-                    BlendMode::Alpha => crate::rhi::BlendDesc::alpha(),
-                    BlendMode::Additive => crate::rhi::BlendDesc::additive(),
-                    BlendMode::Multiplicative => crate::rhi::BlendDesc::multiplicative(),
-                    BlendMode::Screen => crate::rhi::BlendDesc::screen(),
-                }),
+                    }
+                },
+                front_face: crate::rhi::FrontFace::CounterClockwise,
+                depth_clamp_enable: false,
                 ..Default::default()
-            };
+            }),
+            depth_stencil_state: Some(crate::rhi::DepthStencilDesc {
+                depth_test_enable: self.depth_test,
+                depth_write_enable: self.depth_write,
+                depth_compare_op: crate::rhi::CompareOp::Less,
+                ..Default::default()
+            }),
+            color_blend_state: Some(match self.blend_mode {
+                BlendMode::Opaque => crate::rhi::BlendDesc::disabled(colour_attachment_count),
+                BlendMode::Alpha => crate::rhi::BlendDesc::alpha(),
+                BlendMode::Additive => crate::rhi::BlendDesc::additive(),
+                BlendMode::Multiplicative => crate::rhi::BlendDesc::multiplicative(),
+                BlendMode::Screen => crate::rhi::BlendDesc::screen(),
+            }),
+            ..Default::default()
+        };
 
-            // No `.unwrap()`: a failed pipeline must leave `self.pipeline` as `None`, which
-            // is visibly "no pipeline", rather than panic somewhere unrelated.
-            match device.create_graphics_pipeline(&pipeline_desc, render_pass, set_layouts) {
-                Ok(pipeline) => self.pipeline = Some(pipeline),
-                Err(e) => {
-                    crate::error!("material", "material pipeline could not be created: {}", e)
-                }
-            }
+        // No `.unwrap()`: a failed pipeline must leave `self.pipeline` as
+        // `None`, which is visibly "no pipeline", rather than panic somewhere
+        // unrelated.
+        match device.create_graphics_pipeline(&pipeline_desc, render_pass, set_layouts) {
+            Ok(pipeline) => self.pipeline = Some(pipeline),
+            Err(e) => crate::error!("material", "material pipeline could not be created: {}", e),
         }
     }
 
@@ -257,8 +286,13 @@ impl MaterialBuilder {
         }
     }
 
-    pub fn shader(mut self, shader: Arc<ShaderModule>) -> Self {
-        self.material.set_shader(shader);
+    pub fn vertex_shader(mut self, shader: Arc<ShaderModule>) -> Self {
+        self.material.set_vertex_shader(shader);
+        self
+    }
+
+    pub fn fragment_shader(mut self, shader: Arc<ShaderModule>) -> Self {
+        self.material.set_fragment_shader(shader);
         self
     }
 

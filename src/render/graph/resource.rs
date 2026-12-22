@@ -41,6 +41,21 @@ pub struct GraphResource {
     pub buffer: Option<Buffer>,
     /// Texture view, if created by the graph or published by an owning pass.
     pub view: Option<TextureView>,
+    /// Whether the frame being recorded has actually written this resource.
+    ///
+    /// A view existing is not the same fact: `postprocess_bloom` and `final`
+    /// keep their views for the whole session, while the pass that writes
+    /// them can be switched off at runtime (the video toggles only flip
+    /// `enabled`; the graph does not rewire). Consumers that sample such a
+    /// resource must ask this flag, not `view.is_some()`.
+    ///
+    /// Optimistic by default, so a pass driven directly (outside
+    /// `RenderGraph`) keeps resolving its sources as before. `RenderGraph`
+    /// clears it at the start of every execute/record for resources a pass in
+    /// the graph declares as an output, and sets it only for outputs of
+    /// passes that actually recorded. A resource with no producing pass
+    /// (swapchain, a test image added by hand) stays available.
+    pub written_this_frame: bool,
     /// Is this resource transient (created and destroyed every frame)?
     pub transient: bool,
     /// Current lifetime (for transient resources)
@@ -68,6 +83,7 @@ impl GraphResource {
             texture: None,
             buffer: None,
             view: None,
+            written_this_frame: true,
             transient: false,
             lifetime: 0,
         }
@@ -87,6 +103,7 @@ impl GraphResource {
             texture: None,
             buffer: None,
             view: None,
+            written_this_frame: true,
             transient: false,
             lifetime: 0,
         }
@@ -112,6 +129,7 @@ impl GraphResource {
             texture: None,
             buffer: None,
             view: None,
+            written_this_frame: true,
             transient: false,
             lifetime: 0,
         }

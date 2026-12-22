@@ -1,9 +1,14 @@
-//! Regression for BUGS #262: `RenderContext::create_depth_texture` must produce
-//! GPU-backed depth texture and view when a device is available.
+//! Regression for BUGS #262: the frame's depth target must be GPU-backed when
+//! a device is available.
+//!
+//! The depth used to live on `RenderContext` and was created every frame even
+//! though no pass read it. The live depth is now the shared `DepthTarget` that
+//! the forward pass writes and the water/transparent passes read, so this
+//! checks the object that is actually used.
 
 use std::sync::Arc;
 
-use rfs_client::render::RenderContext;
+use rfs_client::render::passes::depth_target::DepthTarget;
 use rhi::core::device::DeviceDesc;
 use rhi::types::Features;
 use rhi::RhiConfig;
@@ -29,24 +34,24 @@ fn open_device() -> Arc<rhi::Device> {
     )
 }
 
-/// Bug #262: depth resources created by RenderContext must be GPU-backed, not
-/// CPU-only stand-ins. A CPU-only depth view looks valid but cannot be bound to
-/// any render pass/framebuffer.
+/// Bug #262: depth resources must be GPU-backed, not CPU-only stand-ins. A
+/// CPU-only depth view looks valid but cannot be bound to any render
+/// pass/framebuffer.
 #[test]
-fn render_context_depth_resources_are_gpu_backed() {
+fn depth_resources_are_gpu_backed() {
     let device = open_device();
-    let mut context = RenderContext::headless(device);
-
-    assert!(
-        context.depth_texture.is_none(),
-        "headless context starts without depth resources"
-    );
-    assert!(context.depth_view.is_none());
+    let target = DepthTarget::new();
+    let (width, height) = (320u32, 180u32);
 
     let validation_active = rhi::validation_layer_active();
     let validation_before = rhi::validation_error_count();
 
-    context.begin_frame(std::time::Duration::from_millis(16));
+    let view = target
+        .view(&device, width, height)
+        .expect("the shared depth target must produce a view");
+    let texture = target
+        .texture()
+        .expect("the shared depth target must keep its texture");
 
     let validation_after = rhi::validation_error_count();
     if validation_active {
@@ -62,25 +67,18 @@ fn render_context_depth_resources_are_gpu_backed() {
         );
     }
 
-    let depth_texture = context
-        .depth_texture
-        .as_ref()
-        .expect("begin_frame must create depth texture");
-    let depth_view = context
-        .depth_view
-        .as_ref()
-        .expect("begin_frame must create depth view");
-
     assert!(
-        depth_texture.has_gpu_backing(),
-        "RenderContext depth texture must have GPU backing (bug #262)"
+        texture.has_gpu_backing(),
+        "DepthTarget's depth texture must have GPU backing (bug #262)"
     );
     assert!(
-        depth_view.has_gpu_backing(),
-        "RenderContext depth view must have GPU backing (bug #262)"
+        view.has_gpu_backing(),
+        "DepthTarget's depth view must have GPU backing (bug #262)"
     );
-
-    // Sanity: dimensions match context resolution.
-    assert_eq!(depth_texture.width(), context.resolution.width);
-    assert_eq!(depth_texture.height(), context.resolution.height);
+    assert_eq!(texture.width(), width);
+    assert_eq!(texture.height(), height);
+    assert!(
+        target.generation() > 0,
+        "creating the depth must move the generation the framebuffer caches key on"
+    );
 }

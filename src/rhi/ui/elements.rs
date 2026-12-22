@@ -35,6 +35,12 @@ pub enum UiElementType {
     ProgressBar,
     /// Panel/background element
     Panel,
+    /// A row of tabs; the active one is highlighted.
+    TabBar,
+    /// A table: header columns and rows, one selectable row.
+    Table,
+    /// A modal panel. While one is visible it traps focus and pointer input.
+    Modal,
     /// Scroll container
     ScrollContainer,
     /// Dropdown menu
@@ -138,6 +144,12 @@ pub enum UiElementData {
         max_length: Option<usize>,
         multiline: bool,
         password: bool,
+        /// Caret position, in characters (not bytes), from the start of the
+        /// value.
+        caret: usize,
+        /// Anchor of the selection, in characters. `Some(n)` with `n !=
+        /// caret` means `min..max` is selected.
+        selection: Option<usize>,
     },
     Checkbox {
         checked: bool,
@@ -171,6 +183,15 @@ pub enum UiElementData {
         items: Vec<String>,
         is_open: bool,
     },
+    Tabs {
+        labels: Vec<String>,
+        active: usize,
+    },
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+        selected: Option<usize>,
+    },
     ListView {
         items: Vec<String>,
         selected_indices: Vec<usize>,
@@ -183,6 +204,45 @@ pub enum UiElementData {
     Custom {
         render_function: Option<String>,
     },
+}
+
+impl UiVisualStyle {
+    /// This style with every unset colour and type field filled from `parent`.
+    ///
+    /// Inheritance is opt-in per field: a child that set its own colour keeps
+    /// it, and one that left a field at its default takes the container's.
+    /// Only truly unset values inherit - a deliberate black is `Some(black)`,
+    /// not `None`, so it survives.
+    pub fn inherited_from(mut self, parent: &UiVisualStyle) -> Self {
+        if self.background_color.is_none() {
+            self.background_color = parent.background_color;
+        }
+        if self.foreground_color.is_none() {
+            self.foreground_color = parent.foreground_color;
+        }
+        if self.border_color.is_none() {
+            self.border_color = parent.border_color;
+        }
+        if self.border_width == 0.0 {
+            self.border_width = parent.border_width;
+        }
+        if self.font_path.is_none() {
+            self.font_path = parent.font_path.clone();
+        }
+        if self.font_size == UiVisualStyle::default().font_size {
+            self.font_size = parent.font_size;
+        }
+        // Opacity inherits like every other field: only when the child left
+        // it at the default. Multiplying unconditionally compounded on every
+        // call (two 50% layers became 25%, then 12.5%), and a style has no way
+        // to remember whether the parent's factor was already folded in - so
+        // no multiplication can be idempotent. A group opacity is applied
+        // once, not re-applied per call.
+        if self.opacity == UiVisualStyle::default().opacity {
+            self.opacity = parent.opacity;
+        }
+        self
+    }
 }
 
 /// UI Element base structure
@@ -223,8 +283,15 @@ pub struct UiElement {
     /// `Absolute` is the default; `Row`/`Column` stack the children with
     /// [`Self::layout_spacing`] between them, inside this element's padded box.
     pub layout: UiLayoutMode,
-    /// Gap between children under `Row`/`Column` layout, in pixels.
+    /// Gap between children under `Row`/`Column`/`Grid` layout, in pixels.
     pub layout_spacing: f32,
+    /// Columns per row when [`Self::layout`] is `Grid`.
+    pub grid_columns: usize,
+    /// Whether the resolved rectangle clips descendants' drawing and input.
+    ///
+    /// Off by default: an element that never asked to clip must not start
+    /// silently hiding its overflow.
+    pub clip_children: bool,
     /// Rotation in radians
     pub rotation: f32,
     /// Scale (x, y)
@@ -266,6 +333,8 @@ impl UiElement {
             pivot: (0.0, 0.0),
             layout: UiLayoutMode::Absolute,
             layout_spacing: 0.0,
+            grid_columns: 1,
+            clip_children: false,
             rotation: 0.0,
             scale: (1.0, 1.0),
             interactive: false,
@@ -328,7 +397,48 @@ impl UiElement {
             max_length: None,
             multiline: false,
             password: false,
+            caret: 0,
+            selection: None,
         };
+        element
+    }
+
+    /// A row of tabs.
+    pub fn tabs(id: UiElementId, labels: Vec<String>, active: usize) -> Self {
+        let mut element = Self::new(UiElementType::TabBar, id);
+        element.interactive = true;
+        element.data = UiElementData::Tabs { labels, active };
+        element
+    }
+
+    /// A table with a selectable row.
+    pub fn table(
+        id: UiElementId,
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+        selected: Option<usize>,
+    ) -> Self {
+        let mut element = Self::new(UiElementType::Table, id);
+        element.interactive = true;
+        element.data = UiElementData::Table {
+            columns,
+            rows,
+            selected,
+        };
+        element
+    }
+
+    /// A modal panel: focus and pointer input are trapped inside it while it
+    /// is visible.
+    pub fn modal(id: UiElementId) -> Self {
+        let mut element = Self::new(UiElementType::Modal, id);
+        element.layout = UiLayoutMode::Column;
+        element.layout_spacing = 8.0;
+        element.style.padding = [16.0, 16.0, 16.0, 16.0];
+        element.style.background_color = Some([0.05, 0.06, 0.08, 0.98]);
+        element.style.border_color = Some([0.2, 0.23, 0.27, 1.0]);
+        element.style.border_width = 1.0;
+        element.style.corner_radius = 6.0;
         element
     }
 
@@ -508,6 +618,9 @@ impl UiElement {
             UiElementType::Slider => "Slider",
             UiElementType::ProgressBar => "ProgressBar",
             UiElementType::Panel => "Panel",
+            UiElementType::TabBar => "TabBar",
+            UiElementType::Table => "Table",
+            UiElementType::Modal => "Modal",
             UiElementType::ScrollContainer => "ScrollContainer",
             UiElementType::Dropdown => "Dropdown",
             UiElementType::ListView => "ListView",
@@ -520,7 +633,10 @@ impl UiElement {
     pub fn is_container(&self) -> bool {
         matches!(
             self.element_type,
-            UiElementType::Container | UiElementType::Panel | UiElementType::ScrollContainer
+            UiElementType::Container
+                | UiElementType::Panel
+                | UiElementType::Modal
+                | UiElementType::ScrollContainer
         )
     }
 
@@ -529,25 +645,52 @@ impl UiElement {
         self.interactive && self.enabled && self.style.visible
     }
 
-    /// Check if point is inside element
+    /// Check if point is inside element.
+    ///
+    /// Delegates to the same resolver drawing and hit testing use, so it
+    /// cannot disagree with them: the old version applied the anchor but not
+    /// the pivot, constraints or the min/max clamps. The element is resolved
+    /// as a root inside an empty box, which is exactly the rectangle it has
+    /// when nothing places it.
     pub fn contains_point(&self, x: f32, y: f32) -> bool {
         if !self.style.visible || !self.enabled {
             return false;
         }
+        let rect = super::layout::resolve_one(self, (0.0, 0.0, 0.0, 0.0));
+        super::layout::rect_contains_point(rect, x, y)
+    }
 
-        let (pos_x, pos_y) = self.position;
-        let (size_w, size_h) = self.size;
+    /// The interaction state this element is drawn in, from its flags.
+    pub fn state(&self) -> super::theme::UiState {
+        super::theme::UiState::of(
+            self.enabled,
+            self.pressed,
+            self.hovered,
+            self.focused,
+            self.selected,
+        )
+    }
 
-        // Apply anchor
-        let anchor_x = self.anchor.0;
-        let anchor_y = self.anchor.1;
+    /// The colours for this element's state: the theme's table, with any
+    /// explicit per-element colour overriding it.
+    pub fn state_style(&self, theme: &super::theme::UiTheme) -> super::theme::UiStateStyle {
+        let mut style = theme.state_style(self.state());
+        if let Some(background) = self.style.background_color {
+            style.background = background;
+        }
+        if let Some(foreground) = self.style.foreground_color {
+            style.foreground = foreground;
+        }
+        if let Some(border) = self.style.border_color {
+            style.border = border;
+        }
+        style
+    }
 
-        let min_x = pos_x - anchor_x * size_w;
-        let max_x = pos_x + (1.0 - anchor_x) * size_w;
-        let min_y = pos_y - anchor_y * size_h;
-        let max_y = pos_y + (1.0 - anchor_y) * size_h;
-
-        x >= min_x && x <= max_x && y >= min_y && y <= max_y
+    /// Fill this element's unset style fields from its container's style.
+    pub fn inherit_style_from(&mut self, parent: &UiElement) {
+        let style = std::mem::take(&mut self.style);
+        self.style = style.inherited_from(&parent.style);
     }
 }
 
@@ -602,6 +745,20 @@ impl UiElementBuilder {
     pub fn with_layout(mut self, layout: UiLayoutMode, spacing: f32) -> Self {
         self.element.layout = layout;
         self.element.layout_spacing = spacing;
+        self
+    }
+
+    /// Arrange the children in a grid `columns` cells wide.
+    pub fn with_grid(mut self, columns: usize, spacing: f32) -> Self {
+        self.element.layout = UiLayoutMode::Grid;
+        self.element.grid_columns = columns.max(1);
+        self.element.layout_spacing = spacing;
+        self
+    }
+
+    /// Clip descendants' drawing and input to this element's rectangle.
+    pub fn with_clip(mut self) -> Self {
+        self.element.clip_children = true;
         self
     }
 
@@ -744,5 +901,93 @@ mod tests {
         let bar = UiElement::nvidia_progress(1, 0.5);
         assert_eq!(bar.style.background_color, Some(c::PROGRESS_BACKGROUND));
         assert_eq!(bar.style.foreground_color, Some(c::PROGRESS_FILL));
+    }
+
+    #[test]
+    fn a_widget_reports_the_state_its_flags_describe() {
+        let mut button = UiElement::button(1, "Play".to_string());
+        assert_eq!(button.state(), super::super::theme::UiState::Normal);
+        button.hovered = true;
+        assert_eq!(button.state(), super::super::theme::UiState::Hover);
+        button.pressed = true;
+        assert_eq!(button.state(), super::super::theme::UiState::Pressed);
+        button.enabled = false;
+        assert_eq!(button.state(), super::super::theme::UiState::Disabled);
+    }
+
+    #[test]
+    fn an_explicit_style_beats_the_theme_state_table() {
+        let theme = super::super::theme::UiTheme::amber();
+        let mut element = UiElement::button(1, "Play".to_string());
+        element.style.background_color = Some([0.1, 0.2, 0.3, 1.0]);
+        element.hovered = true;
+        let style = element.state_style(&theme);
+        assert_eq!(style.background, [0.1, 0.2, 0.3, 1.0]);
+        // The border has no explicit value, so the hover table's answer is used.
+        assert_eq!(style.border, theme.accent_secondary);
+    }
+
+    #[test]
+    fn a_child_inherits_only_the_fields_it_left_unset() {
+        let mut parent = UiElement::panel(1);
+        parent.style.foreground_color = Some([1.0, 0.0, 0.0, 1.0]);
+        parent.style.font_size = 22.0;
+        let mut child = UiElement::text(2, "hi".to_string());
+        child.style.background_color = Some([0.0, 1.0, 0.0, 1.0]);
+        child.inherit_style_from(&parent);
+        assert_eq!(child.style.foreground_color, Some([1.0, 0.0, 0.0, 1.0]));
+        assert_eq!(child.style.font_size, 22.0);
+        assert_eq!(child.style.background_color, Some([0.0, 1.0, 0.0, 1.0]));
+    }
+
+    /// Inheriting twice must not compound the opacity: the old multiplication
+    /// turned two 50% layers into 25% on the first call and 12.5% on the next.
+    #[test]
+    fn opacity_inheritance_is_idempotent() {
+        let parent = UiVisualStyle {
+            opacity: 0.5,
+            ..Default::default()
+        };
+        let child = UiVisualStyle::default();
+        let once = child.inherited_from(&parent);
+        assert_eq!(once.opacity, 0.5, "the parent's opacity was not inherited");
+        let twice = once.clone().inherited_from(&parent);
+        assert_eq!(
+            twice.opacity, once.opacity,
+            "a second inheritance compounded the opacity"
+        );
+
+        // A child that set its own opacity keeps it, like every other field.
+        let own = UiVisualStyle {
+            opacity: 0.8,
+            ..Default::default()
+        };
+        assert_eq!(own.inherited_from(&parent).opacity, 0.8);
+    }
+
+    /// `contains_point` used to apply the anchor but not the pivot, so it
+    /// disagreed with the rectangle drawing and hit testing use.
+    #[test]
+    fn contains_point_follows_the_resolved_layout() {
+        let mut element = UiElement::button(1, "Play".to_string());
+        element.position = (100.0, 100.0);
+        element.size = (10.0, 10.0);
+        element.pivot = (1.0, 1.0);
+        // The resolved rect starts at the position minus the pivot: (90, 90).
+        assert!(element.contains_point(95.0, 95.0));
+        assert!(
+            !element.contains_point(105.0, 105.0),
+            "the point is inside the raw position rect, which the pivot moved away"
+        );
+
+        element.enabled = false;
+        assert!(!element.contains_point(95.0, 95.0));
+    }
+
+    #[test]
+    fn a_modal_is_a_container_that_traps() {
+        let modal = UiElement::modal(7);
+        assert!(modal.is_container());
+        assert_eq!(modal.element_type, UiElementType::Modal);
     }
 }

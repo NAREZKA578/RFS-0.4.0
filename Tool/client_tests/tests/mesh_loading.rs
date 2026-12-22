@@ -424,8 +424,8 @@ fn a_missing_gltf_file_is_an_io_error() {
 
 /// A single quad as four vertices, triangulated into two triangles.
 ///
-/// FBX polygon indices are 1-based and the last corner of a polygon is
-/// negated, so a quad is `1,2,3,-4`.
+/// FBX polygon indices are 0-based and the last corner of a polygon is the
+/// bitwise complement of its index, so a quad is `0,1,2,-4`.
 fn ascii_fbx() -> String {
     "FBXHeaderExtension:  {\n\
      \tFBXVersion: 7400\n\
@@ -433,7 +433,7 @@ fn ascii_fbx() -> String {
      Objects:  {\n\
      \tGeometry: 1000, \"Geometry::\", \"Mesh\" {\n\
      \t\tVertices: *12 { a: 0.0,0.0,0.0, 1.0,0.0,0.0, 1.0,1.0,0.0, 0.0,1.0,0.0 }\n\
-     \t\tPolygonVertexIndex: *4 { a: 1,2,3,-4 }\n\
+     \t\tPolygonVertexIndex: *4 { a: 0,1,2,-4 }\n\
      \t}\n\
      }\n"
     .to_string()
@@ -447,6 +447,13 @@ fn ascii_fbx_yields_the_real_quad() {
     assert_eq!(mesh.vertex_count, 4, "expected the file's 4 vertices");
     assert_eq!(mesh.index_count, 6, "a quad triangulates to 2 triangles");
     assert_ne!(mesh.vertex_count, 24, "must not be the cube");
+    // The actual corners, not only their count: a 1-based decode also gives
+    // six indices, just the wrong ones.
+    assert_eq!(
+        mesh.indices,
+        vec![0, 1, 2, 0, 2, 3],
+        "the fan of the quad 0,1,2,3"
+    );
 
     if let Err(e) = std::fs::remove_file(&path) {
         if e.kind() != std::io::ErrorKind::NotFound {

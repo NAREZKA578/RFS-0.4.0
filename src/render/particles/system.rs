@@ -29,6 +29,12 @@ pub struct ParticleSystem {
     max_particles: u32,
     /// Current particle count
     particle_count: u32,
+    /// The emitter cap from [`ParticleSystemConfig`]: `None` for a system
+    /// built with [`ParticleSystem::new`] (no cap).
+    max_emitters: Option<usize>,
+    /// Whether the GPU-side buffer is part of this system. A CPU-only system
+    /// still simulates emitters, but the particle pass refuses to draw it.
+    gpu_particles: bool,
 }
 
 impl ParticleSystem {
@@ -40,7 +46,35 @@ impl ParticleSystem {
             particle_count_buffer: None,
             max_particles,
             particle_count: 0,
+            max_emitters: None,
+            gpu_particles: true,
         }
+    }
+
+    /// Build a system from the public configuration.
+    ///
+    /// Every knob is honoured: `max_particles` sizes the buffer,
+    /// `max_emitters` caps [`Self::add_emitter`], `gpu_particles` decides
+    /// whether [`Self::initialize`] creates the drawable buffer, and
+    /// `compute_shader` is reported honestly - emission runs on the CPU, there
+    /// is no compute path to enable.
+    pub fn with_config(device: Arc<Device>, config: ParticleSystemConfig) -> Self {
+        if config.compute_shader {
+            crate::warn!(
+                "particles",
+                "compute_shader requested, but particle emission is CPU-side; \
+                 the emitters run on the CPU and the buffer is drawn on the GPU"
+            );
+        }
+        let mut system = Self::new(device, config.max_particles.max(1));
+        system.max_emitters = Some(config.max_emitters.max(1));
+        system.gpu_particles = config.gpu_particles;
+        system
+    }
+
+    /// Whether this system owns the GPU-side particle buffer.
+    pub fn gpu_particles(&self) -> bool {
+        self.gpu_particles
     }
 
     pub fn max_particles(&self) -> u32 {
@@ -58,8 +92,21 @@ impl ParticleSystem {
         self.particle_buffer.as_ref()
     }
 
+    /// The device the system's buffers live on.
+    ///
+    /// The particle pass owns an offscreen target sized by the window, and a
+    /// resize has to rebuild it; the pass has no device of its own, and the
+    /// system is the object that already holds one.
+    pub(crate) fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     /// Initialize the particle system
     pub fn initialize(&mut self) -> crate::rhi::RhiResult<()> {
+        if !self.gpu_particles {
+            // A CPU-only system: the emitters still simulate, nothing draws.
+            return Ok(());
+        }
         // Create particle buffer. Host-visible so per-frame CPU updates avoid
         // staging+blocking submit (#805); the GPU reads this as a storage/vertex
         // buffer each frame.
@@ -91,8 +138,18 @@ impl ParticleSystem {
         Ok(())
     }
 
-    /// Add an emitter
+    /// Add an emitter, up to the configured cap.
     pub fn add_emitter(&mut self, emitter: ParticleEmitter) {
+        if let Some(max) = self.max_emitters {
+            if self.emitters.len() >= max {
+                crate::warn_once!(
+                    "particles",
+                    "emitter cap {max} reached; dropping '{}'",
+                    emitter.config().name
+                );
+                return;
+            }
+        }
         self.emitters.push(emitter);
     }
 

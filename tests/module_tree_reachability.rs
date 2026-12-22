@@ -45,11 +45,7 @@ struct AllowedDead {
 /// Files currently outside the module tree.
 ///
 /// Every entry is real, found by walking `src/`, not imagined.
-const ALLOWED_DEAD: &[AllowedDead] = &[AllowedDead {
-    path: "src/rhi/prelude.rs",
-    reason: "References `crate::rhi::Rhi`, a module that does not exist, so it \
-                 cannot compile even if declared. Delete it rather than connect it.",
-}];
+const ALLOWED_DEAD: &[AllowedDead] = &[];
 
 fn repo_root() -> PathBuf {
     // CARGO_MANIFEST_DIR is the `rfs-client` package root, which is the repo root.

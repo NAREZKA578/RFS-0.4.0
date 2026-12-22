@@ -45,6 +45,16 @@ use rhi::types::{Extent2D, Features};
 use rhi::RhiConfig;
 
 const EXTENT: u32 = 128;
+
+/// One GPU test at a time: the validation error count is process-wide, so
+/// parallel tests in this binary would read each other's errors into their
+/// before/after window.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gpu_guard() -> std::sync::MutexGuard<'static, ()> {
+    GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 const FORWARD_SHADER: &[u8] = include_bytes!("../../../assets/shaders/forward.spv");
 const SHADOW_SHADER: &[u8] = include_bytes!("../../../assets/shaders/shadow.spv");
 const CLUSTER_SHADER: &[u8] = include_bytes!("../../../assets/shaders/cluster.spv");
@@ -314,11 +324,18 @@ fn render_with_light(device: &Arc<rhi::Device>, light: SceneLight) -> f32 {
 
     let validation_before = rhi::validation_error_count();
     graph.execute(device, &mut context, &mut scene);
-    assert_eq!(
-        rhi::validation_error_count(),
-        validation_before,
-        "the validator reported an error while the forward pass drew the scene"
-    );
+    let validation_after = rhi::validation_error_count();
+    // The layer is best-effort (the loader may decline it): without it the
+    // counter cannot move and a zero delta would prove nothing.
+    if rhi::validation_layer_active() {
+        assert_eq!(
+            validation_after - validation_before,
+            0,
+            "the validator reported an error while the forward pass drew the scene"
+        );
+    } else {
+        eprintln!("note: the validation layer is not active; the API-use assertion is skipped");
+    }
 
     device.wait_idle().expect("wait for the frame");
 
@@ -342,6 +359,7 @@ fn the_light() -> SceneLight {
 
 #[test]
 fn the_forward_pass_lights_the_scene_from_the_clustering_buffers() {
+    let _gpu = gpu_guard();
     let device = open_device();
     let lit = render_with_light(&device, the_light());
     assert!(
@@ -365,6 +383,7 @@ fn the_forward_pass_lights_the_scene_from_the_clustering_buffers() {
 /// renders would be the same picture, and the test would say so.
 #[test]
 fn the_picture_follows_the_lights_intensity() {
+    let _gpu = gpu_guard();
     let device = open_device();
 
     let mut dim = the_light();
@@ -385,6 +404,7 @@ fn the_picture_follows_the_lights_intensity() {
 /// the fragment, and the picture must go dark.
 #[test]
 fn the_picture_follows_the_lights_radius() {
+    let _gpu = gpu_guard();
     let device = open_device();
 
     let mut tiny = the_light();

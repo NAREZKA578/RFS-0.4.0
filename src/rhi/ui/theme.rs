@@ -75,6 +75,65 @@ pub mod nvidia_colors {
     pub const PROGRESS_BACKGROUND: [f32; 4] = [0.15, 0.15, 0.15, 1.0];
 }
 
+/// The interaction state a widget is drawn in.
+///
+/// Ordered by precedence: a disabled control is disabled whatever else is true,
+/// a pressed one is pressed even while hovered, and so on. [`UiState::of`]
+/// applies that order once so the renderer and hit testing cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UiState {
+    #[default]
+    Normal,
+    Hover,
+    Pressed,
+    Disabled,
+    Focused,
+    Selected,
+}
+
+impl UiState {
+    /// The state of a widget from its raw flags, most specific first.
+    pub fn of(enabled: bool, pressed: bool, hovered: bool, focused: bool, selected: bool) -> Self {
+        if !enabled {
+            Self::Disabled
+        } else if pressed {
+            Self::Pressed
+        } else if focused {
+            Self::Focused
+        } else if selected {
+            Self::Selected
+        } else if hovered {
+            Self::Hover
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+/// The three colours a widget needs in one state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiStateStyle {
+    pub background: [f32; 4],
+    pub foreground: [f32; 4],
+    pub border: [f32; 4],
+}
+
+/// The amber palette the client's menu system shipped with: warm accent on a
+/// near-black blue-grey. Kept here beside the NVIDIA one so both are selectable
+/// from one place instead of one living in `render::ui` and the other in `rhi`.
+pub mod amber_colors {
+    pub const ACCENT: [f32; 4] = [0.92, 0.60, 0.18, 1.0];
+    pub const ACCENT_DIM: [f32; 4] = [0.92, 0.60, 0.18, 0.45];
+    pub const ACCENT_HOVER: [f32; 4] = [1.0, 0.70, 0.28, 1.0];
+    pub const TEXT: [f32; 4] = [0.96, 0.97, 0.98, 1.0];
+    pub const TEXT_ON_ACCENT: [f32; 4] = [0.055, 0.065, 0.080, 1.0];
+    pub const TEXT_MUTED: [f32; 4] = [0.64, 0.68, 0.73, 1.0];
+    pub const TEXT_DIM: [f32; 4] = [0.40, 0.44, 0.49, 1.0];
+    pub const BACKGROUND: [f32; 4] = [0.018, 0.024, 0.032, 0.96];
+    pub const PANEL: [f32; 4] = [0.052, 0.063, 0.078, 0.96];
+    pub const LINE: [f32; 4] = [0.20, 0.23, 0.27, 0.75];
+}
+
 /// UI Theme
 #[derive(Debug, Clone)]
 pub struct UiTheme {
@@ -219,14 +278,17 @@ impl AnimationEasing {
                 if t < 0.5 {
                     4.0 * t * t * t
                 } else {
-                    (2.0 * t - 2.0).powi(3) + 1.0
+                    // The canonical second half: at t = 0.5 this is 0.5 and
+                    // it is monotone. The old `(2t-2)^3 + 1` jumped back to 0
+                    // in the middle (the /2 was lost).
+                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
                 }
             }
-            AnimationEasing::EaseInSine => {
-                1.0 - (std::f32::consts::PI / 2.0 - t * std::f32::consts::PI / 2.0).cos()
-            }
+            AnimationEasing::EaseInSine => 1.0 - (t * std::f32::consts::PI / 2.0).cos(),
             AnimationEasing::EaseOutSine => (t * std::f32::consts::PI / 2.0).sin(),
-            AnimationEasing::EaseInOutSine => (std::f32::consts::PI * t / 2.0).sin(),
+            // Half a cosine period: symmetric around the midpoint. The old
+            // formula was `sin(pi*t/2)` - EaseOutSine under another name.
+            AnimationEasing::EaseInOutSine => (1.0 - (std::f32::consts::PI * t).cos()) / 2.0,
         }
     }
 }
@@ -344,6 +406,89 @@ impl UiTheme {
     /// Create a new Nvidia GeForce Experience theme
     pub fn nvidia_geforce() -> Self {
         Self::default()
+    }
+
+    /// The client's amber palette, as a theme: the same colours the menu system
+    /// has always drawn with, so switching to it changes nothing on screen.
+    pub fn amber() -> Self {
+        use amber_colors as c;
+        Self {
+            name: "Amber".to_string(),
+            background_primary: [0.018, 0.024, 0.032, 1.0],
+            background_secondary: [0.030, 0.039, 0.050, 1.0],
+            background_tertiary: [0.052, 0.063, 0.078, 1.0],
+            panel_background: c::PANEL,
+            text_primary: c::TEXT,
+            text_secondary: c::TEXT_MUTED,
+            text_disabled: c::TEXT_DIM,
+            accent_primary: c::ACCENT,
+            accent_secondary: c::ACCENT_HOVER,
+            accent_tertiary: c::ACCENT_DIM,
+            border: c::LINE,
+            border_highlight: c::ACCENT,
+            button_normal: [0.080, 0.095, 0.115, 1.0],
+            button_hover: [0.135, 0.160, 0.190, 1.0],
+            button_pressed: [0.20, 0.24, 0.28, 1.0],
+            button_disabled: [0.050, 0.058, 0.068, 0.75],
+            input_background: [0.030, 0.039, 0.050, 0.98],
+            input_border: c::LINE,
+            input_text: c::TEXT,
+            input_placeholder: c::TEXT_DIM,
+            scrollbar_background: [0.030, 0.039, 0.050, 0.86],
+            scrollbar_thumb: [0.20, 0.23, 0.27, 1.0],
+            scrollbar_thumb_hover: c::ACCENT_DIM,
+            progress_background: [0.15, 0.15, 0.15, 1.0],
+            progress_fill: c::ACCENT,
+            checkbox_unchecked: c::LINE,
+            checkbox_checked: c::ACCENT,
+            checkbox_disabled: [0.050, 0.058, 0.068, 0.75],
+            tooltip_background: [0.030, 0.039, 0.050, 0.98],
+            tooltip_text: c::TEXT,
+            tooltip_border: c::LINE,
+            panel_border: c::LINE,
+            panel_title: c::TEXT,
+            ..Self::default()
+        }
+    }
+
+    /// The colours a widget takes in one interaction state.
+    ///
+    /// This is the single state table: a renderer that picks colours per
+    /// element instead of asking here cannot be themed, and two of them will
+    /// disagree about what "pressed" looks like.
+    pub fn state_style(&self, state: UiState) -> UiStateStyle {
+        match state {
+            UiState::Normal => UiStateStyle {
+                background: self.button_normal,
+                foreground: self.text_primary,
+                border: self.border,
+            },
+            UiState::Hover => UiStateStyle {
+                background: self.button_hover,
+                foreground: self.text_primary,
+                border: self.accent_secondary,
+            },
+            UiState::Pressed => UiStateStyle {
+                background: self.button_pressed,
+                foreground: self.text_primary,
+                border: self.accent_primary,
+            },
+            UiState::Disabled => UiStateStyle {
+                background: self.button_disabled,
+                foreground: self.text_disabled,
+                border: self.background_tertiary,
+            },
+            UiState::Focused => UiStateStyle {
+                background: self.button_normal,
+                foreground: self.text_primary,
+                border: self.accent_primary,
+            },
+            UiState::Selected => UiStateStyle {
+                background: self.accent_primary,
+                foreground: self.background_primary,
+                border: self.accent_primary,
+            },
+        }
     }
 
     /// Create a dark theme
@@ -501,6 +646,7 @@ impl ThemeManager {
 
         // Add default themes
         themes.insert("nvidia".to_string(), UiTheme::nvidia_geforce());
+        themes.insert("amber".to_string(), UiTheme::amber());
         themes.insert("dark".to_string(), UiTheme::dark());
         themes.insert("light".to_string(), UiTheme::light());
 
@@ -570,4 +716,89 @@ pub trait NvidiaStyle {
 
     /// Apply Nvidia progress bar style
     fn apply_nvidia_progress_style(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_wins_over_every_other_flag() {
+        assert_eq!(
+            UiState::of(false, true, true, true, true),
+            UiState::Disabled
+        );
+    }
+
+    #[test]
+    fn state_precedence_is_pressed_then_focused_then_selected_then_hover() {
+        assert_eq!(UiState::of(true, true, true, true, true), UiState::Pressed);
+        assert_eq!(UiState::of(true, false, true, true, true), UiState::Focused);
+        assert_eq!(
+            UiState::of(true, false, true, false, true),
+            UiState::Selected
+        );
+        assert_eq!(UiState::of(true, false, true, false, false), UiState::Hover);
+        assert_eq!(
+            UiState::of(true, false, false, false, false),
+            UiState::Normal
+        );
+    }
+
+    #[test]
+    fn every_state_has_a_distinct_enough_style() {
+        let theme = UiTheme::amber();
+        let normal = theme.state_style(UiState::Normal);
+        let hover = theme.state_style(UiState::Hover);
+        let pressed = theme.state_style(UiState::Pressed);
+        let disabled = theme.state_style(UiState::Disabled);
+        assert_ne!(normal.background, hover.background);
+        assert_ne!(hover.background, pressed.background);
+        assert_ne!(normal.background, disabled.background);
+        assert_eq!(theme.state_style(UiState::Focused).border, theme.accent());
+    }
+
+    #[test]
+    fn the_amber_theme_is_the_menu_palette() {
+        let amber = UiTheme::amber();
+        assert_eq!(amber.accent_primary, amber_colors::ACCENT);
+        assert_eq!(amber.text_primary, amber_colors::TEXT);
+        // And it is a different look from the NVIDIA default.
+        assert_ne!(amber.accent_primary, UiTheme::default().accent_primary);
+    }
+
+    #[test]
+    fn the_theme_manager_offers_both_shipped_palettes() {
+        let mut manager = ThemeManager::new();
+        assert!(manager.set_theme("amber").is_some());
+        assert!(manager.set_theme("nvidia").is_some());
+        assert!(manager.set_theme("no-such-theme").is_none());
+    }
+
+    /// The sine easings are three different curves, and each has the shape
+    /// its name promises: ease-in starts slow, ease-out starts fast, and
+    /// ease-in-out is symmetric around the midpoint.
+    #[test]
+    fn the_sine_easings_are_distinct_and_well_shaped() {
+        use AnimationEasing::{EaseInOutSine, EaseInSine, EaseOutSine};
+        let at = |easing: AnimationEasing, t: f32| easing.apply(t);
+
+        // Endpoints are pinned for every easing.
+        for easing in [EaseInSine, EaseOutSine, EaseInOutSine] {
+            assert_eq!(at(easing, 0.0), 0.0, "{easing:?} does not start at 0");
+            assert!(
+                (at(easing, 1.0) - 1.0).abs() < 1e-6,
+                "{easing:?} does not end at 1"
+            );
+        }
+        // Ease-in starts slower than linear, ease-out faster.
+        assert!(at(EaseInSine, 0.25) < 0.25);
+        assert!(at(EaseOutSine, 0.25) > 0.25);
+        // The midpoint of the symmetric one is exactly half.
+        assert!((at(EaseInOutSine, 0.5) - 0.5).abs() < 1e-6);
+        // EaseInOutSine used to be a copy of EaseOutSine.
+        assert_ne!(at(EaseInOutSine, 0.25), at(EaseOutSine, 0.25));
+        // EaseInSine used to be the mirror of EaseOutSine (an inverted curve).
+        assert!(at(EaseInSine, 0.25) < at(EaseOutSine, 0.25));
+    }
 }

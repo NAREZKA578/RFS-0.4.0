@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
 use rfs_client::render::graph::node::RenderPassNode;
+use rfs_client::render::graph::types::ResourceUsage;
 use rfs_client::render::graph::RenderGraph;
 use rfs_client::render::lighting::light_buffer::pack_light;
 use rfs_client::render::meshes::{Mesh, Vertex};
@@ -382,6 +383,35 @@ fn render(device: &Arc<rhi::Device>, water_z: f32) -> Picture {
     graph.add_pass(RenderPassNode::new("shadow", Box::new(shadow)));
     graph.add_pass(RenderPassNode::new("forward", Box::new(forward)));
     graph.add_pass(RenderPassNode::new("water", Box::new(water_pass)));
+    // The production composition: forward writes the opaque colour/depth and
+    // the water loads that same pair, so the water must be ordered after it.
+    // Without these edges the test would only be checking the order the passes
+    // happened to be added in.
+    graph.add_dependency(
+        "water",
+        "forward",
+        "scene_color",
+        ResourceUsage::ColorAttachment,
+    );
+    graph.add_dependency(
+        "water",
+        "forward",
+        "scene_depth",
+        ResourceUsage::DepthStencil,
+    );
+    graph.sort();
+    let order = graph.execution_order();
+    let passes = graph.passes();
+    let position = |name: &str| {
+        order
+            .iter()
+            .position(|&index| passes[index].name.as_str() == name)
+            .unwrap_or_else(|| panic!("pass {name:?} is not in the execution order"))
+    };
+    assert!(
+        position("forward") < position("water"),
+        "the water must run after forward: it depth-tests against what forward wrote"
+    );
     let mut context = RenderContext::headless(device.clone());
     context.resolution = Extent2D::new(EXTENT, EXTENT);
     let mut scene = Scene::new("water depth");

@@ -2,9 +2,15 @@
 name = "rfs-client"
 version = "0.4.0"
 edition = "2021"
+# Minimum supported Rust. Driven by `slice::as_chunks` (stable 1.88) in the
+# wire cipher; raise it when a newer API slips in. CI's stable toolchain is
+# the real gate -- this field only makes an old-toolchain failure legible.
+rust-version = "1.88"
 authors = ["RFS Team"]
 description = "Client-side rendering for RFS naval combat game"
-license = "Proprietary"
+license = "LicenseRef-Proprietary"
+# Never published: the repository is the distribution.
+publish = false
 
 [dependencies]
 # RHI - our own rendering abstraction
@@ -24,7 +30,7 @@ winit = { version = "0.29", default-features = false, features = ["rwh_06"] }
 raw-window-handle = "0.6"
 
 # Image loading (for texture loading)
-image = { version = "0.24", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -53,6 +59,22 @@ rfs_net = { path = "server_src/crates/net" }
 # The feature set is declared once in [workspace.dependencies] below and
 # inherited here.
 tokio = { workspace = true }
+
+# WASAPI output (src/audio/wasapi.rs): the same `windows` crate the RHI's D3D
+# backends already pull, feature-scoped to the audio/COM surface instead of
+# adding a third-party audio wrapper. One OS bindings crate, one version in
+# the lockfile; the alternative (cpal or the `wasapi` wrapper) would add a
+# whole dependency family for a few calls we can own.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
 
 [profile.dev]
 opt-level = 1
@@ -116,7 +138,11 @@ tokio = { version = "1.38", features = ["net", "sync", "time", "rt", "macros"] }
 parking_lot = "0.12"
 tracing = "0.1"
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2"
+# Mirror of server_src's [workspace.dependencies]: rfs_net's handshake keys
+# come from ephemeral X25519 (bug №1057, item 1.2).
+getrandom = "0.2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 # rfs_net's dev-dependency: the manifest must parse for the client build too,
 # even though the consumer never compiles a dependency's dev-deps.
 criterion = "0.5"

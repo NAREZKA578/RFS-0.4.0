@@ -5,6 +5,11 @@ pub use crate::packet::{
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
+/// Half extents of the default hull's collision/interest box, in metres.
+/// Stated once because the server's entity snapshot and the ship's own bounds
+/// must describe the same hull; a second literal is how they drift apart.
+pub const SHIP_HULL_HALF_EXTENTS: Vec3f = Vec3f::new(50.0, 30.0, 150.0);
+
 pub trait SpatialEntity {
     fn entity_id(&self) -> EntityId;
     fn position(&self) -> Vec3f;
@@ -17,6 +22,9 @@ pub struct ShipEntity {
     pub entity_id: EntityId,
     pub ship_class_id: u32,
     pub transform: Transform,
+    /// A12 stage 2: the f64 authority `transform.position` is published from.
+    /// The rest of the server keeps using the f32 view; replication reads this.
+    pub position_exact: crate::world_position::WorldPosition,
     pub velocity: Vec3f,
     pub angular_velocity: Vec3f,
     pub health: f32,
@@ -229,6 +237,10 @@ pub struct ProjectileEntity {
     pub entity_id: EntityId,
     pub projectile_type: ProjectileType,
     pub position: Vec3f,
+    /// A12 stage 2: the f64 authority the f32 `position` is published from.
+    /// Kept beside the view so the replication path can carry millimetres
+    /// without re-deriving them from a rounded f32.
+    pub position_exact: crate::world_position::WorldPosition,
     pub velocity: Vec3f,
     pub spawn_tick: u32,
     pub lifetime: f32,

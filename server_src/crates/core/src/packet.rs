@@ -1,6 +1,7 @@
 use crate::entity::HitMark;
 use crate::math::{Quatf, Transform, Vec3f};
 pub use crate::spatial::EntityId;
+use crate::world_position::WirePosition;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use uuid::Uuid;
@@ -25,7 +26,31 @@ use uuid::Uuid;
 // smallest-three (largest axis as u8, the other three quantized i16), scale
 // present only when it is not ONE. Cross-version agrees are impossible by the
 // same logic as №732 — the two sides would misread each other's transforms.
-pub const PROTOCOL_VERSION: u16 = 6;
+// Bug №1057: the version moves once more — Connect now carries the client's
+// handshake nonce, which both sides fold into the RSW-1 key. An older peer
+// would read the old, shorter Connect and then key every datagram from the
+// bare shared secret, exactly the keystream reuse this field ends.
+// Bug №1057 (item 1.2): the version moves again for the ephemeral X25519
+// public keys in Connect and ConnectChallenge. A peer that does not read them
+// would derive its keys from the nonces alone, so a cross-version pair must
+// not try to talk at all.
+// Bug №1057 (reconnect): ConnectChallenge now echoes the client's Connect
+// nonce. A Challenge is the one PSK-authenticated datagram allowed to re-base
+// the client's replay window after a long session (the server's per-address
+// sequence does not reset), and the echo is what makes a replayed Challenge
+// distinguishable from the answer to this attempt.
+// Bug №1059: the version moves once more — the header's `sequence` is now
+// counted per sequence space (reliable and unreliable separately) instead of
+// one shared counter. The receiver acknowledges only the reliable stream, so
+// a shared counter left permanent holes there; a peer that still numbers both
+// from one counter would look exactly like the bug. The two spaces are not
+// distinguishable on the wire, hence the version door rather than silent
+// mis-acknowledgement.
+// A12 stage 4: the version moves again for the fixed-point projectile
+// positions (`ProjectileState`/`ProjectileStateUpdate` carry `WirePosition`,
+// millimetres as i64, instead of an f32 `Vec3f`). A cross-version pair would
+// decode 12 bytes as a varint triple and read nonsense, so it must not talk.
+pub const PROTOCOL_VERSION: u16 = 13;
 /// Bug №239: the single statement of the per-datagram wire budget. It does
 /// not deliberately enforce itself inside core — core only serializes — but
 /// the net crate re-exports exactly this value as `connection::MAX_PACKET_SIZE`
@@ -59,8 +84,17 @@ pub enum PacketType {
     State = 0x20,
     StateDelta = 0x21,
     StateFull = 0x22,
+    /// NET-12: this carrier is pure framing and carries no session of its own.
+    /// The reassembled message keeps its original type and is put through the
+    /// same session gate again before dispatch — the nested echo is what
+    /// authenticates it, not the outer fragment. Do not add a second auth
+    /// scheme to the carrier; that would re-check the wrong bytes.
     Fragment = 0x23,
     Event = 0x30,
+    /// NET-12: a delivery receipt for `Event` ids. It deliberately carries no
+    /// session and is a no-op on the server (`connection.rs`): a receipt
+    /// reports what a client already saw, it never mutates world state. Do not
+    /// add a session field to "fix" it — there is nothing here to authorize.
     EventAck = 0x31,
     Command = 0x40,
     CommandAck = 0x41,
@@ -99,6 +133,12 @@ pub enum PacketType {
     /// after LayerSync so every earlier positional code stands; an older
     /// reader drops it at the type gate and keeps playing in its old weather.
     Weather = 0x57,
+    /// Reachability probe: "are you there?". Handled before any session
+    /// exists, so the browser can tell a live server from a configured
+    /// address. Appended after Weather: no earlier code moves.
+    ServerPing = 0x58,
+    /// The answer: the ping's nonce echoed. Stateless on both sides.
+    ServerPong = 0x59,
 }
 
 impl PacketType {
@@ -128,9 +168,23 @@ impl PacketType {
             0x55 => Self::ConnectConfirm,
             0x56 => Self::LayerSync,
             0x57 => Self::Weather,
+            0x58 => Self::ServerPing,
+            0x59 => Self::ServerPong,
             _ => return None,
         })
     }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PingPacket {
+    /// Opaque to the server: it is echoed, never interpreted.
+    pub nonce: u64,
+}
+
+/// The answer to [`PingPacket`]: the same nonce, nothing else.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PongPacket {
+    pub nonce: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -309,6 +363,21 @@ pub struct ConnectPacket {
     pub protocol_version: u16,
     pub player_name: String,
     pub build_version: String,
+    /// Bug №1057: the client's per-connect handshake nonce. The Connect itself
+    /// travels under the pre-shared secret (the server cannot know this value
+    /// before it opens the packet), but every later handshake datagram is
+    /// keyed by the handshake root, so two clients that never share a nonce
+    /// never share a keystream. A reconnect generates a fresh one. Appended
+    /// after `build_version`: the earlier fields keep their postcard
+    /// positions.
+    pub client_nonce: u128,
+    /// Bug №1057 (item 1.2): the client's ephemeral X25519 public key for
+    /// this connect attempt. The server answers with its own in
+    /// ConnectChallenge; both derive the connection root from the shared
+    /// secret, so one client can never derive another's keys even though
+    /// every client holds the same PSK. The Connect is MAC-only, so this is
+    /// visible on the wire — it is a public key, and the PSK MAC binds it.
+    pub client_pubkey: [u8; 32],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -333,6 +402,20 @@ pub struct ConnectAcceptPacket {
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub struct ConnectChallengePacket {
     pub nonce: u128,
+    /// Bug №1057 (item 1.2): the server's ephemeral X25519 public key for this
+    /// handshake. It travels under the PSK MAC (the Challenge is MAC-only,
+    /// because the client cannot derive a key from the shared secret before it
+    /// has this value), and the client mixes it with its own secret into the
+    /// connection root. A swapped key changes the root, so the Confirm and
+    /// every later datagram fail to open.
+    pub server_pubkey: [u8; 32],
+    /// Bug №1057 (reconnect): the client nonce this Challenge answers. The
+    /// client generates a fresh one per `connect()`, so a replayed Challenge
+    /// from an earlier attempt cannot match it. That is what lets a
+    /// PSK-authenticated Challenge re-base the replay window after a long
+    /// session, when the server's per-address sequence has moved past the
+    /// window's forward-jump bound.
+    pub client_nonce: u128,
 }
 
 /// Bug №216: the client's answer to ConnectChallenge, the proof of life on
@@ -376,6 +459,10 @@ pub enum DisconnectReason {
     /// port. Added last so the positional coding of every earlier variant
     /// stays where it was (bug №60).
     Banned = 5,
+    /// MATCH-02: the match ended and the server is starting a new one. The
+    /// client is not at fault and may reconnect; the new `match_id` it gets on
+    /// the next accept is what tells it to discard the old applied world.
+    MatchEnded = 6,
 }
 
 #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
@@ -472,7 +559,8 @@ pub struct StatePacket {
 /// with `local_transform: Transform`), so changing it under this struct would
 /// silently break user ship files. The wire gets its own compact shape here.
 ///
-/// Layout (postcard, field order below): position 12 B, rotation as
+/// Layout (postcard, field order below): position as three `i32` millimetres
+/// (zigzag varint), rotation as
 /// smallest-three — the axis byte (largest |component|, 0..=3) plus the other
 /// three quantized — and the scale only when it differs from ONE. The No.746
 /// probe measured ~99-100% of layer-2 records carrying the full transform
@@ -502,7 +590,13 @@ pub struct StatePacket {
 /// bump with a note about who depends on it.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireTransform {
-    pub position: [f32; 3],
+    /// Millimetres, `i32` (A12 stage 4): exact to 1 mm out to ±2147 km.
+    ///
+    /// It used to be three `f32`s, which resolve ~4 mm at 50 km and ~8 m at
+    /// 100 km. postcard encodes `i32` as a zigzag varint, so an ordinary
+    /// position is not longer than the three fixed f32s it replaces, and a
+    /// near-origin one is much shorter.
+    pub position: [i32; 3],
     /// Index of the largest absolute rotation component in `(x, y, z, w)`.
     /// The decoder recovers its value from the unit constraint; the sign
     /// convention fixates it non-negative.
@@ -561,8 +655,12 @@ impl WireTransform {
         } else {
             Some([t.scale.x, t.scale.y, t.scale.z])
         };
+        // Millimetres through f64: the f32 product loses a millimetre before
+        // the cast would. A non-finite or absurd coordinate saturates at the
+        // i32 ends (Rust's cast), which is the honest clamp for a wire field.
+        let mm = |value: f32| (f64::from(value) * 1000.0).round() as i32;
         Self {
-            position: [t.position.x, t.position.y, t.position.z],
+            position: [mm(t.position.x), mm(t.position.y), mm(t.position.z)],
             rot_axis: axis as u8,
             rot_others,
             non_uniform_scale,
@@ -574,8 +672,19 @@ impl WireTransform {
     /// Masking it silently hides bad packets; fall back to IDENTITY instead,
     /// the same way a degenerate quaternion normalizes to IDENTITY.
     pub fn into_transform(self) -> Transform {
+        let position = Vec3f::new(
+            self.position[0] as f32 / 1000.0,
+            self.position[1] as f32 / 1000.0,
+            self.position[2] as f32 / 1000.0,
+        );
+        let scale = match self.non_uniform_scale {
+            Some(s) => Vec3f::new(s[0], s[1], s[2]),
+            None => Vec3f::ONE,
+        };
         if self.rot_axis >= 4 {
-            return Transform::IDENTITY;
+            // Corrupt rotation falls back to IDENTITY, but position and scale
+            // are independent fields and must survive the fallback.
+            return Transform::new(position, Quatf::IDENTITY, scale);
         }
         let axis = (self.rot_axis % 4) as usize;
         let mut sum_sq = 0.0f32;
@@ -593,15 +702,34 @@ impl WireTransform {
             }
         }
         v[axis] = amax;
-        let scale = match self.non_uniform_scale {
-            Some(s) => Vec3f::new(s[0], s[1], s[2]),
-            None => Vec3f::ONE,
-        };
-        Transform::new(
-            Vec3f::new(self.position[0], self.position[1], self.position[2]),
-            Quatf::new(v[0], v[1], v[2], v[3]),
-            scale,
-        )
+        Transform::new(position, Quatf::new(v[0], v[1], v[2], v[3]), scale)
+    }
+
+    /// The position as an f64 world position. The millimetres are exact, so
+    /// this is the one place the client recovers f64 from the wire.
+    pub fn position_world(&self) -> crate::world_position::WorldPosition {
+        crate::world_position::WorldPosition::from_fixed_mm([
+            i64::from(self.position[0]),
+            i64::from(self.position[1]),
+            i64::from(self.position[2]),
+        ])
+    }
+
+    /// Encode `t` with its position taken from the f64 authority instead of
+    /// the f32 view. Rotation and scale still come from `t`.
+    ///
+    /// The wire position is i32 millimetres (the world is 50 km; i32 spans
+    /// +-2147 km), so the authority is narrowed with saturation, never by
+    /// wrapping.
+    pub fn from_exact_position(
+        position: crate::world_position::WorldPosition,
+        t: &Transform,
+    ) -> Self {
+        let mut wire = Self::from_transform(t);
+        let mm = position.to_fixed_mm();
+        let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        wire.position = [clamp(mm[0]), clamp(mm[1]), clamp(mm[2])];
+        wire
     }
 }
 
@@ -746,7 +874,9 @@ pub enum PlayerPosture {
 pub struct ProjectileState {
     pub entity_id: EntityId,
     pub projectile_type: ProjectileType,
-    pub position: Vec3f,
+    /// A12 stage 4: millimetres, not f32. The server owns an f64 authority for
+    /// this position; rounding it to f32 here would lose ~4 mm at 50 km.
+    pub position: WirePosition,
     pub velocity: Vec3f,
     pub spawn_tick: u32,
     pub lifetime: f32,
@@ -792,7 +922,7 @@ pub struct ProjectileStateUpdate {
     pub entity_id: EntityId,
     /// Bug №24: Options preserve "unchanged" — the old non-Option fields
     /// zeroed position/velocity/lifetime on every partial update.
-    pub position: Option<Vec3f>,
+    pub position: Option<WirePosition>,
     pub velocity: Option<Vec3f>,
     pub lifetime: Option<f32>,
 }
@@ -957,6 +1087,10 @@ pub enum MatchState {
     Aborted = 4,
 }
 
+/// NET-12: the client's receipt for one or more `Event` ids. The packet has no
+/// session field and the server does not process it: it is a report of what
+/// already arrived, not a command, so there is no state to gate. Kept in the
+/// protocol so the receipt shape is explicit rather than an unknown type.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EventAckPacket {
     pub event_ids: Vec<u64>,
@@ -1178,23 +1312,27 @@ mod wire_transform_tests {
     use crate::math::{Quatf, Transform, Vec3f};
 
     /// `rot_axis >= 4` is corrupt or forged data — the encoder can only emit
-    /// 0..3. Decoding falls back to IDENTITY instead of masking silently.
+    /// 0..3. Only the rotation falls back to IDENTITY: position and scale are
+    /// independent fields and were being thrown away with it.
     #[test]
-    fn into_transform_with_rot_axis_over_3_returns_identity() {
+    fn into_transform_with_rot_axis_over_3_keeps_position_and_scale() {
         let wire = WireTransform {
-            position: [1.0, 2.0, 3.0],
+            position: [1000, 2000, 3000],
             rot_axis: 7,
             rot_others: [0, 0, 0],
-            non_uniform_scale: None,
+            non_uniform_scale: Some([2.0, 3.0, 4.0]),
         };
-        assert_eq!(wire.into_transform(), Transform::IDENTITY);
+        let t = wire.into_transform();
+        assert_eq!(t.rotation, Quatf::IDENTITY);
+        assert_eq!(t.position, Vec3f::new(1.0, 2.0, 3.0));
+        assert_eq!(t.scale, Vec3f::new(2.0, 3.0, 4.0));
     }
 
     /// `rot_axis` in range decodes normally.
     #[test]
     fn into_transform_with_valid_rot_axis_decodes() {
         let wire = WireTransform {
-            position: [0.0, 0.0, 0.0],
+            position: [0, 0, 0],
             rot_axis: 3,
             rot_others: [0, 0, 0],
             non_uniform_scale: None,
@@ -1218,5 +1356,142 @@ mod wire_transform_tests {
         assert_eq!(back.position, t.position);
         assert_eq!(back.rotation, Quatf::IDENTITY);
         assert_eq!(back.scale, Vec3f::ONE);
+    }
+}
+
+/// Wire framing: the fixed header is the contract every packet and every MTU
+/// argument rests on, and a lenient reader here would accept datagrams the
+/// rest of the stack assumes were already checked.
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn the_fixed_header_round_trips_through_its_wire_form() {
+        let header = PacketHeader::new(
+            PacketType::StateDelta,
+            ChannelType::UnreliableSequenced,
+            7,
+            5,
+            0b1010,
+            1234,
+        );
+        let bytes = header.to_wire();
+        assert_eq!(bytes.len(), HEADER_SIZE);
+        assert_eq!(PacketHeader::decode(&bytes).expect("decodes"), header);
+    }
+
+    #[test]
+    fn a_short_header_is_refused_not_read_past_the_buffer() {
+        let bytes = vec![0u8; HEADER_SIZE - 1];
+        assert!(PacketHeader::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_packet_with_a_lying_payload_size_is_refused() {
+        let header = PacketHeader::new(PacketType::Input, ChannelType::Unreliable, 1, 0, 0, 4);
+        let mut bytes = header.to_wire();
+        bytes.extend_from_slice(&[1, 2, 3]); // declared 4, carried 3
+        assert!(deserialize_packet(&bytes).is_err());
+    }
+
+    #[test]
+    fn a_packet_from_another_version_or_magic_is_refused() {
+        let header = PacketHeader::new(PacketType::Input, ChannelType::Unreliable, 1, 0, 0, 0);
+
+        let mut wrong_magic = header;
+        wrong_magic.magic = 0;
+        assert!(deserialize_packet(&wrong_magic.to_wire()).is_err());
+
+        let mut wrong_version = header;
+        wrong_version.version = PROTOCOL_VERSION.wrapping_add(1);
+        assert!(deserialize_packet(&wrong_version.to_wire()).is_err());
+    }
+
+    /// Deterministic fuzz, no dependency: 32 Ki pseudo-random byte strings
+    /// (every length 0..=512, 64 samples each) must be answered with Ok or
+    /// Err, never a panic. The framer reads attacker-controlled bytes before
+    /// any authentication, so a panic here would be a remote crash.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "32k random inputs take hours under Miri; this is a robustness sweep, not a UB check"
+    )]
+    fn arbitrary_bytes_never_panic_the_framer() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in 0..=512usize {
+            for _ in 0..64 {
+                let bytes: Vec<u8> = (0..len).map(|_| (next() & 0xff) as u8).collect();
+                let _ = deserialize_packet(&bytes);
+                let _ = PacketHeader::decode(&bytes);
+            }
+        }
+    }
+
+    /// The same guarantee where a fuzzer is most likely to find a bug: start
+    /// from a well-formed datagram and corrupt it byte by byte (every bit
+    /// flip, every truncation, and trailing garbage). The header's
+    /// payload-size field is the sharp edge here, and it must stay a refusal
+    /// rather than a slice panic.
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "every bit flip of a valid packet takes hours under Miri; robustness sweep, not a UB check"
+    )]
+    fn corrupted_valid_packets_never_panic_the_framer() {
+        let header = PacketHeader::new(PacketType::Input, ChannelType::Unreliable, 3, 1, 0, 0);
+        let valid = serialize_packet(&42u32, header).expect("a u32 payload encodes");
+
+        for cut in 0..=valid.len() {
+            let _ = deserialize_packet(&valid[..cut]);
+        }
+        for index in 0..valid.len() {
+            for bit in 0..8 {
+                let mut mutated = valid.clone();
+                mutated[index] ^= 1 << bit;
+                let _ = deserialize_packet(&mutated);
+            }
+        }
+        let mut extended = valid;
+        extended.extend_from_slice(&[0xff; 8]);
+        let _ = deserialize_packet(&extended);
+    }
+
+    /// A12 stage 4: the projectile position survives the REAL payload codec
+    /// (postcard) in millimetres. The f32 view is the control: at 50 km it
+    /// cannot tell the exact point from its rounded neighbour.
+    #[test]
+    fn a_projectile_position_keeps_its_millimetres_through_the_payload_codec() {
+        use crate::world_position::WorldPosition;
+
+        let exact = WorldPosition::new(50_000.001, -12_345.678, 42.5);
+        let state = ProjectileState {
+            entity_id: EntityId::new(7),
+            projectile_type: ProjectileType::Cannonball,
+            position: WirePosition::from_world(exact),
+            velocity: Vec3f::ZERO,
+            spawn_tick: 0,
+            lifetime: 1.0,
+            owner: EntityId::new(1),
+            damage: 1.0,
+            penetration: 0.0,
+        };
+        let bytes = Serializable::serialize(&state).expect("the state encodes");
+        let decoded =
+            <ProjectileState as Serializable>::deserialize(&bytes).expect("the state decodes");
+        assert_eq!(decoded.position.mm, [50_000_001, -12_345_678, 42_500]);
+        assert!((decoded.position.to_world().x - exact.x).abs() < 1e-9);
+
+        assert_eq!(
+            exact.to_vec3().x,
+            50_000.0,
+            "the control: f32 collapses the millimetre at 50 km"
+        );
     }
 }

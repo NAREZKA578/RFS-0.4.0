@@ -2,11 +2,13 @@
 // monitor (memory/CPU/uptime), read their output, and connect to their
 // control port to forward commands and data to the panel.
 //
-// See `.DOC/new/server-interface-plan.md`, section 8 (Надзиратель).
+// See `.DOC/На будущие планы/TODO.md` (the old server-interface-plan.md was
+// merged there), section 8 (Надзиратель).
 package supervisor
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,27 +21,27 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Profile is a saved server configuration the supervisor can launch.
 type Profile struct {
-	Name         string    `json:"name"`
-	BinPath      string    `json:"bin_path"`
-	Config       string    `json:"config,omitempty"`
-	Args         []string  `json:"args,omitempty"`
-	WorkDir      string    `json:"work_dir,omitempty"`
-	ControlPort  uint16    `json:"control_port,omitempty"`
-	TokenFile    string    `json:"token_file,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+	Name        string    `json:"name"`
+	BinPath     string    `json:"bin_path"`
+	Config      string    `json:"config,omitempty"`
+	Args        []string  `json:"args,omitempty"`
+	WorkDir     string    `json:"work_dir,omitempty"`
+	ControlPort uint16    `json:"control_port,omitempty"`
+	TokenFile   string    `json:"token_file,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
 
 	// Auto-restart: if the server process exits unexpectedly, the supervisor
 	// will restart it automatically. Disabled by default.
-	AutoRestart        bool      `json:"auto_restart,omitempty"`
-	MaxRestarts        int       `json:"max_restarts,omitempty"`     // 0 = unlimited
-	RestartDelay   time.Duration `json:"restart_delay,omitempty"`  // delay between restart attempts
-	RestartCount   int       `json:"restart_count,omitempty"`    // how many times restarted this session
+	AutoRestart  bool          `json:"auto_restart,omitempty"`
+	MaxRestarts  int           `json:"max_restarts,omitempty"`  // 0 = unlimited
+	RestartDelay time.Duration `json:"restart_delay,omitempty"` // delay between restart attempts
 
 	// Health-check: periodically poll the control port `status` command.
 	// If it fails for HealthCheckFailures times in a row, the instance is
@@ -59,19 +61,20 @@ type Profile struct {
 // The Profile copy is written once at registration and never mutated
 // afterwards, so it can be read without the instance lock.
 type Instance struct {
-	Profile Profile
-	Cmd     *exec.Cmd
-	Proc    *os.Process
-	PID     int
+	Profile   Profile
+	Cmd       *exec.Cmd
+	Proc      *os.Process
+	PID       int
 	StartTime time.Time
 	State     InstanceState
 	mu        sync.RWMutex
-	wg        sync.WaitGroup
 
-	// Output fan-out. The pumps are the only readers of the pipes; watchers
+	// Output fan-out. The pumps are exec's stdout/stderr writers; watchers
 	// (Watch) receive copies of every line they deliver, because two readers
 	// on one pipe would race for bytes (Bug №768).
 	watchers []*instanceWatcher
+	outPump  *instancePump
+	errPump  *instancePump
 
 	// Lifecycle: waitDone closes when the single cmd.Wait() returned (its
 	// error is then in waitErr); exit closes when the exit path finished.
@@ -143,10 +146,23 @@ type Supervisor struct {
 	mu        sync.RWMutex
 	instances map[string]*Instance
 	pending   map[string]*pendingRestart // auto-restarts waiting out their delay
+	// stopIntents records an explicit Stop/Kill for a profile until an
+	// explicit Start supersedes it. The instance-level stopRequested flag
+	// cannot carry this: the monitor reads it once, and a stop that lands
+	// between the instance's removal and the pending insert would be lost,
+	// resurrecting the server. The exit path and the restart scheduler check
+	// this under mu before claiming a pending restart.
+	stopIntents map[string]bool
 	// restartTotals counts every auto-restart a profile went through this
 	// session. It survives instance changes (the limit must not reset with
 	// each new process) and Status reports it as the restart count.
 	restartTotals map[string]int
+
+	// outMu serializes writes from the stdout/stderr pumps, the monitor and
+	// the health/restart messages of every instance into the shared output.
+	// SetOutput accepts an arbitrary io.Writer, which need not be
+	// goroutine-safe.
+	outMu sync.Mutex
 
 	done      chan struct{} // closed by Close; stopped by the first Close call
 	closeOnce sync.Once
@@ -168,6 +184,7 @@ func New(binPath, profileDir string, verbose bool) (*Supervisor, error) {
 		errOut:        os.Stderr,
 		instances:     make(map[string]*Instance),
 		pending:       make(map[string]*pendingRestart),
+		stopIntents:   make(map[string]bool),
 		restartTotals: make(map[string]int),
 		done:          make(chan struct{}),
 	}, nil
@@ -175,6 +192,8 @@ func New(binPath, profileDir string, verbose bool) (*Supervisor, error) {
 
 // SetOutput redirects the output of server processes started from now on.
 // The interactive dashboard uses it to show server logs in its log pane.
+// The writer may be called from several goroutines at once; the supervisor
+// serializes those writes itself, so it need not be goroutine-safe.
 func (s *Supervisor) SetOutput(out io.Writer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -192,6 +211,7 @@ func (s *Supervisor) SetOutput(out io.Writer) {
 // shutdown.
 func (s *Supervisor) Close() error {
 	s.closeOnce.Do(func() { close(s.done) })
+	s.markStopIntentAll()
 	s.cancelPendingRestarts()
 
 	s.mu.RLock()
@@ -213,6 +233,83 @@ func (s *Supervisor) Close() error {
 	return firstErr
 }
 
+// startLivenessGrace is how long Start waits for an immediate process exit
+// before declaring the launch successful. Tests may lengthen it to make the
+// failure path deterministic; a variable, not a constant, for that reason.
+var startLivenessGrace = 50 * time.Millisecond
+
+// checkControlPortFree refuses a profile whose control port is already taken.
+//
+// The bind it attempts is released at once: this is a probe, not a
+// reservation, so the server's own bind still decides. But a conflict is
+// named here, with the port, instead of surfacing as an opaque immediate exit
+// after the process was already announced as started.
+func checkControlPortFree(port uint16) error {
+	if port == 0 {
+		return nil
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return fmt.Errorf("control port %d is already in use: %w", port, err)
+	}
+	_ = ln.Close()
+	return nil
+}
+
+// staleBinaryWarning names the trap of launching a binary older than the
+// sources it was built from: the running server then lacks behaviour the code
+// already has, and the difference looks like a protocol bug. (The Ping probe,
+// 2026-12-21, looked broken until the day-old server.exe was rebuilt.)
+//
+// Heuristic on purpose: the newest *.rs or Cargo.toml under workDir against
+// the binary's mtime. No git, no build-system knowledge; a rebuild clears it.
+func staleBinaryWarning(binPath, workDir string) string {
+	if workDir == "" {
+		return ""
+	}
+	bin, err := os.Stat(binPath)
+	if err != nil {
+		return ""
+	}
+	newest := time.Time{}
+	newestPath := ""
+	_ = filepath.WalkDir(workDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case "target", ".git", "node_modules", "UPl", "Model":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".rs") && name != "Cargo.toml" {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if info.ModTime().After(newest) {
+			newest = info.ModTime()
+			newestPath = path
+		}
+		return nil
+	})
+	if newest.IsZero() || !newest.After(bin.ModTime()) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"server binary %s (built %s) is older than %s (%s); rebuild before trusting a failure it cannot explain",
+		binPath,
+		bin.ModTime().Format(time.RFC3339),
+		newestPath,
+		newest.Format(time.RFC3339),
+	)
+}
+
 // Start launches a server profile using the given profile.
 //
 // If an auto-restart for this profile is still sleeping in its delay
@@ -224,12 +321,40 @@ func (s *Supervisor) Start(name string, p *Profile) error {
 	}
 	s.cancelPendingRestart(name)
 
+	// The start lock is the cross-process ownership gate, shared with
+	// StartDetached. Without it a detached server and a managed one could
+	// both claim the profile: the managed start overwrote the detached PID
+	// record, and when the managed instance exited its monitor deleted the
+	// file the detached server still needed.
+	lock, err := s.acquireStartLockWait(name, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// Close has the last word: a taken auto-restart may reach Start after
+	// the supervisor was closed. Refusing here (under the same lock Close
+	// takes for its instance snapshot) guarantees no server is registered
+	// after Close finished shutting things down.
+	select {
+	case <-s.done:
+		return fmt.Errorf("supervisor is closed")
+	default:
+	}
 
 	if _, exists := s.instances[name]; exists {
 		return fmt.Errorf("profile %q is already running", name)
 	}
+	// The PID file is the shared ownership record: it covers a detached
+	// server started by a previous CLI run (or another supervisor process).
+	// Starting over it would create a second server for one profile.
+	if info, err := s.ReadPID(name); err == nil {
+		return fmt.Errorf("profile %q is already running (pid %d)", name, info.PID)
+	}
+	s.removeStalePIDLocked(name)
 
 	binPath := p.BinPath
 	if binPath == "" {
@@ -237,6 +362,13 @@ func (s *Supervisor) Start(name string, p *Profile) error {
 	}
 	if binPath == "" {
 		return fmt.Errorf("no server binary specified for profile %q", name)
+	}
+
+	// A taken control port lets the server die on bind, and the operator
+	// sees a generic immediate-exit error instead of the reason (the
+	// acceptance profile, 2026-12-21: an orphan server held 7778).
+	if err := checkControlPortFree(p.ControlPort); err != nil {
+		return err
 	}
 
 	args := append([]string{}, p.Args...)
@@ -251,45 +383,64 @@ func (s *Supervisor) Start(name string, p *Profile) error {
 		cmd.Dir = s.profileDir
 	}
 	if len(p.Env) > 0 {
-		cmd.Env = append(os.Environ(), envMapToSlice(p.Env)...)
+		cmd.Env = mergeEnv(os.Environ(), p.Env)
 	}
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return fmt.Errorf("creating stdout pipe: %w", err)
+	// Output goes through line pumps that are exec's own writers: exec then
+	// owns the pipes, so cmd.Wait does not close them before the output was
+	// drained. With StdoutPipe, Wait-before-pumps could discard lines that
+	// were still buffered in the pipe. WaitDelay still bounds the wait when a
+	// grandchild inherits the pipe and keeps it open: a dead server must be
+	// reaped anyway (Bug №765).
+	//
+	// Every writer below shares outMu: the pumps, the monitor and the
+	// health/restart messages all write into the same (arbitrary) output.
+	out := &lockedWriter{mu: &s.outMu, w: s.out}
+	errOut := &lockedWriter{mu: &s.outMu, w: s.errOut}
+	if warning := staleBinaryWarning(binPath, cmd.Dir); warning != "" {
+		fmt.Fprintf(out, "[supervisor] WARNING: %s\n", warning)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return fmt.Errorf("creating stderr pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting server process: %w", err)
-	}
-
 	inst := &Instance{
 		Profile:     *p,
 		Cmd:         cmd,
-		Proc:        cmd.Process,
-		PID:         cmd.Process.Pid,
-		StartTime:   time.Now(),
 		State:       StateRunning,
 		stopTimeout: 30 * time.Second,
 		waitDone:    make(chan struct{}),
 		exit:        make(chan struct{}),
 	}
+	inst.outPump = &instancePump{inst: inst, dst: out, prefix: "[stdout] "}
+	inst.errPump = &instancePump{inst: inst, dst: errOut, prefix: "[stderr] "}
+	cmd.Stdout = inst.outPump
+	cmd.Stderr = inst.errPump
+	cmd.WaitDelay = outputWaitDelay
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("starting server process: %w", err)
+	}
+	// A start that actually launched is the newer intent than a Stop and
+	// supersedes the recorded stop intent. It happens under s.mu before the
+	// instance is registered: a concurrent Stop is ordered either before it
+	// (the start wins) or after it (Stop blocks on s.mu, then sees the new
+	// instance and stops it). A start that was refused (already running, no
+	// binary, port busy) keeps the intent: it changed nothing, and dropping
+	// the stop there could let the exit path resurrect a stopping server.
+	delete(s.stopIntents, name)
+	inst.Proc = cmd.Process
+	inst.PID = cmd.Process.Pid
+	inst.StartTime = time.Now()
 	s.instances[name] = inst
-	s.writePID(name, PIDInfo{
+	if err := s.writePID(name, PIDInfo{
 		PID:       inst.PID,
 		LogFile:   s.LogFile(name),
 		StartedAt: inst.StartTime,
-	})
-
-	out := s.out
-	errOut := s.errOut
-	inst.wg.Add(2)
-	go inst.pump(stdout, out, "[stdout] ")
-	go inst.pump(stderr, errOut, "[stderr] ")
+	}); err != nil {
+		// The process is alive but untrackable: clean it up instead of
+		// reporting a started server whose PID nobody recorded.
+		delete(s.instances, name)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return fmt.Errorf("writing PID file for %q: %w", name, err)
+	}
 
 	// The monitor goroutine owns cmd.Wait — exactly one goroutine may call
 	// it, and Stop/Kill observe the result through waitDone instead. The
@@ -297,16 +448,107 @@ func (s *Supervisor) Start(name string, p *Profile) error {
 	// so a dead server whose pipe was still held (say, by a grandchild
 	// that inherited the handle) stayed "running" forever (Bug №765).
 	profile := *p
+	// onUnhealthy is read under inst.mu by noteHealthFailure, so it is
+	// written under the same lock. The unlocked write was a latent data race
+	// on the field's documented guard: today every external reader reaches
+	// the instance through Start's s.mu critical section, but the health
+	// watcher, the monitor and any future caller must be able to rely on the
+	// inst.mu discipline alone (Bug №378).
+	inst.mu.Lock()
 	inst.onUnhealthy = func(fails int) {
 		s.restartUnhealthy(name, profile, inst, out, fails)
 	}
+	inst.mu.Unlock()
 	go inst.monitor(s, name, profile, out)
 	go inst.healthWatch(profile)
 
 	if s.verbose {
 		fmt.Fprintf(out, "[supervisor] started profile %q (pid %d)\n", name, inst.PID)
 	}
+
+	// cmd.Start only proves the process was created. If it died at once with
+	// an error, report that instead of a success the caller never had. A
+	// clean immediate exit is legitimate (short-lived helpers, tests) and
+	// stays a success; the monitor owns the exit path either way.
+	select {
+	case <-inst.waitDone:
+		if err := immediateExitError(inst, name); err != nil {
+			return err
+		}
+	case <-time.After(startLivenessGrace):
+		// The wait above can time out while the process is already gone:
+		// cmd.Wait also waits for the output pipes, and a grandchild that
+		// inherited them keeps them open (WaitDelay only bounds that). The
+		// process liveness is the fact available now; the exit status may
+		// follow later. Reporting "started" here would be the lie the old
+		// exit path told for a whole session (Bug №765).
+		if inst.Proc != nil && !processAlive(inst.PID) {
+			select {
+			case <-inst.waitDone:
+			case <-time.After(startLivenessGrace):
+				return fmt.Errorf(
+					"server for profile %q exited immediately (pid %d is gone, exit status not yet available)",
+					name, inst.PID,
+				)
+			}
+			if err := immediateExitError(inst, name); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+// immediateExitError turns a process exit observed during Start into the error
+// the caller should see, or nil for a legitimate clean exit.
+func immediateExitError(inst *Instance, name string) error {
+	inst.mu.RLock()
+	waitErr := inst.waitErr
+	inst.mu.RUnlock()
+	if waitErr != nil {
+		return fmt.Errorf("server for profile %q exited immediately: %w", name, waitErr)
+	}
+	return nil
+}
+
+// ErrNotRunning marks Stop/Kill calls for a profile that has neither a
+// managed instance nor an auto-restart waiting to launch one. Callers with a
+// detached-server fallback use errors.Is to tell that apart from a real
+// failure.
+var ErrNotRunning = errors.New("not running")
+
+// requestStop records the operator's stop intent for a profile under s.mu.
+// The intent outlives the instance on purpose: Stop may run exactly in the
+// window where the monitor has already removed the instance but has not yet
+// inserted the pending restart, and that restart must still see the stop.
+// An explicit Start clears it (a newer intent).
+func (s *Supervisor) requestStop(name string) {
+	s.mu.Lock()
+	s.stopIntents[name] = true
+	s.mu.Unlock()
+}
+
+// markStopIntentAll records a stop intent for every profile that has a live
+// instance or a sleeping restart. StopAll, KillAll and Close call it before
+// cancelling, so a restart inserted concurrently is suppressed too.
+func (s *Supervisor) markStopIntentAll() {
+	s.mu.Lock()
+	for name := range s.instances {
+		s.stopIntents[name] = true
+	}
+	for name := range s.pending {
+		s.stopIntents[name] = true
+	}
+	s.mu.Unlock()
+}
+
+// stopIntentSet reports whether an explicit stop is on record for a profile.
+// Callers that need the answer together with other supervisor state read
+// s.stopIntents directly under s.mu.
+func (s *Supervisor) stopIntentSet(name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stopIntents[name]
 }
 
 // Stop gracefully stops a profile by sending the control `stop` command
@@ -315,6 +557,7 @@ func (s *Supervisor) Start(name string, p *Profile) error {
 // server is not running, and a stop must mean it does not come back
 // (Bug №774).
 func (s *Supervisor) Stop(name string) error {
+	s.requestStop(name)
 	s.mu.RLock()
 	inst, ok := s.instances[name]
 	pend := s.pending[name]
@@ -325,12 +568,13 @@ func (s *Supervisor) Stop(name string) error {
 	if pend != nil {
 		return s.handlePendingRestart(name, pend, func(i *Instance) error { return i.Stop() })
 	}
-	return fmt.Errorf("profile %q is not running", name)
+	return fmt.Errorf("profile %q is %w", name, ErrNotRunning)
 }
 
 // StopAll gracefully stops all running instances and cancels pending
 // auto-restarts.
 func (s *Supervisor) StopAll() error {
+	s.markStopIntentAll()
 	s.cancelPendingRestarts()
 	s.mu.RLock()
 	instances := make([]*Instance, 0, len(s.instances))
@@ -354,6 +598,7 @@ func (s *Supervisor) StopAll() error {
 // Kill immediately kills a profile's process. A scheduled auto-restart is
 // cancelled the same way Stop cancels it.
 func (s *Supervisor) Kill(name string) error {
+	s.requestStop(name)
 	s.mu.RLock()
 	inst, ok := s.instances[name]
 	pend := s.pending[name]
@@ -364,12 +609,13 @@ func (s *Supervisor) Kill(name string) error {
 	if pend != nil {
 		return s.handlePendingRestart(name, pend, func(i *Instance) error { return i.Kill() })
 	}
-	return fmt.Errorf("profile %q is not running", name)
+	return fmt.Errorf("profile %q is %w", name, ErrNotRunning)
 }
 
 // KillAll immediately kills all running instances and cancels pending
 // auto-restarts.
 func (s *Supervisor) KillAll() error {
+	s.markStopIntentAll()
 	s.cancelPendingRestarts()
 	s.mu.RLock()
 	instances := make([]*Instance, 0, len(s.instances))
@@ -429,6 +675,7 @@ func (s *Supervisor) Status(name string) (StatusInfo, error) {
 	startTime := inst.StartTime
 	controlPort := inst.Profile.ControlPort
 	tokenFile := inst.Profile.TokenFile
+	healthInterval := inst.Profile.HealthCheckInterval
 	healthFails := inst.healthFails
 	healthLastOK := inst.healthLastOK
 	inst.mu.RUnlock()
@@ -447,7 +694,9 @@ func (s *Supervisor) Status(name string) (StatusInfo, error) {
 		Uptime:       time.Since(startTime),
 		RestartCount: restartCount,
 		HealthFails:  healthFails,
-		HealthOK:     healthLastOK.IsZero() || time.Since(healthLastOK) < 30*time.Second,
+		// Unknown is not healthy: before the first successful check the
+		// answer is false, not a hopeful true.
+		HealthOK: healthOK(healthLastOK, healthInterval),
 	}
 
 	// Memory and CPU via OS-specific reading.
@@ -461,9 +710,30 @@ func (s *Supervisor) Status(name string) (StatusInfo, error) {
 		if data, err := inst.healthQuery(controlPort, tokenFile); err == nil {
 			applyStatusData(&info, data)
 		}
+		// healthQuery just updated the counters; report the post-query
+		// values, not the snapshot taken before the check.
+		inst.mu.RLock()
+		info.HealthFails = inst.healthFails
+		info.HealthOK = healthOK(inst.healthLastOK, inst.Profile.HealthCheckInterval)
+		inst.mu.RUnlock()
 	}
 
 	return info, nil
+}
+
+// healthOK reports whether the last successful health check is recent enough
+// to call the server healthy. The freshness window follows the configured
+// check interval (three missed checks), so a 200 ms interval does not keep
+// claiming "healthy" for 30 seconds. A zero timestamp means "never checked"
+// and is not healthy.
+func healthOK(lastOK time.Time, interval time.Duration) bool {
+	if lastOK.IsZero() {
+		return false
+	}
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	return time.Since(lastOK) < 3*interval
 }
 
 // applyStatusData copies the control port's status answer into info.
@@ -599,9 +869,14 @@ func (s *Supervisor) ExecAll(command string, cmdArgs []string) map[string]error 
 		if _, ok := instances[name]; ok {
 			continue
 		}
-		if _, err := s.ExecCommand(name, command, cmdArgs); err == nil {
-			results[name] = nil
+		// Only profiles that are actually running are targeted: a stored
+		// but stopped profile is not a failure. A running detached profile
+		// whose command fails must surface that error, though (the old code
+		// silently dropped it by recording only successes).
+		if _, err := s.ReadPID(name); err != nil {
+			continue
 		}
+		_, results[name] = s.ExecCommand(name, command, cmdArgs)
 	}
 	return results
 }
@@ -627,6 +902,16 @@ func (s *Supervisor) Restart(name string, p *Profile) error {
 	_, running := s.instances[name]
 	s.mu.RUnlock()
 	if !running {
+		// A detached server is the other owner of the profile: stop it
+		// through its control port before starting a managed instance,
+		// otherwise the new start would leave its PID record orphaned.
+		if _, err := s.ReadPID(name); err == nil {
+			if err := s.StopDetached(p, 30*time.Second); err != nil {
+				return err
+			}
+		} else {
+			s.RemoveStalePID(name)
+		}
 		return s.Start(name, p)
 	}
 	if err := s.Stop(name); err != nil {
@@ -654,11 +939,18 @@ func (s *Supervisor) Restart(name string, p *Profile) error {
 }
 
 // instanceWatcher is one Watch consumer: a buffered line channel plus a
-// done channel the watcher closes when it stops reading (writer failure),
-// so a stalled consumer cannot block the pumps forever.
+// done channel that is closed when the watcher stops reading (writer failure
+// or a consumer that fell too far behind), so a stalled consumer cannot block
+// the pumps forever.
 type instanceWatcher struct {
 	ch   chan string
 	done chan struct{}
+	once sync.Once
+}
+
+// stop closes done exactly once. Both Watch and deliver may call it.
+func (w *instanceWatcher) stop() {
+	w.once.Do(func() { close(w.done) })
 }
 
 // pendingRestart is an auto-restart waiting out its delay. It can be
@@ -668,7 +960,10 @@ type pendingRestart struct {
 	cancel chan struct{}
 	done   chan struct{}
 	once   sync.Once
-	taken  bool // set under the supervisor lock when the restart is launching
+	// taken is set when the restart has left the delay window and is
+	// launching. It is atomic because it is read both under the supervisor
+	// lock and from Stop/Start helpers that must not hold it while waiting.
+	taken atomic.Bool
 }
 
 // Cancel aborts the delayed wait. After the wait already fired it has no
@@ -677,30 +972,63 @@ func (p *pendingRestart) Cancel() {
 	p.once.Do(func() { close(p.cancel) })
 }
 
-// pump copies lines from src to dst with a prefix, until src is closed.
-//
-// bufio.Scanner is deliberately not used: its 64 KiB token cap silently
-// killed the pump on a long server line, which made the supervisor declare
-// the process exited while it was still running and auto-restart into a
-// duplicate (Bug №769). ReadString handles a line of any length.
-func (inst *Instance) pump(src io.Reader, dst io.Writer, prefix string) {
-	defer inst.wg.Done()
-	reader := bufio.NewReaderSize(src, 64*1024)
+// lockedWriter serializes writes from several goroutines to one underlying
+// writer. SetOutput accepts any io.Writer, so the supervisor cannot assume
+// the writer itself is goroutine-safe.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// outputWaitDelay bounds how long cmd.Wait keeps waiting for the output pipe
+// after the process exited. It only matters when something else inherited the
+// pipe and keeps it open (a grandchild): the normal case drains completely
+// well before it, and 2 s stays far below the reap deadlines callers use.
+const outputWaitDelay = 2 * time.Second
+
+// instancePump turns one process stream into complete lines and fans them
+// out. It is handed to exec.Cmd as Stdout/Stderr: exec's copier owns the pipe,
+// so cmd.Wait waits for the output before closing it (the documented contract
+// for non-*os.File writers), and WaitDelay bounds that wait for a pipe held by
+// an inherited handle (Bug №765).
+type instancePump struct {
+	inst    *Instance
+	dst     io.Writer
+	prefix  string
+	partial []byte
+}
+
+// Write buffers the chunk and delivers every complete line. It never fails:
+// a writer error would make exec report the server's exit as an I/O error.
+func (p *instancePump) Write(b []byte) (int, error) {
+	p.partial = append(p.partial, b...)
 	for {
-		line, err := reader.ReadString('\n')
-		if len(line) > 0 {
-			if !strings.HasSuffix(line, "\n") {
-				line += "\n"
-			}
-			inst.deliver(dst, prefix+line)
+		i := bytes.IndexByte(p.partial, '\n')
+		if i < 0 {
+			break
 		}
-		if err != nil {
-			if err != io.EOF {
-				fmt.Fprintf(dst, "[supervisor] output read error: %v\n", err)
-			}
-			return
-		}
+		line := string(p.partial[:i+1])
+		p.partial = p.partial[i+1:]
+		p.inst.deliver(p.dst, p.prefix+line)
 	}
+	return len(b), nil
+}
+
+// flush delivers a trailing line that ended without a newline. It runs after
+// cmd.Wait returned, so no more writes can arrive.
+func (p *instancePump) flush() {
+	if len(p.partial) == 0 {
+		return
+	}
+	line := string(p.partial) + "\n"
+	p.partial = nil
+	p.inst.deliver(p.dst, p.prefix+line)
 }
 
 // deliver writes one output line to the instance's main output and to every
@@ -715,6 +1043,12 @@ func (inst *Instance) deliver(dst io.Writer, line string) {
 		select {
 		case w.ch <- line:
 		case <-w.done:
+		default:
+			// The consumer stopped reading (its buffer is full and it is
+			// not draining). Drop this watcher instead of blocking the
+			// pump: a stuck Watch writer must never stall the server's
+			// output pipeline.
+			w.stop()
 		}
 	}
 }
@@ -835,14 +1169,29 @@ func (inst *Instance) Exec(command string, cmdArgs []string) error {
 // Watch streams a copy of the instance's combined output to w until the
 // process exits. The pumps stay the only readers of the pipes — two readers
 // on one pipe would race for bytes (Bug №768) — so Watch subscribes to the
-// same lines they deliver.
+// same lines they deliver. A consumer that stops draining is dropped by the
+// pumps; this loop notices through done and reports the loss instead of
+// hanging forever in a write.
 func (inst *Instance) Watch(w io.Writer) error {
 	wch := &instanceWatcher{ch: make(chan string, 256), done: make(chan struct{})}
 	inst.mu.Lock()
+	// The monitor clears the watcher list and closes the channels when the
+	// instance exits. Registering after that would wait on a channel nobody
+	// closes any more, so a finished instance is refused.
+	exited := inst.State == StateStopped
+	select {
+	case <-inst.waitDone:
+		exited = true
+	default:
+	}
+	if exited {
+		inst.mu.Unlock()
+		return fmt.Errorf("instance has already exited")
+	}
 	inst.watchers = append(inst.watchers, wch)
 	inst.mu.Unlock()
 	defer func() {
-		close(wch.done)
+		wch.stop()
 		inst.mu.Lock()
 		for i, x := range inst.watchers {
 			if x == wch {
@@ -852,29 +1201,42 @@ func (inst *Instance) Watch(w io.Writer) error {
 		}
 		inst.mu.Unlock()
 	}()
-	for line := range wch.ch {
-		if _, err := io.WriteString(w, line); err != nil {
-			return err
+	for {
+		select {
+		case line, ok := <-wch.ch:
+			if !ok {
+				return nil
+			}
+			if _, err := io.WriteString(w, line); err != nil {
+				return err
+			}
+		case <-wch.done:
+			return errWatcherStalled
 		}
 	}
-	return nil
 }
 
-// monitor owns cmd.Wait — exactly one goroutine may call it — waits for the
-// pumps to drain, and then runs the exit path: final state, supervisor
-// bookkeeping, and the auto-restart decision. The old exit path skipped
-// cmd.Wait entirely and only watched the pipes for EOF, so a dead server
-// whose pipe was still held by an inherited handle was never reaped
-// (Bug №765).
+// errWatcherStalled reports that a Watch consumer fell behind and the pumps
+// dropped it rather than blocking the server's output.
+var errWatcherStalled = errors.New("watch consumer is too slow; output was dropped")
+
+// monitor owns cmd.Wait — exactly one goroutine may call it — and then runs
+// the exit path: final state, supervisor bookkeeping, and the auto-restart
+// decision. cmd.Wait returns only after exec's output copiers finished (or
+// WaitDelay closed a pipe held by an inherited handle), so the pumps have
+// drained by then; their trailing partial lines are flushed before the
+// watchers are cut off. The old exit path skipped cmd.Wait entirely and only
+// watched the pipes for EOF, so a dead server whose pipe was still held by an
+// inherited handle was never reaped (Bug №765).
 func (inst *Instance) monitor(s *Supervisor, name string, profile Profile, out io.Writer) {
 	waitErr := inst.Cmd.Wait()
+	inst.outPump.flush()
+	inst.errPump.flush()
+
 	inst.mu.Lock()
 	inst.waitErr = waitErr
 	inst.mu.Unlock()
 	close(inst.waitDone)
-
-	// cmd.Wait closed the pipes; the pumps drain what is buffered and exit.
-	inst.wg.Wait()
 
 	inst.mu.Lock()
 	watchers := inst.watchers
@@ -895,7 +1257,10 @@ func (inst *Instance) monitor(s *Supervisor, name string, profile Profile, out i
 	s.mu.Lock()
 	delete(s.instances, name)
 	s.mu.Unlock()
-	_ = os.Remove(s.PIDFile(name))
+	// Not os.Remove: a restart may already have replaced the record with a
+	// fresh one, and deleting that would orphan the new server. Under the
+	// start lock the removal only happens if the record is still stale.
+	s.RemoveStalePID(name)
 	close(inst.exit)
 
 	if !stopRequested && profile.AutoRestart {
@@ -910,6 +1275,11 @@ func (inst *Instance) monitor(s *Supervisor, name string, profile Profile, out i
 // per-instance counter would reset with every restart, turning MaxRestarts
 // into a per-process limit — that is, no limit at all (Bug №770).
 func (s *Supervisor) scheduleRestart(name string, profile Profile, inst *Instance, out io.Writer) {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
 	s.mu.RLock()
 	attempts := s.restartTotals[name]
 	s.mu.RUnlock()
@@ -924,6 +1294,14 @@ func (s *Supervisor) scheduleRestart(name string, profile Profile, inst *Instanc
 
 	pend := &pendingRestart{cancel: make(chan struct{}), done: make(chan struct{})}
 	s.mu.Lock()
+	// The stop intent is checked under the same lock that inserts the
+	// pending entry: Stop either set it before this check (restart is
+	// suppressed) or reads the pending entry afterwards and cancels it.
+	if s.stopIntents[name] {
+		s.mu.Unlock()
+		fmt.Fprintf(out, "[supervisor] pending restart of %q cancelled by stop\n", name)
+		return
+	}
 	s.pending[name] = pend
 	s.mu.Unlock()
 	defer func() {
@@ -952,7 +1330,33 @@ func (s *Supervisor) scheduleRestart(name string, profile Profile, inst *Instanc
 		s.mu.Unlock()
 		return
 	}
-	pend.taken = true
+	// A stop that arrived while this restart was sleeping: the timer select
+	// may have won over the cancel, and the intent must not be lost to that
+	// race either.
+	if s.stopIntents[name] {
+		s.mu.Unlock()
+		fmt.Fprintf(out, "[supervisor] pending restart of %q cancelled by stop\n", name)
+		return
+	}
+	select {
+	case <-s.done:
+		// Closed while this restart was sleeping/taking: Start would
+		// refuse anyway; bail out without counting an attempt.
+		s.mu.Unlock()
+		return
+	default:
+	}
+	// Last chance for a Stop/Start that cancelled this restart while it was
+	// sleeping: the select above may already have chosen the timer, and the
+	// cancel must not be lost to that race (Bug: cancel window).
+	select {
+	case <-pend.cancel:
+		s.mu.Unlock()
+		fmt.Fprintf(out, "[supervisor] pending restart of %q cancelled\n", name)
+		return
+	default:
+	}
+	pend.taken.Store(true)
 	s.restartTotals[name]++
 	s.mu.Unlock()
 
@@ -968,7 +1372,7 @@ func (s *Supervisor) cancelPendingRestart(name string) {
 	s.mu.RLock()
 	pend := s.pending[name]
 	s.mu.RUnlock()
-	if pend == nil || pend.taken {
+	if pend == nil || pend.taken.Load() {
 		return
 	}
 	pend.Cancel()
@@ -988,7 +1392,7 @@ func (s *Supervisor) cancelPendingRestarts() {
 	}
 	s.mu.RUnlock()
 	for _, pend := range pendings {
-		if pend.taken {
+		if pend.taken.Load() {
 			continue
 		}
 		pend.Cancel()
@@ -1003,25 +1407,38 @@ func (s *Supervisor) cancelPendingRestarts() {
 // instance is gone but whose auto-restart is still pending: cancel it — or,
 // if a new instance is already launching, stop that one (Bug №774).
 func (s *Supervisor) handlePendingRestart(name string, pend *pendingRestart, stop func(*Instance) error) error {
-	if pend.taken {
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			s.mu.RLock()
-			inst, ok := s.instances[name]
-			s.mu.RUnlock()
-			if ok {
-				return stop(inst)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		return fmt.Errorf("restart of %q is already in progress; the new instance was not stopped", name)
+	if pend.taken.Load() {
+		return s.stopRestarted(name, stop)
 	}
 	pend.Cancel()
 	select {
 	case <-pend.done:
 	case <-time.After(2 * time.Second):
 	}
+	// Cancel does not stop a restart that already claimed the profile
+	// between the check above and Cancel: it is launching an instance now,
+	// and a stop must still win over it.
+	if pend.taken.Load() {
+		return s.stopRestarted(name, stop)
+	}
 	return nil
+}
+
+// stopRestarted waits briefly for the instance of a taken restart and stops
+// it. The wait is bounded: the restart may fail to start (then there is
+// nothing to stop) or take longer than the caller is willing to wait.
+func (s *Supervisor) stopRestarted(name string, stop func(*Instance) error) error {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.RLock()
+		inst, ok := s.instances[name]
+		s.mu.RUnlock()
+		if ok {
+			return stop(inst)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("restart of %q is already in progress; the new instance was not stopped", name)
 }
 
 // healthWatch periodically queries the control port of a running instance
@@ -1120,6 +1537,12 @@ func (s *Supervisor) restartUnhealthy(name string, profile Profile, inst *Instan
 		return
 	}
 	s.mu.Lock()
+	// A stop recorded after the instance-level flag was read wins: the
+	// unhealthy restart must not resurrect a profile the operator stopped.
+	if s.stopIntents[name] {
+		s.mu.Unlock()
+		return
+	}
 	total := s.restartTotals[name]
 	if profile.MaxRestarts > 0 && total >= profile.MaxRestarts {
 		s.mu.Unlock()
@@ -1276,31 +1699,54 @@ func ResolveTokenPath(workDir, tokenFile string) string {
 	return tokenFile
 }
 
-// envMapToSlice converts a map[string]string to []string of "KEY=VALUE".
-func envMapToSlice(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k, v := range m {
-		out = append(out, k+"="+v)
+// mergeEnv applies overrides on top of base: an existing KEY is replaced in
+// place, a new one is appended. Appending duplicates instead (the old
+// append(os.Environ(), ...) form) let the inherited value win on Unix, where
+// getenv returns the first occurrence of a name.
+func mergeEnv(base []string, overrides map[string]string) []string {
+	env := make([]string, len(base), len(base)+len(overrides))
+	copy(env, base)
+	key := func(name string) string {
+		if runtime.GOOS == "windows" {
+			// Windows environment names are case-insensitive.
+			return strings.ToUpper(name)
+		}
+		return name
 	}
-	return out
+	index := make(map[string]int, len(base))
+	for i, kv := range env {
+		if eq := strings.IndexByte(kv, '='); eq >= 0 {
+			index[key(kv[:eq])] = i
+		}
+	}
+	for name, value := range overrides {
+		entry := name + "=" + value
+		if i, ok := index[key(name)]; ok {
+			env[i] = entry
+			continue
+		}
+		index[key(name)] = len(env)
+		env = append(env, entry)
+	}
+	return env
 }
 
 // DefaultProfile returns a profile with sensible defaults for the given
 // name and binary path.
 func DefaultProfile(name, binPath string) Profile {
 	return Profile{
-		Name:               name,
-		BinPath:            binPath,
-		ControlPort:        7778,
-		TokenFile:          "control_token.json",
-		AutoRestart:        false,
-		MaxRestarts:        3,
-		RestartDelay:       5 * time.Second,
+		Name:                name,
+		BinPath:             binPath,
+		ControlPort:         7778,
+		TokenFile:           "control_token.json",
+		AutoRestart:         false,
+		MaxRestarts:         3,
+		RestartDelay:        5 * time.Second,
 		HealthCheckInterval: 10 * time.Second,
 		HealthCheckFailures: 3,
-		Env:                make(map[string]string),
-		CreatedAt:          Now(),
-		UpdatedAt:          Now(),
+		Env:                 make(map[string]string),
+		CreatedAt:           Now(),
+		UpdatedAt:           Now(),
 	}
 }
 

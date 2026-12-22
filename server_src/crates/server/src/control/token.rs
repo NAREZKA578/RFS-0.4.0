@@ -100,6 +100,21 @@ pub fn rotate_token_file(path: &Path) -> Result<String> {
     Ok(token)
 }
 
+/// SEC-04/CTRL-05: rotate the file and the live value as ONE step.
+///
+/// The write lock is taken before the file is touched. Two concurrent
+/// rotations that write first and publish later can interleave as
+/// `write A, write B, publish B, publish A`: the file holds B while the door
+/// demands A, and every client reading the file is locked out until the next
+/// rotation or restart. Holding the lock across the whole operation makes
+/// the file and the live value agree at every observable point.
+pub fn rotate_live_token(live: &parking_lot::RwLock<String>, path: &Path) -> Result<String> {
+    let mut guard = live.write();
+    let token = rotate_token_file(path)?;
+    *guard = token.clone();
+    Ok(token)
+}
+
 fn read_token_file(path: &Path) -> Result<TokenFile> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading the control token from {}", path.display()))?;
@@ -195,16 +210,12 @@ fn write_token_file(path: &Path, file: &TokenFile) -> Result<()> {
         drop(handle);
         set_file_private(&temp)?;
 
-        // Unix `rename` replaces atomically. Windows refuses to rename over an
-        // existing file, so remove first — the temp file is already complete
-        // and private, and a failed rename leaves the old token untouched.
-        if path.exists() && fs::rename(&temp, path).is_err() {
-            fs::remove_file(path)
-                .with_context(|| format!("removing the old {}", path.display()))?;
-            fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
-        } else if !path.exists() {
-            fs::rename(&temp, path).with_context(|| format!("placing {}", path.display()))?;
-        }
+        // `fs::rename` replaces an existing target on both platforms
+        // (Windows: MoveFileEx with MOVEFILE_REPLACE_EXISTING; Unix: rename).
+        // The old remove-then-rename split it into two steps: a failed second
+        // rename left no token file at all, and a crash in between lost it
+        // (the same class as №344). A failed replace now keeps the old file.
+        replace_token_file(&temp, path)?;
         set_file_private(path)?;
         Ok(())
     })();
@@ -213,6 +224,11 @@ fn write_token_file(path: &Path, file: &TokenFile) -> Result<()> {
         let _ = fs::remove_file(&temp);
     }
     write_result
+}
+
+/// Replace the old token with the finished temp file in one step.
+fn replace_token_file(temp: &Path, path: &Path) -> Result<()> {
+    fs::rename(temp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 #[cfg(unix)]
@@ -229,12 +245,55 @@ fn set_dir_private(path: &Path) -> Result<()> {
         .with_context(|| format!("restricting permissions on {}", path.display()))
 }
 
-#[cfg(not(unix))]
+/// Restrict the token file to its owner on Windows.
+///
+/// Windows has no "0600": the equivalent is an explicit DACL that grants the
+/// current user full control and removes inheritance. `icacls` is the OS's own
+/// tool for exactly that, so no extra crate and no hand-rolled SID/ACL
+/// plumbing is needed. A failure is an error, not a warning: the README
+/// promises the token is private, and a token any local user can read lets
+/// them drive the control door.
+#[cfg(windows)]
+fn set_file_private(path: &Path) -> Result<()> {
+    restrict_acl(path, &format!("{user}:F", user = current_user()?))
+}
+
+#[cfg(windows)]
+fn set_dir_private(path: &Path) -> Result<()> {
+    restrict_acl(path, &format!("{user}:(OI)(CI)F", user = current_user()?))
+}
+
+#[cfg(windows)]
+fn current_user() -> Result<String> {
+    std::env::var("USERNAME").context("USERNAME is not set, so no DACL can name its owner")
+}
+
+#[cfg(windows)]
+fn restrict_acl(path: &Path, grant: &str) -> Result<()> {
+    let status = std::process::Command::new("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(grant)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .with_context(|| format!("running icacls on {}", path.display()))?;
+    if !status.success() {
+        bail!(
+            "icacls could not restrict the ACL of {} (exit {status})",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn set_file_private(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn set_dir_private(_path: &Path) -> Result<()> {
     Ok(())
 }
@@ -348,6 +407,102 @@ mod token_tests {
         );
     }
 
+    /// The replace is one step: when the rename cannot happen, the old token
+    /// file must still be there. The old remove-then-rename deleted it first,
+    /// so any second-step failure cost the file (and the door its key).
+    #[test]
+    fn a_failed_token_replace_keeps_the_old_file() {
+        let path = temp_file("failed_replace");
+        std::fs::write(&path, b"old token").expect("the fixture file is writable");
+        let missing = path.with_file_name("not-there.tmp");
+
+        replace_token_file(&missing, &path).expect_err("a missing source cannot replace");
+
+        assert_eq!(
+            std::fs::read(&path).expect("the old token file must still exist"),
+            b"old token",
+            "a failed replace deleted the token file"
+        );
+    }
+
+    /// A rotation is one step: while the live value's write lock is held the
+    /// file must not move at all. The old order (write the file, then publish
+    /// the value) fails here: the file changes while the door still demands
+    /// the old token, and a second rotation can publish the older value last.
+    #[test]
+    fn a_rotation_waits_for_the_live_lock_before_touching_the_file() {
+        let path = temp_file("concurrent");
+        let old = ensure_token_file(&path).expect("the fixture token is written");
+        let live = std::sync::Arc::new(parking_lot::RwLock::new(old.clone()));
+        let guard = live.write();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let thread_live = live.clone();
+        let thread_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).expect("the test is listening");
+            rotate_live_token(&thread_live, &thread_path)
+        });
+        started_rx.recv().expect("the rotation started");
+
+        std::thread::sleep(std::time::Duration::from_millis(750));
+        assert_eq!(
+            read_token_file(&path).expect("the file is readable").token,
+            old,
+            "the file was rewritten before the live value could be published"
+        );
+
+        drop(guard);
+        let new = handle
+            .join()
+            .expect("the rotation thread finishes")
+            .expect("rotation succeeds");
+        assert_eq!(*live.read(), new, "the live value is the rotated one");
+        assert_eq!(
+            read_token_file(&path).expect("the file is readable").token,
+            new,
+            "the file and the live value must name the same secret"
+        );
+    }
+
+    #[test]
+    fn a_refused_rotation_leaves_the_live_token_unchanged() {
+        let path = temp_file("failed");
+        let dir = path.parent().expect("the fixture has a directory");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("the blocker is writable");
+        let path = blocker.join("control_token.json");
+
+        let old = "a".repeat(TOKEN_HEX_LEN);
+        let live = parking_lot::RwLock::new(old.clone());
+        assert!(
+            rotate_live_token(&live, &path).is_err(),
+            "a token under a file cannot be written"
+        );
+        assert_eq!(
+            *live.read(),
+            old,
+            "a failed rotation must not change what the door accepts"
+        );
+    }
+
+    /// The token file's envelope is a struct so a future field can join; an
+    /// older reader must keep reading a newer file, like the config's rule.
+    #[test]
+    fn a_token_file_with_an_unknown_field_still_loads() {
+        let path = temp_file("forward");
+        let known = "b".repeat(TOKEN_HEX_LEN);
+        std::fs::write(
+            &path,
+            format!(r#"{{"token":"{known}","created_unix_s":0,"future_field":true}}"#),
+        )
+        .expect("the fixture file is writable");
+        assert_eq!(
+            ensure_token_file(&path).expect("an unknown field is not a format break"),
+            known
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_token_file_and_its_directory_are_private() {
@@ -367,5 +522,60 @@ mod token_tests {
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o700, "a token directory must be private");
+    }
+
+    /// The Windows half of the same promise: exactly one ACE, owned by the
+    /// caller, and no inherited one.
+    ///
+    /// Probed through `Get-Acl`'s structured fields rather than `icacls`
+    /// text: `icacls` prints the principal name in the console code page, so
+    /// matching the user name as a Rust string fails on a non-ASCII account
+    /// even when the ACL is exactly right. `IsInherited` and `FileSystemRights`
+    /// are ASCII tokens and carry the whole contract.
+    #[cfg(windows)]
+    fn acl_aces(path: &Path) -> Vec<String> {
+        let script = format!(
+            "(Get-Acl -LiteralPath '{p}').Access | ForEach-Object {{ \
+             \"$($_.IdentityReference.Value)|$($_.IsInherited)|$($_.FileSystemRights)\" }}",
+            p = path.display()
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .expect("powershell runs");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.contains('|'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Both halves of the Windows promise: the file, and the directory this
+    /// writer creates for it. The directory is nested under an existing temp
+    /// root and does not exist beforehand, so `set_dir_private` is the only
+    /// thing that could have tightened it.
+    #[cfg(windows)]
+    #[test]
+    fn the_token_file_and_its_created_directory_acl_name_only_their_owner() {
+        let root = temp_file("acl");
+        let dir = root
+            .parent()
+            .expect("the temp path has a parent")
+            .join("nested");
+        let path = dir.join("control_token.json");
+        ensure_token_file(&path).expect("first start creates the directory and file");
+
+        for (what, checked) in [("file", path.as_path()), ("directory", dir.as_path())] {
+            let aces = acl_aces(checked);
+            assert_eq!(
+                aces.len(),
+                1,
+                "the {what} must keep exactly one ACE, got {aces:?}"
+            );
+            assert!(
+                aces[0].ends_with("|False|FullControl"),
+                "the {what}'s one ACE must be a non-inherited full-control grant: {aces:?}"
+            );
+        }
     }
 }

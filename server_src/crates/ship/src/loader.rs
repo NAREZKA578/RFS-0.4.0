@@ -29,13 +29,21 @@ impl ShipLoader {
             return Err(ShipLoadError::PathNotFound(self.data_path.clone()));
         }
 
+        // The directory order is the filesystem's, not a contract: collect and
+        // sort so which file is read first (and therefore which duplicate is
+        // reported) is reproducible.
+        let mut files = Vec::new();
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             let path = entry.path();
-
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                self.load_ship_class(&path)?;
+                files.push(path);
             }
+        }
+        files.sort();
+
+        for path in files {
+            self.load_ship_class(&path)?;
         }
 
         Ok(())
@@ -45,6 +53,12 @@ impl ShipLoader {
         let content = fs::read_to_string(path)?;
         let class: ShipClass = serde_json::from_str(&content)?;
 
+        // A repeated class id used to overwrite silently, so which definition
+        // survived depended on the filesystem order. Two definitions of one id
+        // is a broken catalog, not a preference: refuse it.
+        if self.ship_classes.contains_key(&class.class_id) {
+            return Err(ShipLoadError::DuplicateClass(class.class_id));
+        }
         self.ship_classes.insert(class.class_id, class);
         Ok(())
     }
@@ -53,6 +67,9 @@ impl ShipLoader {
     /// no JSON directory is available they are registered here, so
     /// `create_ship` stays the single spawn path for built-ins and disk
     /// classes alike.
+    ///
+    /// This is the explicit programmatic door and it replaces an existing id;
+    /// the disk catalog (`load_ship_class`) refuses duplicates instead.
     pub fn register_class(&mut self, class: ShipClass) {
         self.ship_classes.insert(class.class_id, class);
     }
@@ -92,6 +109,8 @@ pub enum ShipLoadError {
     Json(#[from] serde_json::Error),
     #[error("Ship class not found: {0}")]
     ClassNotFound(u32),
+    #[error("Duplicate ship class id: {0}")]
+    DuplicateClass(u32),
 }
 
 pub fn create_default_frigate() -> ShipClass {
@@ -601,5 +620,35 @@ mod tests {
             .expect("the disk class must build");
         assert_eq!(built.class_id(), 5);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Two files declaring the same class id used to overwrite each other in
+    /// filesystem order, so which definition survived was an accident. The
+    /// catalog refuses the repeat instead.
+    #[test]
+    fn a_duplicate_class_id_on_disk_is_refused() {
+        let dir = std::env::temp_dir().join("rfs-loader-duplicate-test");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let class = {
+            let mut c = create_default_frigate();
+            c.class_id = 7;
+            c
+        };
+        let first = dir.join("duplicate_a.json");
+        let second = dir.join("duplicate_b.json");
+        let json = serde_json::to_string(&class).unwrap();
+        std::fs::write(&first, &json).expect("json write");
+        std::fs::write(&second, &json).expect("json write");
+
+        let mut loader = ShipLoader::new(&dir.display().to_string());
+        assert!(
+            matches!(loader.load_all(), Err(ShipLoadError::DuplicateClass(7))),
+            "a repeated class id was silently overwritten"
+        );
+        // The first definition is still the one in the registry.
+        assert_eq!(loader.get_class(7).map(|c| c.class_id), Some(7));
+
+        std::fs::remove_file(&first).ok();
+        std::fs::remove_file(&second).ok();
     }
 }

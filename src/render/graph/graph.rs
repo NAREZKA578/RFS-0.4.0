@@ -5,7 +5,7 @@
 //! The RenderGraph manages the execution order of render passes
 //! and their dependencies on resources (textures, buffers).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::{GraphResource, RenderPassNode, ResourceType, ResourceUsage};
@@ -103,6 +103,42 @@ pub struct FrameDraws {
 /// The graph must not create, resize, or screen-size-reconcile them; it only tracks catalog entries.
 fn is_pass_owned_shadow_map(name: &str) -> bool {
     name == "shadow_map" || name.starts_with("shadow_map_") || name.starts_with("shadow_cascade_")
+}
+
+/// Clear the per-frame "written" marks of resources a pass in this graph
+/// produces.
+///
+/// The toggles (FXAA, bloom) only flip a node's `enabled`; the graph keeps the
+/// same resources and dependency edges. A mark left over from the previous
+/// frame would then tell a consumer that a switched-off producer still wrote
+/// its image this frame. See `GraphResource::written_this_frame`.
+///
+/// Only declared outputs are cleared. A resource with no producing pass was
+/// provided from outside (a test image, the swapchain, a pass-owned target)
+/// and is available by definition: clearing it would make a consumer refuse a
+/// real image merely because no node claims to write it.
+fn reset_frame_availability<'a>(
+    resources: &mut HashMap<String, GraphResource>,
+    claimed_outputs: impl Iterator<Item = &'a str>,
+) {
+    let claimed: HashSet<&str> = claimed_outputs.collect();
+    for (name, resource) in resources.iter_mut() {
+        resource.written_this_frame = !claimed.contains(name.as_str());
+    }
+}
+
+/// A pass that recorded has written every output it declares.
+///
+/// Only `recorded` counts: an *enabled* pass that skipped (no state, no
+/// framebuffer, encoder refusal) has not written its target, and a consumer
+/// falling back from it is the honest answer. Bug №852 (bloom/FXAA source
+/// selection) is the consumer that asks.
+fn mark_recorded_outputs(resources: &mut HashMap<String, GraphResource>, outputs: &[String]) {
+    for output in outputs {
+        if let Some(resource) = resources.get_mut(output) {
+            resource.written_this_frame = true;
+        }
+    }
 }
 
 impl RenderGraph {
@@ -281,12 +317,15 @@ impl RenderGraph {
 
         self.add_resource(
             "final",
-            GraphResource::new(
+            GraphResource::new_texture(
                 "final".to_string(),
-                ResourceType::Texture,
-                ResourceUsage::RenderTarget,
                 width,
                 height,
+                context.presentation_format.unwrap_or(Format::RGBA8_UNORM),
+                // Sampled as well as written: FXAA draws into it and the present
+                // pass samples it, and a resource whose usage is exactly
+                // `RenderTarget` deliberately gets no view at all.
+                ResourceUsage::RenderTarget | ResourceUsage::Sampled,
             ),
         );
 
@@ -456,15 +495,21 @@ impl RenderGraph {
                     || resource.name == "scene_color"
                     || resource.name == "scene_depth";
             if screen_sized {
-                let changed = resource.width != width
-                    || resource.height != height
-                    || resource.texture.is_some()
-                    || resource.buffer.is_some();
+                // Only a real size change invalidates the handles. A same-size
+                // resize (WM_SIZE, a DPI echo, a second event for one size)
+                // used to destroy live textures and views that passes had
+                // cached, while the swapchain generation they key on did not
+                // move: a use-after-free waiting for the next pass that read
+                // its cache. Absent handles are (re)created on demand by
+                // `ensure_screen_resources`.
+                let size_changed = resource.width != width || resource.height != height;
                 resource.width = width;
                 resource.height = height;
-                // Drop stale GPU handles; they will be recreated when a device is available.
-                // Bug №289 class: release before dropping, otherwise tracked objects
-                // accumulate in backend teardown list across resizes.
+                if !size_changed {
+                    continue;
+                }
+                // Bug №289 class: release before dropping, otherwise tracked
+                // objects accumulate in the backend teardown list.
                 if resource.texture.is_some() || resource.view.is_some() {
                     if let Some(device) = device {
                         if let Some(view) = resource.view.take() {
@@ -489,9 +534,7 @@ impl RenderGraph {
                     }
                     dropped_any = true;
                 }
-                if changed {
-                    self.screen_resources_dirty = true;
-                }
+                self.screen_resources_dirty = true;
             }
         }
         if dropped_any {
@@ -530,9 +573,12 @@ impl RenderGraph {
                 }
             }
         }
-        // Bug #682/#851/#852: always reconcile known screen-sized graph resources
-        // so resize/recreate does not leave default catalog entries stale.
-        for name in ["depth", "postprocess_bloom", "final"] {
+        // Bug #682/#851/#852: always reconcile the screen-sized resources the
+        // composed path actually reads. `depth` is deliberately absent: it is
+        // created only when a pass demands it, and nothing in the live frame
+        // samples the graph's "depth" resource. Allocating it every frame was a
+        // full-screen depth image nobody read.
+        for name in ["postprocess_bloom", "final"] {
             if !wanted.iter().any(|n| n == name) && self.resources.contains_key(name) {
                 wanted.push(name.to_string());
             }
@@ -657,7 +703,56 @@ impl RenderGraph {
             }
         }
 
+        // The per-node field is documented as "set by the sort": fill it from
+        // the order just computed, or it stays 0 for every pass forever.
+        for (order, &index) in self.execution_order.iter().enumerate() {
+            self.nodes[index].execution_order = order;
+        }
+
         self.dirty = false;
+    }
+
+    /// Whether a node reads a resource an earlier pass wrote this frame.
+    ///
+    /// The graph gives order, not memory visibility: a pass that samples what
+    /// a previous pass wrote needs an explicit dependency (Bug №851/852/854).
+    /// Conservative on purpose: the barrier this gates is one memory barrier
+    /// with the whole command range on both sides, which is always legal
+    /// outside a render pass. Layout transitions stay the passes' business.
+    fn reads_a_produced_resource(node: &RenderPassNode, produced: &HashSet<String>) -> bool {
+        node.dependencies
+            .iter()
+            .any(|dependency| produced.contains(&dependency.resource_name))
+    }
+
+    /// Record the cross-pass memory dependency before a node, when it reads a
+    /// resource an earlier pass produced.
+    fn record_inter_pass_barrier(
+        encoder: &mut crate::rhi::CommandEncoder,
+        node: &RenderPassNode,
+        produced: &HashSet<String>,
+    ) {
+        if !Self::reads_a_produced_resource(node, produced) {
+            return;
+        }
+        let all = crate::rhi::types::PipelineStage::all();
+        if !encoder.record(crate::rhi::command::commands::Command::PipelineBarrier(
+            crate::rhi::sync::barrier::PipelineBarrier {
+                src_stage: all,
+                dst_stage: all,
+                memory_barriers: vec![crate::rhi::sync::barrier::MemoryBarrier {
+                    src_access: crate::rhi::types::AccessFlags::all(),
+                    dst_access: crate::rhi::types::AccessFlags::all(),
+                }],
+                buffer_barriers: vec![],
+                texture_barriers: vec![],
+            },
+        )) {
+            crate::error!(
+                "graph",
+                "the inter-pass barrier was rejected by the encoder"
+            );
+        }
     }
 
     /// Execute the render graph
@@ -667,10 +762,23 @@ impl RenderGraph {
         context: &mut RenderContext,
         scene: &mut Scene,
     ) {
+        // Cleared before anything can return early: the renderer takes these
+        // counts unconditionally, and a stale value from the previous frame
+        // would be counted again for a frame that drew nothing.
+        self.last_frame_draws = FrameDraws::default();
         if self.dirty {
             self.sort();
         }
         self.ensure_screen_resources(device);
+        // A frame starts unproduced: what was written last frame is not what
+        // this frame's consumers may sample. Externally provided resources
+        // (no producing pass in this graph) stay available.
+        reset_frame_availability(
+            &mut self.resources,
+            self.nodes
+                .iter()
+                .flat_map(|node| node.outputs.iter().map(String::as_str)),
+        );
 
         let mut buffer = self.command_buffer.take().unwrap_or_else(|| {
             let pool = crate::rhi::command::pool::CommandPool::new(
@@ -698,6 +806,7 @@ impl RenderGraph {
         let mut encoder = crate::rhi::command::encoder::CommandEncoder::new(buffer);
 
         // Execute passes in order
+        let mut produced: std::collections::HashSet<String> = std::collections::HashSet::new();
         for &node_index in &self.execution_order {
             let node = &mut self.nodes[node_index];
 
@@ -718,8 +827,21 @@ impl RenderGraph {
             // first says the graph reached it; the second says it did the
             // work. Five of the seven passes were dispatching every frame and
             // contributing nothing, and the old counter called that "running".
+            Self::record_inter_pass_barrier(&mut encoder, node, &produced);
+            // RFS_GRAPH_TRACE: the pass order of a live frame, one line per
+            // pass. Read next to a validation message, the last line names the
+            // pass that recorded the failing command.
+            if std::env::var_os("RFS_GRAPH_TRACE").is_some() {
+                eprintln!("[graph] {}", node.name);
+            }
             self.execution_counts[node_index] += 1;
             let outcome = node.execute(&mut encoder, context, scene, &self.resources);
+            if outcome.recorded {
+                mark_recorded_outputs(&mut self.resources, &node.outputs);
+            }
+            for output in &node.outputs {
+                produced.insert(output.clone());
+            }
             if outcome.recorded {
                 self.recorded_counts[node_index] += 1;
             } else if let Some(reason) = &outcome.reason {
@@ -773,6 +895,10 @@ impl RenderGraph {
 
         if let Err(e) = device.submit_recorded(finished.commands()) {
             crate::error!("graph", "command submission failed: {e}");
+            // The acquire semaphore was armed and the frame will never run:
+            // draining it is what makes the next acquire of the slot legal,
+            // and presenting an unrendered image is worse than dropping it.
+            device.cancel_presentation_frame();
         }
         // Reuse the CPU-side command buffer next frame (#813). `begin()` on an
         // executable buffer clears the command list while retaining capacity.
@@ -796,6 +922,14 @@ impl RenderGraph {
         }
         let device = context.device().clone();
         self.ensure_screen_resources(&device);
+        // Same per-frame reset as `execute`: a recording is one frame, and
+        // resources no pass in this graph produces stay externally available.
+        reset_frame_availability(
+            &mut self.resources,
+            self.nodes
+                .iter()
+                .flat_map(|node| node.outputs.iter().map(String::as_str)),
+        );
 
         let mut buffer = self.command_buffer.take().unwrap_or_else(|| {
             let pool = crate::rhi::command::pool::CommandPool::new(
@@ -814,6 +948,7 @@ impl RenderGraph {
         }
         let mut encoder = crate::rhi::command::encoder::CommandEncoder::new(buffer);
 
+        let mut produced: std::collections::HashSet<String> = std::collections::HashSet::new();
         for &node_index in &self.execution_order {
             let node = &mut self.nodes[node_index];
             if !node.enabled {
@@ -826,8 +961,21 @@ impl RenderGraph {
             //
             // And counted the same way as on the submitting path: dispatched
             // and recorded are two numbers, not one. Bug №653.
+            Self::record_inter_pass_barrier(&mut encoder, node, &produced);
+            // RFS_GRAPH_TRACE: the pass order of a live frame, one line per
+            // pass. Read next to a validation message, the last line names the
+            // pass that recorded the failing command.
+            if std::env::var_os("RFS_GRAPH_TRACE").is_some() {
+                eprintln!("[graph] {}", node.name);
+            }
             self.execution_counts[node_index] += 1;
             let outcome = node.execute(&mut encoder, context, scene, &self.resources);
+            if outcome.recorded {
+                mark_recorded_outputs(&mut self.resources, &node.outputs);
+            }
+            for output in &node.outputs {
+                produced.insert(output.clone());
+            }
             if outcome.recorded {
                 self.recorded_counts[node_index] += 1;
             } else if let Some(reason) = &outcome.reason {
@@ -1090,7 +1238,47 @@ impl Default for RenderGraph {
 mod tests {
     use crate::rhi::command::commands::Command;
 
-    use super::RenderGraph;
+    use super::{mark_recorded_outputs, reset_frame_availability, RenderGraph};
+    use crate::render::graph::{GraphResource, ResourceUsage};
+    use crate::rhi::Format;
+    use std::collections::HashMap;
+
+    /// The per-frame marks are what tells FXAA/present that a toggled-off
+    /// producer did not write its image this frame (Bug №852). A view that
+    /// survives the toggle must not read as a write.
+    #[test]
+    fn a_frame_resets_marks_and_only_a_recorded_pass_marks_its_outputs() {
+        let resource = |name: &str| {
+            GraphResource::new_texture(
+                name.to_string(),
+                64,
+                64,
+                Format::RGBA8_UNORM,
+                ResourceUsage::Sampled,
+            )
+        };
+        let mut resources = HashMap::new();
+        resources.insert("final".to_string(), resource("final"));
+        resources.insert(
+            "postprocess_bloom".to_string(),
+            resource("postprocess_bloom"),
+        );
+
+        // `final` is an output of a pass in this graph; `postprocess_bloom`
+        // is provided from outside and has no producer to wait for.
+        reset_frame_availability(&mut resources, ["final"].into_iter());
+        assert!(
+            !resources["final"].written_this_frame,
+            "a pass output starts unwritten until the pass records"
+        );
+        assert!(
+            resources["postprocess_bloom"].written_this_frame,
+            "a resource with no producing pass is external and stays available"
+        );
+
+        mark_recorded_outputs(&mut resources, &["final".to_string()]);
+        assert!(resources["final"].written_this_frame);
+    }
 
     /// A frame that recorded nothing must count as nothing, not as a busy one:
     /// the summary line is what says "did this graph do work", and a non-zero
@@ -1142,6 +1330,287 @@ mod tests {
         }]);
         assert_eq!(counts.draws, 1);
         assert_eq!(counts.vertices, u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod frame_availability_in_execution {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use crate::render::core::RenderContext;
+    use crate::render::graph::node::{PassDependency, PassOutcome, RenderPass, RenderPassNode};
+    use crate::render::graph::{GraphResource, RenderGraph, ResourceUsage};
+    use crate::render::passes::fxaa::FxaaPass;
+    use crate::render::scene::Scene;
+    use crate::rhi::backend::common::BackendResource;
+    use crate::rhi::{
+        CommandEncoder, Device, Extent2D, Format, GraphicsApi, PhysicalDevice, PhysicalDeviceType,
+        Queue, QueueFlags, TextureDesc, TextureUsage,
+    };
+
+    /// No GPU: the default RHI implementations already hand out CPU-side
+    /// objects, which is all the graph's record path needs here.
+    struct CpuBackend;
+
+    impl BackendResource for CpuBackend {
+        fn as_raw(&self) -> *const () {
+            std::ptr::null()
+        }
+
+        fn backend_type(&self) -> GraphicsApi {
+            GraphicsApi::Vulkan
+        }
+    }
+
+    fn cpu_device() -> Arc<Device> {
+        let queue = Queue {
+            family_index: 0,
+            index: 0,
+            flags: QueueFlags::GRAPHICS,
+        };
+        Arc::new(Device::from_parts(
+            PhysicalDevice {
+                name: "graph availability test".into(),
+                vendor_id: 0,
+                device_id: 0,
+                device_type: PhysicalDeviceType::Cpu,
+                features: Default::default(),
+                limits: Default::default(),
+                memory_properties: Default::default(),
+                queue_families: Vec::new(),
+            },
+            vec![queue],
+            Box::new(CpuBackend),
+        ))
+    }
+
+    /// A resource with a real view, so selection can only be decided by the
+    /// per-frame written mark.
+    fn colour_resource(name: &str) -> GraphResource {
+        let texture = crate::rhi::Texture::new(TextureDesc {
+            width: 64,
+            height: 64,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            format: Format::RGBA8_UNORM,
+            usage: TextureUsage::SAMPLED | TextureUsage::COLOR_ATTACHMENT,
+            ..Default::default()
+        });
+        let view = texture.create_default_view();
+        let mut resource = GraphResource::new_texture(
+            name.to_string(),
+            64,
+            64,
+            Format::RGBA8_UNORM,
+            ResourceUsage::Sampled,
+        );
+        resource.texture = Some(texture);
+        resource.view = Some(view);
+        resource
+    }
+
+    struct Producer {
+        name: &'static str,
+        outputs: Vec<String>,
+    }
+
+    impl RenderPass for Producer {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn dependencies(&self) -> &[PassDependency] {
+            &[]
+        }
+
+        fn outputs(&self) -> &[String] {
+            &self.outputs
+        }
+
+        fn execute(
+            &mut self,
+            _encoder: &mut CommandEncoder,
+            _context: &mut RenderContext,
+            _scene: &mut Scene,
+            _resources: &HashMap<String, GraphResource>,
+        ) -> PassOutcome {
+            PassOutcome::recorded()
+        }
+    }
+
+    /// Resolves FXAA's source exactly as the real pass does.
+    struct SourceProbe {
+        seen: Arc<Mutex<Option<&'static str>>>,
+    }
+
+    impl RenderPass for SourceProbe {
+        fn name(&self) -> &str {
+            "consumer"
+        }
+
+        fn dependencies(&self) -> &[PassDependency] {
+            &[]
+        }
+
+        fn outputs(&self) -> &[String] {
+            &[]
+        }
+
+        fn execute(
+            &mut self,
+            _encoder: &mut CommandEncoder,
+            _context: &mut RenderContext,
+            _scene: &mut Scene,
+            resources: &HashMap<String, GraphResource>,
+        ) -> PassOutcome {
+            let source = FxaaPass::resolve_source(resources).map(|(name, _, _)| name);
+            *self.seen.lock().expect("source probe") = source;
+            PassOutcome::skipped("source probe")
+        }
+    }
+
+    /// The real `record` path, not the helper: switching the bloom pass off in
+    /// the graph must move FXAA to scene_color even though the bloom resource
+    /// keeps its view, and switching it back on must restore bloom. This is
+    /// red on the old view-based choice. Bug №852 (H1/H2).
+    #[test]
+    fn a_pass_switched_off_in_the_graph_moves_the_consumer_to_its_fallback() {
+        let device = cpu_device();
+        let mut context = RenderContext::headless(device);
+        let mut scene = Scene::new("availability");
+        let seen = Arc::new(Mutex::new(None));
+
+        let mut graph = RenderGraph::new();
+        graph.add_resource("postprocess_bloom", colour_resource("postprocess_bloom"));
+        graph.add_resource("scene_color", colour_resource("scene_color"));
+        graph.add_pass(RenderPassNode::new(
+            "scene-producer",
+            Box::new(Producer {
+                name: "scene-producer",
+                outputs: vec!["scene_color".to_string()],
+            }),
+        ));
+        graph.add_pass(RenderPassNode::new(
+            "bloom-producer",
+            Box::new(Producer {
+                name: "bloom-producer",
+                outputs: vec!["postprocess_bloom".to_string()],
+            }),
+        ));
+        graph.add_pass(RenderPassNode::new(
+            "consumer",
+            Box::new(SourceProbe { seen: seen.clone() }),
+        ));
+        graph.add_dependency(
+            "consumer",
+            "scene-producer",
+            "scene_color",
+            ResourceUsage::Sampled,
+        );
+        graph.add_dependency(
+            "consumer",
+            "bloom-producer",
+            "postprocess_bloom",
+            ResourceUsage::Sampled,
+        );
+
+        graph
+            .get_pass_mut("bloom-producer")
+            .expect("bloom producer")
+            .set_enabled(false);
+        graph.mark_dirty();
+        let _ = graph.record(&mut context, &mut scene);
+        assert_eq!(
+            *seen.lock().expect("source probe"),
+            Some("scene_color"),
+            "a switched-off bloom must not be sampled through its surviving view"
+        );
+
+        graph
+            .get_pass_mut("bloom-producer")
+            .expect("bloom producer")
+            .set_enabled(true);
+        let _ = graph.record(&mut context, &mut scene);
+        assert_eq!(
+            *seen.lock().expect("source probe"),
+            Some("postprocess_bloom"),
+            "a recorded bloom is the preferred source again"
+        );
+    }
+
+    /// The catalog declares two full-screen depth images ("depth" and
+    /// "scene_depth"), but a resource nobody reads must not be allocated.
+    /// `ensure_screen_resources` used to create them unconditionally.
+    #[test]
+    fn an_unread_catalog_depth_is_not_allocated() {
+        let device = cpu_device();
+        let mut context = RenderContext::headless(device.clone());
+        context.resolution = Extent2D::new(64, 64);
+        context.presentation_extent = Extent2D::new(64, 64);
+        let mut scene = Scene::new("depth demand");
+
+        let mut graph = RenderGraph::new();
+        graph.add_pass(RenderPassNode::new(
+            "noop",
+            Box::new(Producer {
+                name: "noop",
+                outputs: Vec::new(),
+            }),
+        ));
+        graph.initialize(&device, &context, &mut scene);
+        graph.execute(&device, &mut context, &mut scene);
+
+        for name in ["depth", "scene_depth"] {
+            let depth = graph.get_resource(name).expect("catalog entry");
+            assert!(
+                depth.texture().is_none(),
+                "{name}: no pass reads it, so allocating a full-screen depth image is waste"
+            );
+        }
+    }
+
+    /// The other half of the same rule: as soon as a pass reads the depth, the
+    /// image is allocated. Without this the "not allocated" assertion above
+    /// could pass for the wrong reason (nothing ever being created).
+    #[test]
+    fn a_read_catalog_depth_is_allocated() {
+        let device = cpu_device();
+        let mut context = RenderContext::headless(device.clone());
+        context.resolution = Extent2D::new(64, 64);
+        context.presentation_extent = Extent2D::new(64, 64);
+        let mut scene = Scene::new("depth demand");
+
+        let mut graph = RenderGraph::new();
+        graph.add_pass(RenderPassNode::new(
+            "depth producer",
+            Box::new(Producer {
+                name: "depth producer",
+                outputs: Vec::new(),
+            }),
+        ));
+        graph.add_pass(RenderPassNode::new(
+            "depth consumer",
+            Box::new(Producer {
+                name: "depth consumer",
+                outputs: Vec::new(),
+            }),
+        ));
+        graph.add_dependency(
+            "depth consumer",
+            "depth producer",
+            "depth",
+            ResourceUsage::Sampled,
+        );
+        graph.initialize(&device, &context, &mut scene);
+        graph.execute(&device, &mut context, &mut scene);
+
+        let depth = graph.get_resource("depth").expect("catalog entry");
+        assert!(
+            depth.texture().is_some(),
+            "a pass reads depth, so the graph must allocate it"
+        );
     }
 }
 
@@ -1226,5 +1695,35 @@ mod bug_207_cycle {
         graph.sort();
 
         assert_eq!(graph.execution_order(), &[0, 1]);
+    }
+
+    /// The barrier rule: a pass that reads a resource an earlier pass wrote in
+    /// this frame needs an explicit memory dependency.
+    #[test]
+    fn a_consumer_of_an_earlier_passes_output_is_detected() {
+        let mut producer = node("producer", "missing");
+        producer.dependencies.clear();
+        producer.outputs = vec!["depth".to_string()];
+        let mut consumer = node("consumer", "producer");
+        consumer.dependencies = vec![PassDependency::new(
+            "producer",
+            "depth",
+            ResourceUsage::Sampled,
+        )];
+
+        let mut produced = std::collections::HashSet::new();
+        assert!(!RenderGraph::reads_a_produced_resource(
+            &consumer, &produced
+        ));
+        produced.insert("depth".to_string());
+        assert!(
+            RenderGraph::reads_a_produced_resource(&consumer, &produced),
+            "a pass reading what an earlier pass wrote needs the barrier"
+        );
+        // A dependency on a resource nobody produced is not a memory edge.
+        let stranger = node("stranger", "elsewhere");
+        assert!(!RenderGraph::reads_a_produced_resource(
+            &stranger, &produced
+        ));
     }
 }

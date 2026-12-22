@@ -144,6 +144,15 @@ pub struct WaveSystem {
 
 impl WaveSystem {
     pub fn new(method: WaveMethod) -> Self {
+        // FFT is declared but not implemented: an empty wave list is a flat
+        // sea, which is not what the setting promises. Fall back to the
+        // implemented spectrum and say so.
+        let method = if method == WaveMethod::FFT {
+            crate::warn!("water", "FFT waves are not implemented; using Gerstner");
+            WaveMethod::Gerstner
+        } else {
+            method
+        };
         let mut waves = Vec::new();
 
         // Create default waves
@@ -328,7 +337,11 @@ impl WaveSystem {
         self.phase_offset = phase_offset;
         // A method change must not silently drop the storm the server chose.
         self.weather = weather;
-        if weather.is_some() {
+        // When a spec exists it is the authoritative sea (the weather is
+        // folded into `effective_spec`), so the local table must be rebuilt
+        // from it whatever the weather is; before this it was rebuilt only
+        // under a storm, leaving waves and spec disagreeing on a calm sea.
+        if self.spec.is_some() {
             self.rebuild_from_spec();
         }
         self.set_height_scale(height_scale);
@@ -594,15 +607,22 @@ impl WaveSystem {
             // dP/dx0 and dP/dz0 for
             //   P = (x0 - qa*dx*cos(theta), A*sin(theta),
             //        z0 - qa*dz*cos(theta)).
+            //
+            // The derivative of the displacement is POSITIVE: d/dx0 of
+            // `-qa*dx*cos(theta)` is `+qa*dx^2*k*sin(theta)`, because the
+            // inner derivative of `cos` is `-sin` and the outer minus
+            // cancels it. The old negative sign described the opposite
+            // displacement, so the normal belonged to a sea whose crests
+            // spread instead of sharpening.
             tangent_x += Vec3::new(
-                -qa * dx * dx * k * s,
+                qa * dx * dx * k * s,
                 amplitude * k * dx * c,
-                -qa * dx * dz * k * s,
+                qa * dx * dz * k * s,
             );
             tangent_z += Vec3::new(
-                -qa * dx * dz * k * s,
+                qa * dx * dz * k * s,
                 amplitude * k * dz * c,
-                -qa * dz * dz * k * s,
+                qa * dz * dz * k * s,
             );
         }
 
@@ -641,15 +661,18 @@ impl WaveSystem {
             // dP/dx0 and dP/dz0 for
             //   P = (x0 - qa*dx*cos(theta), A*sin(theta),
             //        z0 - qa*dz*cos(theta)).
+            //
+            // Positive, as above: the derivative of `-qa*dx*cos(theta)` is
+            // `+qa*dx^2*k*sin(theta)`.
             tangent_x += Vec3::new(
-                -qa * dx * dx * k * s,
+                qa * dx * dx * k * s,
                 amplitude * k * dx * c,
-                -qa * dx * dz * k * s,
+                qa * dx * dz * k * s,
             );
             tangent_z += Vec3::new(
-                -qa * dx * dz * k * s,
+                qa * dx * dz * k * s,
                 amplitude * k * dz * c,
-                -qa * dz * dz * k * s,
+                qa * dz * dz * k * s,
             );
         }
 
@@ -705,11 +728,15 @@ pub struct Wave {
 
 impl Wave {
     pub fn new(amplitude: f32, frequency: f32, speed: f32, direction: Vec3) -> Self {
+        // A zero (or non-finite) direction has no unit vector; `normalize`
+        // would answer NaN and poison every height, normal and vertex. Zero is
+        // the honest unit-or-zero answer: the wave keeps its vertical motion
+        // and contributes no horizontal phase.
         Self {
             amplitude,
             frequency,
             speed,
-            direction: direction.normalize(),
+            direction: direction.normalize_or_zero(),
             steepness: 0.65,
         }
     }
@@ -752,42 +779,53 @@ mod tests {
         assert!(normal.is_finite() && normal.y > 0.0);
     }
 
+    /// The normal must be the derivative of the surface that is actually
+    /// displaced. Checked by finite differences over the displaced position
+    /// (the height and the horizontal offset), not against a second copy of
+    /// the tangent formula: a tangent with the opposite sign from the offset
+    /// passes a formula-vs-formula test and fails this one.
     #[test]
-    fn the_shader_waves_reproduce_the_cpu_normal() {
+    fn the_gerstner_normal_is_the_derivative_of_the_displaced_surface() {
         let mut waves = WaveSystem::new(WaveMethod::Gerstner);
         waves.update(Duration::from_secs_f32(1.0));
         let point = Vec3::new(3.0, 0.0, 7.0);
-        let start = waves.time;
+        let start = waves.time();
 
-        let (packed, speeds) = waves.shader_waves();
-        let mut tangent_x = Vec3::X;
-        let mut tangent_z = Vec3::Z;
-        for (wave, speed) in packed.iter().zip(speeds.iter()) {
-            let theta = (wave[0] * point.x + wave[1] * point.z) * wave[2] + start * speed;
-            let s = theta.sin();
-            let c = theta.cos();
-            let k = wave[2];
-            let amplitude = wave[3];
-            let qa = (amplitude * GERSTNER_CHOPPINESS).min(MAX_HORIZONTAL_STEEPNESS / k.max(1e-4));
-            let dx = wave[0];
-            let dz = wave[1];
-            tangent_x += Vec3::new(
-                -qa * dx * dx * k * s,
-                amplitude * k * dx * c,
-                -qa * dx * dz * k * s,
-            );
-            tangent_z += Vec3::new(
-                -qa * dx * dz * k * s,
-                amplitude * k * dz * c,
-                -qa * dz * dz * k * s,
-            );
-        }
-        let shader_normal = tangent_z.cross(tangent_x).normalize();
+        let displaced = |x: f32, z: f32| {
+            let mut height = 0.0;
+            let mut offset = Vec2::ZERO;
+            for (wave, speed) in waves
+                .shader_waves()
+                .0
+                .iter()
+                .zip(waves.shader_waves().1.iter())
+            {
+                let theta = (wave[0] * x + wave[1] * z) * wave[2] + start * speed;
+                let k = wave[2];
+                let amplitude = wave[3];
+                let qa =
+                    (amplitude * GERSTNER_CHOPPINESS).min(MAX_HORIZONTAL_STEEPNESS / k.max(1e-4));
+                height += amplitude * theta.sin();
+                // Exactly the vertex stage's displacement.
+                offset.x -= wave[0] * qa * theta.cos();
+                offset.y -= wave[1] * qa * theta.cos();
+            }
+            Vec3::new(x + offset.x, height, z + offset.y)
+        };
+        let epsilon = 1e-3;
+        let tangent_x = (displaced(point.x + epsilon, point.z)
+            - displaced(point.x - epsilon, point.z))
+            / (2.0 * epsilon);
+        let tangent_z = (displaced(point.x, point.z + epsilon)
+            - displaced(point.x, point.z - epsilon))
+            / (2.0 * epsilon);
+        let finite_difference = tangent_z.cross(tangent_x).normalize();
 
-        let cpu_normal = waves.get_normal(point);
+        let normal = waves.get_normal(point);
         assert!(
-            (shader_normal - cpu_normal).length() < 1e-5,
-            "shader normal {shader_normal:?} != CPU normal {cpu_normal:?}"
+            (finite_difference - normal).length() < 1e-2,
+            "the normal is not the derivative of the displaced surface: \
+             finite difference {finite_difference:?} != normal {normal:?}"
         );
     }
 
@@ -803,6 +841,23 @@ mod tests {
                 assert!(normal.is_finite() && normal.y > 0.0);
             }
         }
+    }
+
+    /// A wave with no direction has no unit vector to normalize to; it must
+    /// stay a finite wave, not a NaN that reaches the vertex buffer.
+    #[test]
+    fn a_wave_with_no_direction_stays_finite() {
+        let wave = Wave::new(1.0, 0.5, 0.1, Vec3::ZERO);
+        assert_eq!(wave.direction, Vec3::ZERO);
+        assert!(wave.direction.is_finite());
+
+        let mut system = WaveSystem::new(WaveMethod::Gerstner);
+        system.clear_waves();
+        system.add_wave(wave);
+        let (height, normal, offset) = system.sample(Vec3::new(3.0, 0.0, 7.0));
+        assert!(height.is_finite(), "height {height}");
+        assert!(normal.is_finite(), "normal {normal}");
+        assert!(offset.is_finite(), "offset {offset}");
     }
 
     #[test]

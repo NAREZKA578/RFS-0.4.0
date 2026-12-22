@@ -39,7 +39,7 @@ struct TokenFile {
 fn usage() -> String {
     "usage: ctl <command> [--config <path>] [--port <n>] [--token-file <path>] \
      [--follow] [--interval <ms>]\n\
-     reads:   status perf net players config log watch banlist\n\
+     reads:   status perf net players config log watch banlist [tail]\n\
      writes:  say <text> | kick <connection-id> [reason…] | stop [delay-seconds] | reload | ban <target> [reason…] | unban <target>\n\
      match:   end_match | start_match | restart_match\n\
      journal: audit [tail]"
@@ -181,6 +181,10 @@ struct Inbound {
     error: Option<Value>,
     #[serde(default)]
     event: Option<String>,
+    /// `{"event":"lagged","missed":N}` carries the count at the TOP level,
+    /// beside the event name (control/server/watcher.rs), not under `data`.
+    #[serde(default)]
+    missed: Option<u64>,
     #[serde(default)]
     level: Option<String>,
     #[serde(default)]
@@ -241,7 +245,7 @@ fn print_answer(command: &str, answer: &Inbound) {
                         .unwrap_or_else(|| "-".to_string())
                 };
                 println!(
-                    "net sent_bps={} received_bps={} sent_packets={} received_packets={} rounds={} first_fulls={} dropped_events={} dropped_outbox={} session_rejects={} pending_challenges={}",
+                    "net sent_bps={} received_bps={} sent_packets={} received_packets={} rounds={} first_fulls={} dropped_events={} dropped_outbox={} session_rejects={} session_rejects_by_reason={} pending_challenges={}",
                     num("sent_bps"),
                     num("received_bps"),
                     num("sent_packets_total"),
@@ -251,6 +255,9 @@ fn print_answer(command: &str, answer: &Inbound) {
                     num("dropped_events"),
                     num("dropped_outbox"),
                     num("session_rejects"),
+                    data.get("session_rejects_by_reason")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string()),
                     num("pending_challenges"),
                 );
             }
@@ -638,9 +645,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let connection = resolve_connection(&args)?;
+    // The reads are flag-driven, but some still take a positional argument
+    // (`banlist [tail]`, like `audit`). Build it once and hand it to both the
+    // single-shot and the polling path: before this, the banlist arm of
+    // `build_command_args` was unreachable and the tail was silently ignored.
+    let positional = positional_after_command(&args, command_index);
+    let command_args = build_command_args(command, &positional)?;
     if !has_flag(&args, "--interval") && !has_flag(&args, "--follow") {
         // plain single-shot: connect, ask, print, go
-        let answer = ask_once(&connection, command, None).await?;
+        let answer = ask_once(&connection, command, command_args).await?;
         if let Some(error) = &answer.error {
             let code = error
                 .get("code")
@@ -656,7 +669,7 @@ async fn main() -> Result<()> {
     // --interval ms: repeat the same command, one connection held whole.
     if let Some(ms) = arg_value(&args, "--interval") {
         let ms: u64 = ms.parse().context("--interval must be milliseconds")?;
-        poll_repeatedly(&connection, command, ms).await
+        poll_repeatedly(&connection, command, command_args, ms).await
     } else {
         // --follow: log snapshot, then the live feed until Ctrl-C.
         follow_log(&connection).await
@@ -713,7 +726,12 @@ async fn hello(
         .context("the ack carries no control_proto")
 }
 
-async fn poll_repeatedly(connection: &Connection, command: &str, ms: u64) -> Result<()> {
+async fn poll_repeatedly(
+    connection: &Connection,
+    command: &str,
+    args: Option<Value>,
+    ms: u64,
+) -> Result<()> {
     let stream = TcpStream::connect(("127.0.0.1", connection.port))
         .await
         .with_context(|| format!("connecting to 127.0.0.1:{}", connection.port))?;
@@ -722,7 +740,7 @@ async fn poll_repeatedly(connection: &Connection, command: &str, ms: u64) -> Res
     hello(&mut reader, &mut writer, &connection.token).await?;
     let mut id: u64 = 1;
     loop {
-        let answer = one_round(&mut reader, &mut writer, command, None, id).await?;
+        let answer = one_round(&mut reader, &mut writer, command, args.clone(), id).await?;
         if let Some(error) = &answer.error {
             let code = error
                 .get("code")
@@ -769,7 +787,10 @@ async fn follow_log(connection: &Connection) -> Result<()> {
     let watch = serde_json::to_string(&Outbound::Watch {
         id: 2,
         cmd: "watch".into(),
-        args: json!({}),
+        // `--follow` is the log feed: subscribing to every topic would also
+        // stream connection and state events into a command whose snapshot
+        // half is `log`.
+        args: json!({ "topics": ["log"] }),
     })
     .context("serializing watch")?;
     writer
@@ -818,12 +839,7 @@ async fn follow_log(connection: &Connection) -> Result<()> {
                     .unwrap_or_default(),
             ),
             Some("lagged") => {
-                let missed = event
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("missed"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let missed = event.missed.unwrap_or(0);
                 println!("... missed {missed} event(s) while the feed was full");
             }
             Some(other) => println!("event {other}: {incoming}"),
@@ -883,5 +899,152 @@ mod exit_pause_tests {
                 "a scripted launch must exit immediately: {args:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wire_reading_tests {
+    //! The shapes `ctl` reads off the door, pinned to what the server writes:
+    //! a mismatched field is a silent zero, not a compile error.
+
+    use super::*;
+
+    /// Bug: `--follow` always printed "missed 0" because it looked for
+    /// `missed` under `data`, while the server writes it at the top level
+    /// beside the event name.
+    #[test]
+    fn a_lagged_event_reads_its_missed_count_from_the_top_level() {
+        let event: Inbound = serde_json::from_str(r#"{"event":"lagged","missed":7}"#)
+            .expect("the lagged event parses");
+        assert_eq!(event.event.as_deref(), Some("lagged"));
+        assert_eq!(
+            event.missed,
+            Some(7),
+            "the count must be read where the server puts it"
+        );
+    }
+
+    /// Bug: `banlist <tail>` was parsed into a wire payload by an arm the
+    /// read path never reached, so the tail was silently ignored. The arm is
+    /// now on the path; these pin the payload it must produce.
+    #[test]
+    fn banlist_tail_becomes_a_wire_argument() {
+        assert_eq!(
+            build_command_args("banlist", &[]).expect("no tail is legal"),
+            None,
+            "an absent tail asks for the whole list, as before"
+        );
+        assert_eq!(
+            build_command_args("banlist", &["5".to_string()]).expect("a tail is legal"),
+            Some(json!({ "tail": 5 })),
+            "the tail must reach the door, not be dropped"
+        );
+        let err = build_command_args("banlist", &["nope".to_string()])
+            .expect_err("junk is not a tail length");
+        assert!(
+            err.to_string().contains("tail"),
+            "the refusal must name the argument: {err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    //! `ctl` finds the door exactly the way the server described it: the
+    //! config's `control.port`, the token file next to the config. These pin
+    //! the resolution (defaults, overrides and refusals) without a socket.
+
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "rfs_ctl_tests_{}_{}",
+            name,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock is before epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir is creatable");
+        base
+    }
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        std::iter::once("ctl".to_string())
+            .chain(parts.iter().map(|part| part.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn resolve_connection_reads_the_port_and_the_token_next_to_the_config() {
+        let dir = temp_dir("defaults");
+        let config = dir.join("server_config.json");
+        std::fs::write(&config, r#"{"control":{"port":8123}}"#).expect("the config writes");
+        std::fs::write(dir.join("control_token.json"), r#"{"token":"abc"}"#)
+            .expect("the token writes");
+
+        let conn = resolve_connection(&args(&["--config", config.to_str().expect("utf-8 path")]))
+            .expect("the defaults resolve");
+        assert_eq!(conn.port, 8123, "the port is the config's");
+        assert_eq!(conn.token, "abc", "the token is the file's");
+    }
+
+    #[test]
+    fn resolve_connection_honours_the_port_and_token_overrides() {
+        let dir = temp_dir("overrides");
+        let config = dir.join("server_config.json");
+        std::fs::write(
+            &config,
+            r#"{"control":{"port":8123,"token_file":"named.json"}}"#,
+        )
+        .expect("the config writes");
+        std::fs::write(dir.join("named.json"), r#"{"token":"from-config"}"#)
+            .expect("the named token writes");
+        let other = dir.join("other.json");
+        std::fs::write(&other, r#"{"token":"from-flag"}"#).expect("the other token writes");
+
+        let conn = resolve_connection(&args(&[
+            "--config",
+            config.to_str().expect("utf-8 path"),
+            "--port",
+            "9000",
+            "--token-file",
+            other.to_str().expect("utf-8 path"),
+        ]))
+        .expect("the overrides resolve");
+        assert_eq!(conn.port, 9000, "the flag beats the config");
+        assert_eq!(conn.token, "from-flag", "the flag beats the named file");
+    }
+
+    #[test]
+    fn a_disabled_control_section_is_refused() {
+        let dir = temp_dir("disabled");
+        let config = dir.join("server_config.json");
+        std::fs::write(&config, r#"{"control":{"enabled":false}}"#).expect("the config writes");
+        let err = resolve_connection(&args(&["--config", config.to_str().expect("utf-8 path")]))
+            .expect_err("a disabled door has nothing to connect to");
+        assert!(
+            format!("{err:#}").contains("control.enabled = false"),
+            "the refusal must name the switch: {err:#}"
+        );
+    }
+
+    #[test]
+    fn a_missing_token_file_names_the_path() {
+        let dir = temp_dir("missing-token");
+        let config = dir.join("server_config.json");
+        std::fs::write(&config, r#"{"control":{"port":8123}}"#).expect("the config writes");
+        let err = resolve_connection(&args(&["--config", config.to_str().expect("utf-8 path")]))
+            .expect_err("no token file means no hello");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("control_token.json"),
+            "the refusal must name the file it looked for: {text}"
+        );
+        assert!(
+            text.contains(&dir.to_string_lossy().to_string()),
+            "the refusal must name where it looked: {text}"
+        );
     }
 }

@@ -77,8 +77,12 @@ func stripANSI(s string) string {
 }
 
 // padRight pads s to width, counting only visible characters.
+//
+// Runes, not bytes: the table widths next to it are measured in runes, and a
+// Cyrillic name is two bytes per character -- byte counting padded nothing and
+// the columns split.
 func padRight(s string, width int) string {
-	visible := len(stripANSI(s))
+	visible := len([]rune(stripANSI(s)))
 	if visible >= width {
 		return s
 	}
@@ -98,18 +102,21 @@ func Separator(w io.Writer) {
 
 // Box draws a bordered box around lines.
 func Box(w io.Writer, title string, lines []string) {
-	width := len([]rune(title))
+	// The content width leaves room for one space after the title: the top
+	// border is "┌─ " + title + " " + dashes + "┐", so a title that fills the
+	// whole width used to push it one rune past the body and the bottom.
+	content := len([]rune(title)) + 1
 	for _, line := range lines {
-		if l := len([]rune(stripANSI(line))); l > width {
-			width = l
+		if l := len([]rune(stripANSI(line))); l > content {
+			content = l
 		}
 	}
-	width += 2
+	width := content + 2
 
 	fmt.Fprintf(w, "┌─ %s %s┐\n", title, strings.Repeat("─", max(0, width-len([]rune(title))-3)))
 	for _, line := range lines {
 		visible := len([]rune(stripANSI(line)))
-		fmt.Fprintf(w, "│ %s%s │\n", line, strings.Repeat(" ", max(0, width-1-visible)))
+		fmt.Fprintf(w, "│ %s%s │\n", line, strings.Repeat(" ", max(0, width-2-visible)))
 	}
 	fmt.Fprintf(w, "└%s┘\n", strings.Repeat("─", width))
 }
@@ -280,8 +287,9 @@ Flags:
   --server <path>        default RFS server binary
   --config <path>        default server config file
   --auto-restart         restart servers after an unexpected exit
-  --max-restarts <n>     max auto-restart attempts (0 = unlimited)
-  --restart-delay <dur>  delay between restart attempts (default 5s)
+                         (dashboard only: a detached start is not watched)
+  --max-restarts <n>     max auto-restart attempts (0 = unlimited; dashboard only)
+  --restart-delay <dur>  delay between restart attempts (default 5s; dashboard only)
   --ui                   launch the interactive dashboard
   -v                     verbose supervisor logging
 
@@ -292,7 +300,7 @@ Process commands:
   restart [name]         stop then start
   stop-all               stop every running profile
   kill-all               kill every running profile
-  restart-all            restart every known profile
+  restart-all            restart every running profile
   list                   list profiles and states
   status [name]          detailed status for one profile
   status-all             status for every running profile
@@ -310,6 +318,9 @@ Profiles:
   profile-delete <name>          delete a stopped profile
   profile-show <name>            print a profile as JSON
   config-set <name> <key> <value> set an editable profile field
+
+Misc:
+  version                        print the build (module version + VCS revision)
 
 Interactive dashboard keys: F1 help, F2 new profile, F3 start, F4 stop,
 F6 command line, F7 restart, F8 kill, F9 delete, F5 refresh, Ctrl+C quit.

@@ -33,6 +33,10 @@ fn packet_roundtrip() {
         protocol_version: PROTOCOL_VERSION,
         player_name: "test".to_string(),
         build_version: "0.1.0".to_string(),
+        // Bug №1057: the handshake nonce and ephemeral public key are part of
+        // the wire shape now.
+        client_nonce: 0x1057_u128,
+        client_pubkey: [0xAB; 32],
     };
     let header = PacketHeader::new(
         PacketType::Connect,
@@ -49,6 +53,34 @@ fn packet_roundtrip() {
     // production readers (`deserialize_limited` and friends) go through.
     let parsed = <ConnectPacket as Serializable>::deserialize(payload).unwrap();
     assert_eq!(parsed.player_name, "test");
+    // Bug №1057: the handshake nonce and public key are what both sides
+    // derive keys from; a codec that dropped or reordered them would silently
+    // break the handshake.
+    assert_eq!(parsed.client_nonce, packet.client_nonce);
+    assert_eq!(parsed.client_pubkey, packet.client_pubkey);
+}
+
+#[test]
+fn connect_challenge_roundtrips_the_server_public_key() {
+    let challenge = ConnectChallengePacket {
+        nonce: 0x216_u128,
+        server_pubkey: [0xCD; 32],
+        client_nonce: 0x1057_u128,
+    };
+    let header = PacketHeader::new(
+        PacketType::ConnectChallenge,
+        ChannelType::ReliableOrdered,
+        1,
+        0,
+        0,
+        0,
+    );
+    let data = serialize_packet(&challenge, header).unwrap();
+    let (_, payload) = deserialize_packet(&data).unwrap();
+    let parsed = <ConnectChallengePacket as Serializable>::deserialize(payload).unwrap();
+    assert_eq!(parsed.nonce, challenge.nonce);
+    assert_eq!(parsed.server_pubkey, challenge.server_pubkey);
+    assert_eq!(parsed.client_nonce, challenge.client_nonce);
 }
 
 #[test]
@@ -201,19 +233,21 @@ fn the_no746_wire_transform_pins_the_one_scale_case_under_the_no746_budget() {
 }
 
 #[test]
-fn the_no746_wire_transform_encodes_an_identity_exactly_seventeen_bytes() {
+fn the_no746_wire_transform_encodes_an_identity_compactly() {
     // The identity rides the fast path: shares are all zero (one byte each
     // in postcard's varint), axis 3 carries nothing, the None scale tag
-    // closes the form — 12 + 1 + 3 + 1 = 17 bytes, bit-stable across
-    // encodes. A drift here means the field order or the varint behaviour
-    // moved: PROTOCOL_VERSION bump with a note about who depends on it.
+    // closes the form. The position is millimetres as i32 since A12 stage 4
+    // (7.5, -2.0, 88.0 -> 7500, -2000, 88000 = 2 + 2 + 3 varint bytes), so the
+    // form is 7 + 1 + 3 + 1 = 12 bytes, bit-stable across encodes. A drift
+    // here means the field order or the varint behaviour moved:
+    // PROTOCOL_VERSION bump with a note about who depends on it.
     let t = Transform::new(Vec3f::new(7.5, -2.0, 88.0), Quatf::IDENTITY, Vec3f::ONE);
     let bytes =
         <WireTransform as Serializable>::serialize(&WireTransform::from_transform(&t)).unwrap();
     assert_eq!(
         bytes.len(),
-        17,
-        "the identity WireTransform moved; №746 pins it at 17 B"
+        12,
+        "the identity WireTransform moved; the fixed-point form pins it at 12 B"
     );
     let back = <WireTransform as Serializable>::deserialize(&bytes)
         .unwrap()

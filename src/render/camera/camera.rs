@@ -78,6 +78,32 @@ pub trait Camera: Send + Sync + Debug {
         }
     }
 
+    /// The camera's orientation, reconstructed from its basis by default.
+    ///
+    /// The mirror that copies this camera into the scene has to copy the
+    /// *actual* rotation, not the controller's yaw/pitch: modes that orient the
+    /// camera another way (orbital) would otherwise desynchronise. Concrete
+    /// cameras with a stored rotation override this with the exact value.
+    fn rotation(&self) -> Quat {
+        let forward = self.forward();
+        let up = self.up();
+        if !forward.is_finite()
+            || !up.is_finite()
+            || forward.length_squared() < 1e-12
+            || up.length_squared() < 1e-12
+        {
+            return Quat::IDENTITY;
+        }
+        let forward = forward.normalize();
+        let right = up.cross(forward);
+        if right.length_squared() < 1e-12 {
+            return Quat::IDENTITY;
+        }
+        let right = right.normalize();
+        let up = forward.cross(right).normalize();
+        Quat::from_mat3(&Mat3::from_cols(right, up, forward))
+    }
+
     /// Cast to `Any` (for downcasting)
     fn as_any(&self) -> &dyn Any;
 
@@ -131,19 +157,26 @@ pub trait Camera: Send + Sync + Debug {
             || target_height <= 1e-6
             || !target_width.is_finite()
             || !target_height.is_finite()
+            || !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
         {
             return (0.0, 0.0, 1.0, 1.0);
         }
         // (0,0,0,0) is the full-target sentinel for perspective cameras.
-        if w <= 1e-6 || h <= 1e-6 || !w.is_finite() || !h.is_finite() {
+        if w <= 1e-6 || h <= 1e-6 {
             return (0.0, 0.0, 1.0, 1.0);
         }
-        (
-            (x / target_width).clamp(0.0, 1.0),
-            (y / target_height).clamp(0.0, 1.0),
-            (w / target_width).clamp(0.0, 1.0),
-            (h / target_height).clamp(0.0, 1.0),
-        )
+        // Clamp the interval, not each coordinate on its own: x and width are
+        // one range, and clamping them independently let x + w exceed 1 (a
+        // viewport starting at 700 of 800 px with width 400 became 0.875 +
+        // 0.5), which maps outside the render target.
+        let x = (x / target_width).clamp(0.0, 1.0);
+        let y = (y / target_height).clamp(0.0, 1.0);
+        let w = (w / target_width).clamp(0.0, 1.0 - x);
+        let h = (h / target_height).clamp(0.0, 1.0 - y);
+        (x, y, w, h)
     }
 }
 
@@ -240,7 +273,11 @@ impl Camera for PerspectiveCamera {
     }
 
     fn projection_matrix(&self) -> Mat4 {
-        Mat4::perspective_rh_gl(self.fov, self.aspect_ratio, self.near_plane, self.far_plane)
+        // Vulkan clip space (0..1 depth), not the OpenGL one: every depth
+        // consumer in the renderer (cluster slices, cascades, forward
+        // linear_depth) inverts depth with the Vulkan convention, and a GL
+        // projection put fragments in the wrong slice near the camera.
+        Mat4::perspective_rh(self.fov, self.aspect_ratio, self.near_plane, self.far_plane)
     }
 
     fn position(&self) -> Vec3 {
@@ -253,6 +290,10 @@ impl Camera for PerspectiveCamera {
 
     fn up(&self) -> Vec3 {
         self.rotation * Vec3::Y
+    }
+
+    fn rotation(&self) -> Quat {
+        self.rotation
     }
 
     fn near_plane(&self) -> f32 {
@@ -382,7 +423,7 @@ impl Camera for OrthographicCamera {
     }
 
     fn projection_matrix(&self) -> Mat4 {
-        Mat4::orthographic_rh_gl(
+        Mat4::orthographic_rh(
             self.left,
             self.right,
             self.bottom,
@@ -402,6 +443,10 @@ impl Camera for OrthographicCamera {
 
     fn up(&self) -> Vec3 {
         self.rotation * Vec3::Y
+    }
+
+    fn rotation(&self) -> Quat {
+        self.rotation
     }
 
     fn near_plane(&self) -> f32 {
@@ -666,22 +711,14 @@ mod bug_212 {
 #[cfg(test)]
 mod bug_107_contract {
     use super::*;
-    use crate::render::scene::culling::{Frustum, FrustumPlane};
     use glam::Vec3;
 
-    fn planes_close(a: &[FrustumPlane; 6], b: &[FrustumPlane; 6]) {
-        for (i, (pa, pb)) in a.iter().zip(b.iter()).enumerate() {
-            let n = (pa.normal - pb.normal).length();
-            let d = (pa.distance - pb.distance).abs();
-            assert!(
-                n < 1e-4 && d < 1e-4,
-                "plane {i} differs: normal delta {n}, distance delta {d}"
-            );
-        }
-    }
-
+    /// The frustum against an independent oracle, not against the code it is
+    /// built from (`frustum()` itself calls `Frustum::from_matrix`, so the old
+    /// test compared that call with itself). The oracle is the camera's own
+    /// view volume, computed from its basis and half-angles.
     #[test]
-    fn camera_frustum_matches_scene_culling_matrix_contract() {
+    fn camera_frustum_agrees_with_an_analytic_view_volume() {
         let cam = PerspectiveCamera::new(
             Vec3::new(0.0, 2.0, 5.0),
             std::f32::consts::PI / 3.0,
@@ -690,13 +727,49 @@ mod bug_107_contract {
             500.0,
         )
         .with_rotation(Quat::from_euler(glam::EulerRot::YXZ, 0.3, -0.1, 0.0));
+        let frustum = cam.frustum();
 
-        let from_camera = cam.frustum();
-        let from_matrix = Frustum::from_matrix(cam.view_projection_matrix());
-        planes_close(&from_camera.planes, &from_matrix.planes);
+        let forward = cam.forward();
+        let up = cam.up();
+        let right = up.cross(forward);
+        let tan_half = (cam.fov() * 0.5).tan();
+        let inside = |point: Vec3| {
+            let relative = point - cam.position();
+            let depth = relative.dot(forward);
+            if depth < cam.near_plane() || depth > cam.far_plane() {
+                return false;
+            }
+            let half_height = depth * tan_half;
+            let half_width = half_height * cam.aspect_ratio();
+            relative.dot(right).abs() <= half_width && relative.dot(up).abs() <= half_height
+        };
 
-        let planes = cam.frustum_planes();
-        planes_close(&planes, &from_matrix.planes);
+        let mut checked = 0;
+        for depth in [0.05_f32, 0.2, 1.0, 5.0, 50.0, 120.0, 400.0] {
+            // Kept away from exactly 1.0: the box has its own extent, and a
+            // point on the boundary is legitimately both answers.
+            for x in [0.0_f32, 0.5, 0.9, 1.1, 1.5] {
+                for y in [0.0_f32, 0.5, 0.9, 1.1, 1.5] {
+                    let half_height = depth * tan_half;
+                    let half_width = half_height * cam.aspect_ratio();
+                    let point = cam.position()
+                        + forward * depth
+                        + right * (x * half_width)
+                        + up * (y * half_height);
+                    let boxed = crate::render::scene::culling::Aabb::new(
+                        point - Vec3::splat(1e-4),
+                        point + Vec3::splat(1e-4),
+                    );
+                    assert_eq!(
+                        frustum.is_visible(&boxed),
+                        inside(point),
+                        "disagreement at depth {depth}, offsets ({x}, {y}), point {point:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100);
     }
 
     #[test]
@@ -737,6 +810,21 @@ mod bug_107_contract {
         assert!((y - 0.125).abs() < 1e-6);
         assert!((w - 0.5).abs() < 1e-6);
         assert!((h - 0.5).abs() < 1e-6);
+    }
+
+    /// The viewport is an interval: a sub-rect starting near the right edge
+    /// must be clipped so `x + w` stays inside the target. Clamping x and w
+    /// separately let it run past 1.
+    #[test]
+    fn normalized_viewport_clamps_the_interval_not_each_coordinate() {
+        let cam = PerspectiveCamera::default().with_viewport(700.0, 900.0, 400.0, 400.0);
+        let (x, y, w, h) = cam.normalized_viewport(800.0, 1000.0);
+        assert!((x - 0.875).abs() < 1e-6, "x {x}");
+        assert!((w - 0.125).abs() < 1e-6, "w {w}");
+        assert!(x + w <= 1.0 + 1e-6, "x + w = {}", x + w);
+        assert!((y - 0.9).abs() < 1e-6, "y {y}");
+        assert!((h - 0.1).abs() < 1e-6, "h {h}");
+        assert!(y + h <= 1.0 + 1e-6, "y + h = {}", y + h);
     }
 
     #[test]

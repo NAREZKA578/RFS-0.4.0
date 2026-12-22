@@ -6,6 +6,7 @@ pub mod convert;
 mod descriptor;
 mod device;
 mod instance;
+pub mod present;
 mod record;
 
 pub use instance::D3D12Backend;

@@ -6,7 +6,8 @@ use rfs_core::time::Tick;
 use rfs_net::{
     entity_layer, DeltaCompressor, EntitySnapshot, ProjectileSnapshot, Snapshot, SnapshotBuffer,
     LAYER_COMPARTMENT, LAYER_PLAYER, LAYER_PROJECTILE, LAYER_SHIP, MAX_DELTA_CREATED,
-    MAX_DELTA_PROJECTILES, MAX_DELTA_UPDATED,
+    MAX_DELTA_PROJECTILES, MAX_DELTA_UPDATED, MAX_ENTITIES_PER_SNAPSHOT,
+    MAX_PROJECTILES_PER_SNAPSHOT,
 };
 
 fn empty_snapshot(tick: u64) -> Snapshot {
@@ -24,6 +25,7 @@ fn test_entity(id: u64, entity_type: EntityType, health: f32) -> EntitySnapshot 
         entity_id: EntityId::new(id),
         entity_type,
         transform: Transform::new(Vec3f::new(0.0, 0.0, 0.0), Quatf::IDENTITY, Vec3f::ONE),
+        position_exact: rfs_core::world_position::WorldPosition::ZERO,
         velocity: Vec3f::new(0.0, 0.0, 0.0),
         angular_velocity: Vec3f::new(0.0, 0.0, 0.0),
         health,
@@ -133,7 +135,7 @@ fn test_projectile(id: u64, position: Vec3f) -> ProjectileSnapshot {
     ProjectileSnapshot {
         entity_id: EntityId::new(id),
         projectile_type: ProjectileType::Cannonball,
-        position,
+        position: rfs_core::world_position::WorldPosition::from_vec3(position),
         velocity: Vec3f::new(0.0, 0.0, 10.0),
         spawn_tick: 0,
         lifetime: 5.0,
@@ -151,10 +153,16 @@ fn test_projectile(id: u64, position: Vec3f) -> ProjectileSnapshot {
 ///
 /// The cap is now a withhold: nothing is sent and the base stays put, so the
 /// content goes out whole on a later tick.
+///
+/// The base is deliberately non-empty: an empty base is a resync, which is
+/// held to the full-snapshot bound instead of the incremental cap (bug
+/// №1057, covered by `a_resync_from_an_empty_base_is_not_held_to_the_incremental_caps`).
 #[test]
 fn a_delta_over_the_created_cap_is_withheld_and_the_base_stays_put() {
     let comp = DeltaCompressor::new();
-    let base = empty_snapshot(10);
+    let mut base = empty_snapshot(10);
+    base.entities
+        .push(test_entity(9999, EntityType::Player, 100.0));
     let mut target = empty_snapshot(11);
     for id in 0..(MAX_DELTA_CREATED as u64 + 1) {
         target
@@ -172,6 +180,9 @@ fn a_delta_over_the_created_cap_is_withheld_and_the_base_stays_put() {
     // If the ring had advanced to 11, the next delta would declare base 11 and
     // the client would reject it for a base mismatch — permanently.
     let mut small = empty_snapshot(12);
+    small
+        .entities
+        .push(test_entity(9999, EntityType::Player, 100.0));
     small
         .entities
         .push(test_entity(900, EntityType::Player, 100.0));
@@ -215,10 +226,13 @@ fn a_delta_over_the_updated_cap_is_withheld() {
 }
 
 /// And for the projectile cap, which is a combined created+updated budget.
+/// The base is non-empty so this exercises the incremental path, not a resync.
 #[test]
 fn a_delta_over_the_projectile_cap_is_withheld() {
     let comp = DeltaCompressor::new();
-    let base = empty_snapshot(10);
+    let mut base = empty_snapshot(10);
+    base.projectiles
+        .push(test_projectile(9999, Vec3f::new(0.0, 0.0, 0.0)));
     let mut target = empty_snapshot(11);
     for id in 0..(MAX_DELTA_PROJECTILES as u64 + 1) {
         target
@@ -230,6 +244,43 @@ fn a_delta_over_the_projectile_cap_is_withheld() {
     assert!(
         delta.is_empty(),
         "an over-cap delta must be withheld, not truncated and sent"
+    );
+}
+
+/// Bug №1057: a resync diffs against an empty base. The client accepts up to
+/// MAX_ENTITIES_PER_SNAPSHOT / MAX_PROJECTILES_PER_SNAPSHOT, so the resync must
+/// not be held to the smaller incremental caps: with those, every resync was
+/// withheld, the base never moved, and the client could never converge.
+#[test]
+fn a_resync_from_an_empty_base_is_not_held_to_the_incremental_caps() {
+    let comp = DeltaCompressor::new();
+    let base = empty_snapshot(10);
+    let mut target = empty_snapshot(11);
+    for id in 0..MAX_ENTITIES_PER_SNAPSHOT as u64 {
+        target
+            .entities
+            .push(test_entity(id, EntityType::Player, 100.0));
+    }
+    for id in 0..MAX_PROJECTILES_PER_SNAPSHOT as u64 {
+        target
+            .projectiles
+            .push(test_projectile(id, Vec3f::new(id as f32, 0.0, 0.0)));
+    }
+
+    let delta = comp.create_delta(5, LAYER_PLAYER, &base, &target);
+    assert!(
+        !delta.is_empty(),
+        "a resync larger than the incremental caps must not be withheld forever"
+    );
+    assert_eq!(
+        delta.created.len(),
+        MAX_ENTITIES_PER_SNAPSHOT,
+        "the resync gets the full snapshot entity bound"
+    );
+    assert_eq!(
+        delta.projectile_created.len(),
+        MAX_PROJECTILES_PER_SNAPSHOT,
+        "the resync gets the full snapshot projectile bound"
     );
 }
 

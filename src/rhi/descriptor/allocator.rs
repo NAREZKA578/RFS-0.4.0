@@ -54,15 +54,6 @@ impl DescriptorPool {
         self.allocated_sets
     }
 
-    fn layout_type_counts(layout: &DescriptorSetLayout) -> HashMap<DescriptorType, u32> {
-        let mut counts: HashMap<DescriptorType, u32> = HashMap::new();
-        for binding in layout.bindings() {
-            let count = binding.count.max(1);
-            *counts.entry(binding.ty).or_insert(0) += count;
-        }
-        counts
-    }
-
     /// Returns `true` if the pool has room for the given layout, including
     /// per-type pool sizing (Bug #991).
     pub fn can_allocate_layout(&self, layout: &DescriptorSetLayout) -> bool {
@@ -73,7 +64,7 @@ impl DescriptorPool {
         if self.allocated_descriptors + needed_total > self.desc.total_descriptors() {
             return false;
         }
-        for (ty, needed) in Self::layout_type_counts(layout) {
+        for (ty, needed) in layout.type_counts() {
             let capacity = self
                 .desc
                 .pool_sizes
@@ -103,7 +94,7 @@ impl DescriptorPool {
             return None;
         }
         let needed = layout.total_descriptors();
-        for (ty, count) in Self::layout_type_counts(layout) {
+        for (ty, count) in layout.type_counts() {
             *self.allocated_by_type.entry(ty).or_insert(0) += count;
         }
         self.allocated_sets += 1;
@@ -140,11 +131,7 @@ impl DescriptorAllocator {
     }
 
     fn pool_desc_for_layout(layout: &DescriptorSetLayout) -> DescriptorPoolDesc {
-        let mut counts: HashMap<DescriptorType, u32> = HashMap::new();
-        for binding in layout.bindings() {
-            let count = binding.count.max(1);
-            *counts.entry(binding.ty).or_insert(0) += count;
-        }
+        let mut counts = layout.type_counts();
         if counts.is_empty() {
             // Empty layout: keep a minimal valid pool so allocation is tracked.
             counts.insert(DescriptorType::UniformBuffer, 1);
@@ -241,5 +228,25 @@ mod tests {
         });
         let layout = layout_sampler();
         assert!(pool.allocate(&layout).is_none());
+    }
+
+    /// The pool sizing and the layout total must use the same counting rule;
+    /// they disagreed on a binding declared with zero descriptors.
+    #[test]
+    fn a_zero_count_binding_is_sized_as_one() {
+        let layout = DescriptorSetLayout::new(crate::descriptor::layout::DescriptorSetLayoutDesc {
+            bindings: vec![DescriptorBinding {
+                binding: 0,
+                ty: DescriptorType::Sampler,
+                count: 0,
+                stages: ShaderStage::FRAGMENT,
+                immutable_samplers: None,
+            }],
+        });
+        assert_eq!(layout.total_descriptors(), 1);
+        let pool_desc = DescriptorAllocator::pool_desc_for_layout(&layout);
+        assert_eq!(pool_desc.total_descriptors(), 1);
+        let mut pool = DescriptorPool::new(pool_desc);
+        assert!(pool.allocate(&layout).is_some());
     }
 }

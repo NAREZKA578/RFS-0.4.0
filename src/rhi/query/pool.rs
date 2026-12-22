@@ -97,11 +97,19 @@ impl QueryPool {
     }
 
     /// Closes the query at `index`. A result must have been written by then.
+    ///
+    /// Returns `false` when the slot was not open *or* carries no result yet:
+    /// an "ended" query without an answer is exactly the state a later read
+    /// would mistake for a real measurement. The slot stays open on the latter
+    /// failure so the result can still be written and the query ended.
     pub fn end(&mut self, index: u32) -> bool {
         let Some(slot) = self.active.get_mut(index as usize) else {
             return false;
         };
         if !*slot {
+            return false;
+        }
+        if !self.available.get(index as usize).copied().unwrap_or(false) {
             return false;
         }
         *slot = false;
@@ -115,6 +123,10 @@ impl QueryPool {
     /// invisible, so a query pool could report a plausible-looking result that
     /// no GPU work ever produced. It now returns `false` and counts the
     /// rejection.
+    ///
+    /// The result's type has to match the pool's query type as well: a
+    /// timestamp stored in an occlusion pool reads back as a timestamp and is
+    /// then interpreted as a boolean.
     pub fn write(&mut self, index: u32, result: QueryResult) -> bool {
         let in_range = (index as usize) < self.results.len();
         if !in_range {
@@ -122,6 +134,10 @@ impl QueryPool {
             return false;
         }
         if !self.active[index as usize] {
+            self.rejected_writes += 1;
+            return false;
+        }
+        if !result.matches_type(self.desc.ty) {
             self.rejected_writes += 1;
             return false;
         }
@@ -134,8 +150,13 @@ impl QueryPool {
     ///
     /// For a backend that already owns the bracketing (a real Vulkan command
     /// buffer, where the driver enforces the ordering) and for tests that
-    /// exercise the result path without the command-buffer machinery.
+    /// exercise the result path without the command-buffer machinery. The
+    /// result type is still checked against the pool's type.
     pub fn write_unvalidated(&mut self, index: u32, result: QueryResult) -> bool {
+        if !result.matches_type(self.desc.ty) {
+            self.rejected_writes += 1;
+            return false;
+        }
         let Some(slot) = self.results.get_mut(index as usize) else {
             self.rejected_writes += 1;
             return false;
@@ -280,6 +301,38 @@ mod tests {
         let mut p = pool(1);
         assert!(!p.begin(5));
         assert!(!p.end(5));
+    }
+
+    /// A pool is typed: a result of another kind must not be stored.
+    #[test]
+    fn a_result_of_the_wrong_type_is_refused() {
+        let mut p = pool(1); // Timestamp
+        assert!(p.begin(0));
+        assert!(!p.write(0, QueryResult::Occlusion(true)));
+        assert_eq!(p.rejected_writes(), 1);
+        assert_eq!(p.get(0), None);
+
+        // The unvalidated path checks the type too: it only skips bracketing.
+        assert!(!p.write_unvalidated(0, QueryResult::CompactionSize(3)));
+        assert_eq!(p.rejected_writes(), 2);
+
+        assert!(p.write(0, QueryResult::Timestamp(9)));
+        assert!(p.end(0));
+    }
+
+    /// Ending a query that has no result yet would report a measurement that
+    /// was never taken.
+    #[test]
+    fn end_requires_a_result() {
+        let mut p = pool(1);
+        assert!(p.begin(0));
+        assert!(!p.end(0), "no result was written");
+        assert!(
+            p.is_active(0),
+            "the slot stays open so it can still be used"
+        );
+        assert!(p.write(0, QueryResult::Timestamp(1)));
+        assert!(p.end(0));
     }
 
     /// The escape hatch stays available for backends that own the bracketing.

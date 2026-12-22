@@ -1,6 +1,6 @@
 # Руководство по созданию надзирателя (Supervisor) для RFS
 
-> **Надзиратель** — standalone-программа (вне Rust-воркспейса), которая запускает, останавливает и мониторит серверы RFS через их контрольный порт. Описана в `.DOC/new/server-interface-plan.md`, разделы 3, 5, 8.
+> **Надзиратель** — standalone-программа (вне Rust-воркспейса), которая запускает, останавливает и мониторит серверы RFS через их контрольный порт. Описан в `.DOC/На будущие планы/TODO.md` (старый `server-interface-plan.md` влит туда и удалён).
 
 Этот документ позволяет любому разработчику создать свой собственный надзиратель на любом языке программирования. Он не зависит от кода RFS — достаточно реализовать клиент контрольного порта.
 
@@ -93,6 +93,9 @@
 - **Никогда не логируется** и **никогда не эхаится** в ответах
 - Отдельный от `auth_token` игрока (№700)
 - Чтение токена: `ctl --token-file control_token.json` или напрямую из файла
+- **Перевыпуск без рестарта:** команда `rotate_token` (см. §3). Новый токен
+  сначала записывается в файл, и только потом сервер начинает его принимать,
+  поэтому старые соединения не рвутся, а клиенту достаточно перечитать файл.
 
 Пример файла токена:
 ```json
@@ -147,9 +150,10 @@
 | `ban` | `target`, `reason` | Заблокировать цель (Steam ID или адрес) | 3 |
 | `unban` | `target` | Убрать цель из бан-листа | 3 |
 | `banlist` | `tail` | Показать бан-лист | 3 |
-| `end_match` | — | Завершить матч (состояние `ending`) | 4 |
-| `start_match` | — | Начать матч (состояние `in_progress`) | 4 |
-| `restart_match` | — | Сбросить матч в `waiting` | 4 |
+| `rotate_token` | — | Перевыпустить токен управления без рестарта: новый токен сначала записывается в файл, потом принимается сервером | 3 |
+| `end_match` | — | Завершить матч: отключить всех с `MatchEnded`, пересоздать матч (новый `match_id`, tick 0, новый roster), состояние `waiting` | 4 |
+| `start_match` | — | Начать текущий матч (состояние `in_progress`); состояние матча не сбрасывается | 4 |
+| `restart_match` | — | Пересоздать матч: отключить всех с `MatchEnded`, новый `match_id`, tick 0, новый roster, состояние `waiting` | 4 |
 
 ---
 
@@ -263,8 +267,13 @@ func Dial(addr, token string) (*ControlClient, error) {
 }
 
 func (c *ControlClient) hello() error {
-    req := fmt.Sprintf(`{"hello":{"token":"%s","proto":1}}` + "\n", c.token)
-    if _, err := c.conn.Write([]byte(req)); err != nil {
+    req, err := json.Marshal(map[string]interface{}{
+        "hello": map[string]interface{}{"token": c.token, "proto": 1},
+    })
+    if err != nil {
+        return err
+    }
+    if _, err := c.conn.Write(append(req, '\n')); err != nil {
         return err
     }
     line, err := c.reader.ReadString('\n')
@@ -444,7 +453,7 @@ printf '{"hello":{"token":"%s","proto":1}}\n{"id":1,"cmd":"status"}\n' "$TOKEN" 
 # pid:     1234
 # addr:    0.0.0.0:7777
 # uptime:  1h2m3s
-# mem:     256.5 MB
+# memory:  256.5 MB
 # cpu:     12.3%
 ```
 
@@ -516,16 +525,16 @@ printf '{"hello":{"token":"%s","proto":1}}\n{"id":1,"cmd":"status"}\n' "$TOKEN" 
 
 ## 11. Связь с панелью (этап 6)
 
-Окно панели (Rust, `crates/panel`) разговаривает **только с надзирателем**, а надзиратель — с серверами. Это позволяет:
+Окно панели (внешняя панель; в этом репозитории её нет) разговаривает **только с надзирателем**, а надзиратель — с серверами. Это позволяет:
 - Окну не знать о бинарниках серверов
 - Надзирателю мерять память и CPU процесса (что окно не может)
 - Управлять несколькими серверами из одного окна
 
-Панель подключается к contrôle порту надзирателя (а не напрямую к серверам) и пересылает команды на подходящий сервер по имени профиля.
+Панель управляет надзирателем через его CLI, а к серверам подключается по их контрольным портам (сам надзиратель контрольного порта не имеет).
 
 ---
 
-## 11. Быстрый старт (копипаста)
+## 12. Быстрый старт (копипаста)
 
 ```bash
 # 1. Собрать сервер
@@ -534,7 +543,7 @@ cargo build --release --bin server
 
 # 2. Собрать надзиратель
 cd ../ops/orchestrator
-go build -o rfs-orchestrator .
+go build -o rfs-orchestrator ./cmd
 
 # 3. Запустить сервер через надзиратель
 ./rfs-orchestrator --server ../server_src/target/release/server.exe start main
@@ -551,65 +560,88 @@ go build -o rfs-orchestrator .
 
 ---
 
-## 12. HTTP API для панели (Rust UI)
+## 13. Управление из панели: CLI и контрольный порт
 
-Окно панели (Rust, `crates/panel`) подключается к HTTP API надзирателя вместо прямого подключения к contrôle портам серверов. Это централизует управление и позволяет панели не знать о бинарниках серверов.
+У надзирателя **нет HTTP API**: флагов `--http` / `--http-addr` не существует, и
+HTTP-сервер не поднимается. Панель (внешняя; в этом репозитории её нет) работает с надзирателем
+двумя способами:
 
-### Запуск HTTP API
+1. **CLI** — однократные команды `rfs-orchestrator` (запуск, остановка, статус,
+   метрики, пересылка контрольных команд).
+2. **Контрольный порт сервера** (`127.0.0.1:<control_port>`) — тот же
+   newline-delimited JSON протокол, что у `ctl`: сначала hello с токеном, затем
+   команды.
+
+### Флаги запуска (реальные)
 
 ```bash
-./rfs-orchestrator --server ./server.exe --http --http-addr 127.0.0.1:8080 start main
+./rfs-orchestrator \
+  --profiles ./profiles \      # каталог профилей (по умолчанию ./profiles)
+  --server ./server.exe \      # бинарник сервера по умолчанию
+  --config ./server_config.json \
+  --auto-restart --restart-delay 5s --max-restarts 3 \
+  -v \                        # подробный лог
+  --ui                        # интерактивный терминальный дашборд
 ```
 
-### Эндпоинты
+Без подкоманды (или с `--ui`) открывается терминальный дашборд.
 
-| Метод | Путь | Описание |
-|-------|------|----------|
-| `GET` | `/` | Информация о сервисе |
-| `GET` | `/api/health` | Проверка здоровья надзирателя |
-| `GET` | `/api/profiles` | Список всех профилей с состоянием |
-| `GET` | `/api/profiles/{name}` | Конфигурация профиля |
-| `GET` | `/api/profiles/{name}/status` | Детальный статус профиля |
-| `GET` | `/api/profiles/{name}/metrics` | Метрики (память, CPU, рестарты) |
-| `POST` | `/api/profiles/{name}/start` | Запуск профиля |
-| `POST` | `/api/profiles/{name}/stop` | Остановка профиля |
-| `POST` | `/api/profiles/{name}/kill` | Немедленное убийство |
-| `POST` | `/api/profiles/{name}/restart` | Перезапуск |
-| `POST` | `/api/profiles/{name}/exec` | Выполнить contrôle команду |
-| `POST` | `/api/profiles/start-all` | Запуск всех профилей |
-| `POST` | `/api/profiles/stop-all` | Остановка всех профилей |
-| `POST` | `/api/profiles/kill-all` | Убийство всех профилей |
-| `GET` | `/api/ws` | WebSocketライブ обновления (заглушка, используйте polling) |
+### Команды CLI
+
+| Команда | Описание |
+|---------|----------|
+| `start [name]` | запустить профиль (по умолчанию `default`) |
+| `stop [name]` / `stop-all` | мягко остановить профиль / все запущенные |
+| `kill [name]` / `kill-all` | убить профиль / все запущенные |
+| `restart [name]` / `restart-all` | перезапустить профиль / только запущенные |
+| `list` | таблица профилей |
+| `status [name]` / `status-all` | подробный статус / всех запущенных |
+| `metrics [name]` | память, CPU, рестарты, health |
+| `health [name]` | проверка через контрольный порт |
+| `watch [name]` | поток логов сервера (follow, завершается с процессом) |
+| `exec [<name>] <cmd> [args...]` | послать контрольную команду |
+| `say-all <text>` | объявление всем запущенным серверам |
+| `profile-create <name> [bin]` | создать профиль |
+| `profile-delete <name>` | удалить остановленный профиль |
+| `profile-show <name>` | показать JSON профиля |
+| `config-set <name> <key> <value>` | изменить настройку профиля |
+
+Массовые команды (`stop-all`, `kill-all`, `restart-all`, `say-all`) обходят все
+профили, сообщают об ошибках по каждому и завершаются с ненулевым кодом, если
+хотя бы одна операция не удалась. `restart-all` не запускает остановленные
+профили.
 
 ### Пример: панель получает статус всех профилей
 
 ```bash
-curl http://127.0.0.1:8080/api/profiles
-# [{"name":"main","state":"running","port":7778,"tags":["prod"],"running":true}]
+./rfs-orchestrator status-all
+./rfs-orchestrator list
 ```
 
 ### Пример: панель отправляет команду say
 
 ```bash
-curl -X POST http://127.0.0.1:8080/api/profiles/main/exec \
-  -H "Content-Type: application/json" \
-  -d '{"command":"say","args":["сервер перезагружается"]}'
+./rfs-orchestrator exec main say "сервер перезагружается"
+# или всем сразу:
+./rfs-orchestrator say-all "сервер перезагружается"
 ```
 
 ### Пример: панель получает метрики
 
 ```bash
-curl http://127.0.0.1:8080/api/profiles/main/metrics
-# {"name":"main","state":"running","pid":1234,"uptime":"1h2m","mem_mb":256.5,"cpu_percent":12.3}
+./rfs-orchestrator metrics main
 ```
 
-### WebSocket (в разработке)
+### Контрольный порт напрямую
 
-Эндпоинт `/api/ws` пока возвращает заглушку. Панель может использовать polling через `/api/profiles` и `/api/profiles/{name}/status` для получения обновлений в реальном времени.
+Команды, которые понимает сервер: `status`, `perf`, `net`, `players`, `config`,
+`log`, `watch`, `audit`, `say`, `kick`, `stop`, `reload`, `ban`, `unban`,
+`banlist`, `rotate_token`, `end_match`, `start_match`, `restart_match`. Токен лежит в
+`control_token.json` рядом с конфигом сервера.
 
 ---
 
-## 13. Терминальный UI надзирателя
+## 14. Терминальный UI надзирателя
 
 Надзиратель имеет встроенный цветной терминальный интерфейс для оператора:
 
@@ -636,4 +668,4 @@ beta    stopped 0     -                -        0       0%      dev
 
 ---
 
-*Документация соответствует `.DOC/new/server-interface-plan.md` (Приложение А, этапы 1–4, раздел 8). Актуальна на 07 ноября 2026.*
+*Документация соответствует `.DOC/На будущие планы/TODO.md` (старый `server-interface-plan.md` влит туда и удалён). Актуальна на 07 ноября 2026.*

@@ -10,13 +10,8 @@
 use crate::pipeline::graphics::{
     BlendFactor, BlendOp, CullMode, LogicOp, PolygonMode, PrimitiveTopology, StencilOp,
 };
-use crate::resource::{AddressMode, BorderColor, CompareOp, FilterMode};
-use crate::types::{ColorComponentFlags, Format, IndexType};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_LINESTRIP,
-    D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-};
+use crate::resource::{AddressMode, CompareOp, FilterMode};
+use crate::types::ColorComponentFlags;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BLEND, D3D12_BLEND_BLEND_FACTOR, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_DEST_COLOR,
     D3D12_BLEND_INV_BLEND_FACTOR, D3D12_BLEND_INV_DEST_ALPHA, D3D12_BLEND_INV_DEST_COLOR,
@@ -48,142 +43,13 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
     D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM,
-    DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
-    DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
-    DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM,
-    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
-    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R11G11B10_FLOAT,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16_FLOAT,
-    DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16_UINT,
-    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_SNORM,
-    DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UNORM,
-    DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
-    DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32_FLOAT,
-    DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G8X24_TYPELESS,
-    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R32_SINT,
-    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_SINT,
-    DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8_SINT, DXGI_FORMAT_R8G8_SNORM,
-    DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8_SNORM,
-    DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+
+// The format table and the D3D-common mappings are shared with D3D11: one
+// table, re-exported under the names this backend's callers already use.
+pub use crate::backend::dxgi::{
+    d3d_border_color, d3d_index_format, d3d_topology, depth_srv_format, dxgi_format, row_pitch,
+    typeless_base,
 };
-
-/// RHI format to DXGI format. `None` means D3D12 has no mapping for the
-/// format: pure stencil (`S8_UINT`), the mobile-oriented ASTC/ETC2/EAC
-/// family, and `B8G8R8A8_SNORM`/`B8G8R8A8_UINT`, which DXGI never defined.
-///
-/// D3D12 and D3D11 speak the same `DXGI_FORMAT` values, so the table is the
-/// D3D11 table's twin on purpose: a deliberate divergence must be written
-/// down, and there is none.
-pub fn dxgi_format(format: Format) -> Option<DXGI_FORMAT> {
-    use Format::*;
-    Some(match format {
-        R8_UNORM => DXGI_FORMAT_R8_UNORM,
-        R8_SNORM => DXGI_FORMAT_R8_SNORM,
-        R8_UINT => DXGI_FORMAT_R8_UINT,
-        R8_SINT => DXGI_FORMAT_R8_SINT,
-        R16_UNORM => DXGI_FORMAT_R16_UNORM,
-        R16_SNORM => DXGI_FORMAT_R16_SNORM,
-        R16_UINT => DXGI_FORMAT_R16_UINT,
-        R16_SINT => DXGI_FORMAT_R16_SINT,
-        R16_SFLOAT => DXGI_FORMAT_R16_FLOAT,
-        RG8_UNORM => DXGI_FORMAT_R8G8_UNORM,
-        RG8_SNORM => DXGI_FORMAT_R8G8_SNORM,
-        RG8_UINT => DXGI_FORMAT_R8G8_UINT,
-        RG8_SINT => DXGI_FORMAT_R8G8_SINT,
-        R32_UINT => DXGI_FORMAT_R32_UINT,
-        R32_SINT => DXGI_FORMAT_R32_SINT,
-        R32_SFLOAT => DXGI_FORMAT_R32_FLOAT,
-        RG16_UNORM => DXGI_FORMAT_R16G16_UNORM,
-        RG16_SNORM => DXGI_FORMAT_R16G16_SNORM,
-        RG16_UINT => DXGI_FORMAT_R16G16_UINT,
-        RG16_SINT => DXGI_FORMAT_R16G16_SINT,
-        RG16_SFLOAT => DXGI_FORMAT_R16G16_FLOAT,
-        RGBA16_UNORM => DXGI_FORMAT_R16G16B16A16_UNORM,
-        RGBA16_SFLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        RGBA8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM,
-        RGBA8_SNORM => DXGI_FORMAT_R8G8B8A8_SNORM,
-        RGBA8_UINT => DXGI_FORMAT_R8G8B8A8_UINT,
-        RGBA8_SINT => DXGI_FORMAT_R8G8B8A8_SINT,
-        RGBA8_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        B8G8R8A8_UNORM => DXGI_FORMAT_B8G8R8A8_UNORM,
-        B8G8R8A8_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-        R32G32_UINT => DXGI_FORMAT_R32G32_UINT,
-        R32G32_SINT => DXGI_FORMAT_R32G32_SINT,
-        R32G32_SFLOAT => DXGI_FORMAT_R32G32_FLOAT,
-        R32G32B32_UINT => DXGI_FORMAT_R32G32B32_UINT,
-        R32G32B32_SINT => DXGI_FORMAT_R32G32B32_SINT,
-        R32G32B32_SFLOAT => DXGI_FORMAT_R32G32B32_FLOAT,
-        RGBA32_UINT => DXGI_FORMAT_R32G32B32A32_UINT,
-        RGBA32_SINT => DXGI_FORMAT_R32G32B32A32_SINT,
-        RGBA32_SFLOAT => DXGI_FORMAT_R32G32B32A32_FLOAT,
-        // D3D12 has no stencil-only format, matching D3D11; a depth/stencil
-        // resource must carry the typeless base + `depth_srv_format` pair.
-        D16_UNORM => DXGI_FORMAT_D16_UNORM,
-        D24_UNORM => DXGI_FORMAT_D24_UNORM_S8_UINT,
-        D32_SFLOAT => DXGI_FORMAT_D32_FLOAT,
-        D24_UNORM_S8_UINT => DXGI_FORMAT_D24_UNORM_S8_UINT,
-        D32_SFLOAT_S8_UINT => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-        BC1_RGB_UNORM | BC1_RGBA_UNORM => DXGI_FORMAT_BC1_UNORM,
-        BC1_RGB_SRGB | BC1_RGBA_SRGB => DXGI_FORMAT_BC1_UNORM_SRGB,
-        BC2_UNORM => DXGI_FORMAT_BC2_UNORM,
-        BC2_SRGB => DXGI_FORMAT_BC2_UNORM_SRGB,
-        BC3_UNORM => DXGI_FORMAT_BC3_UNORM,
-        BC3_SRGB => DXGI_FORMAT_BC3_UNORM_SRGB,
-        BC4_UNORM => DXGI_FORMAT_BC4_UNORM,
-        BC4_SNORM => DXGI_FORMAT_BC4_SNORM,
-        BC5_UNORM => DXGI_FORMAT_BC5_UNORM,
-        BC5_SNORM => DXGI_FORMAT_BC5_SNORM,
-        BC6H_UFLOAT => DXGI_FORMAT_BC6H_UF16,
-        BC6H_SFLOAT => DXGI_FORMAT_BC6H_SF16,
-        BC7_UNORM => DXGI_FORMAT_BC7_UNORM,
-        BC7_SRGB => DXGI_FORMAT_BC7_UNORM_SRGB,
-        B10G11R11_UFLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
-        E5B9G9R9_UFLOAT => DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-        A8_UNORM => DXGI_FORMAT_A8_UNORM,
-        _ => return None,
-    })
-}
-
-/// The typeless base format every depth/stencil texture is created with.
-///
-/// D3D12 attaches a DSV and shader-read views to the same resource only when
-/// the resource itself is typeless; the DSV and the SRV each carry the typed
-/// format. Same requirement as D3D11, same answer.
-pub const fn typeless_base(format: Format) -> Option<DXGI_FORMAT> {
-    match format {
-        Format::D16_UNORM => Some(DXGI_FORMAT_R16_TYPELESS),
-        Format::D24_UNORM | Format::D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24G8_TYPELESS),
-        Format::D32_SFLOAT => Some(DXGI_FORMAT_R32_TYPELESS),
-        Format::D32_SFLOAT_S8_UINT => Some(DXGI_FORMAT_R32G8X24_TYPELESS),
-        _ => None,
-    }
-}
-
-/// How a shader reads a depth/stencil texture. Complementary to
-/// `typeless_base`; the DSV carries the typed format instead.
-pub const fn depth_srv_format(format: Format) -> Option<DXGI_FORMAT> {
-    match format {
-        Format::D16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
-        Format::D24_UNORM | Format::D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
-        Format::D32_SFLOAT => Some(DXGI_FORMAT_R32_FLOAT),
-        Format::D32_SFLOAT_S8_UINT => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
-        _ => None,
-    }
-}
-
-/// Bytes one row of a `width`-wide image occupies, honouring block
-/// compression the same way `pipeline::format_size` does.
-pub fn row_pitch(format: Format, width: u32) -> u32 {
-    match crate::pipeline::format_block(format) {
-        Some(block) => width.div_ceil(block.width) * block.bytes,
-        None => width * crate::pipeline::format_size(format),
-    }
-}
 
 /// The layout of a texture in the barrier command, as a D3D12 state.
 ///
@@ -407,26 +273,28 @@ pub fn d3d_comparison_filter(min: FilterMode, mag: FilterMode, mip: FilterMode) 
 /// proved a name-based trust silently picks the wrong table.
 pub const D3D12_FILTER_ANISOTROPIC_BY_LAYOUT: D3D12_FILTER = D3D12_FILTER(0x55);
 
-/// The index type, as the format D3D12's `IASetIndexBuffer` takes.
+/// The sampler filter a RHI sampler description asks for.
 ///
-/// D3D12 has no index-format enum of its own: an index buffer's element
-/// size is given as a `DXGI_FORMAT`.
-pub fn d3d_index_format(index_type: IndexType) -> DXGI_FORMAT {
-    match index_type {
-        IndexType::U16 => DXGI_FORMAT_R16_UINT,
-        IndexType::U32 => DXGI_FORMAT_R32_UINT,
-    }
-}
-
-/// The border colour, as the four floats D3D12's sampler takes.
-pub fn d3d_border_color(color: BorderColor) -> [f32; 4] {
-    match color {
-        BorderColor::FloatTransparentBlack => [0.0, 0.0, 0.0, 0.0],
-        BorderColor::IntTransparentBlack => [0.0, 0.0, 0.0, 0.0],
-        BorderColor::FloatOpaqueBlack => [0.0, 0.0, 0.0, 1.0],
-        BorderColor::IntOpaqueBlack => [0.0, 0.0, 0.0, 1.0],
-        BorderColor::FloatOpaqueWhite => [1.0, 1.0, 1.0, 1.0],
-        BorderColor::IntOpaqueWhite => [1.0, 1.0, 1.0, 1.0],
+/// `max_anisotropy` is only meaningful with an anisotropic filter: D3D12
+/// ignores `MaxAnisotropy` on every other filter, so a sampler that asked for
+/// anisotropy but kept `MIN_MAG_MIP` filtered isotropically. The comparison
+/// bit composes with anisotropy exactly as it does with the plain filter.
+pub fn d3d_sampler_filter(
+    min: FilterMode,
+    mag: FilterMode,
+    mip: FilterMode,
+    compare: bool,
+    max_anisotropy: u32,
+) -> D3D12_FILTER {
+    let base = if max_anisotropy > 1 {
+        D3D12_FILTER_ANISOTROPIC_BY_LAYOUT
+    } else {
+        d3d_filter(min, mag, mip)
+    };
+    if compare {
+        D3D12_FILTER(base.0 | 0x80)
+    } else {
+        base
     }
 }
 
@@ -485,20 +353,6 @@ pub fn descriptor_range_type(
     }
 }
 
-/// The primitive topology, as D3D12 names it. `None` for the triangle fan,
-/// which D3D12's IA does not generate (list by list is the honest answer).
-pub fn d3d_topology(topology: PrimitiveTopology) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
-    use PrimitiveTopology::*;
-    match topology {
-        PointList => Some(D3D_PRIMITIVE_TOPOLOGY_POINTLIST),
-        LineList => Some(D3D_PRIMITIVE_TOPOLOGY_LINELIST),
-        LineStrip => Some(D3D_PRIMITIVE_TOPOLOGY_LINESTRIP),
-        TriangleList => Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST),
-        TriangleStrip => Some(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP),
-        TriangleFan => None,
-    }
-}
-
 /// The IA topology family the PSO declares, so the point/line/triangle
 /// family stays fixed even when the exact layout rides the draw command.
 pub fn d3d_topology_type(topology: PrimitiveTopology) -> Option<D3D12_PRIMITIVE_TOPOLOGY_TYPE> {
@@ -537,6 +391,7 @@ pub fn d3d_logic_op(op: LogicOp) -> D3D12_LOGIC_OP {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Format, IndexType};
 
     #[test]
     fn a_common_format_maps_to_the_dxgi_format_of_the_same_name() {
@@ -633,6 +488,47 @@ mod tests {
             d3d_comparison_filter(FilterMode::Linear, FilterMode::Linear, FilterMode::Linear).0
                 & !0x80,
             0x15
+        );
+    }
+
+    #[test]
+    fn asking_for_anisotropy_selects_the_anisotropic_filter() {
+        // MaxAnisotropy is ignored unless the filter itself is anisotropic:
+        // one anisotropy sample keeps the plain per-axis filter, more than
+        // one must set the anisotropic bit (0x20).
+        assert_eq!(
+            d3d_sampler_filter(
+                FilterMode::Linear,
+                FilterMode::Linear,
+                FilterMode::Linear,
+                false,
+                1
+            )
+            .0,
+            0x15
+        );
+        assert_eq!(
+            d3d_sampler_filter(
+                FilterMode::Linear,
+                FilterMode::Linear,
+                FilterMode::Linear,
+                false,
+                16
+            )
+            .0,
+            D3D12_FILTER_ANISOTROPIC_BY_LAYOUT.0
+        );
+        // The comparison bit composes with the anisotropic layout.
+        assert_eq!(
+            d3d_sampler_filter(
+                FilterMode::Linear,
+                FilterMode::Linear,
+                FilterMode::Linear,
+                true,
+                16
+            )
+            .0,
+            D3D12_FILTER_ANISOTROPIC_BY_LAYOUT.0 | 0x80
         );
     }
 

@@ -49,10 +49,13 @@ pub struct D3D12Backend {
     #[allow(dead_code)]
     factory: DxCom<IDXGIFactory1>,
     adapters: Vec<AdapterInfo>,
+    /// `RhiConfig::validation`: the backend-level request that was silently
+    /// dropped before (the `new` parameter was `_config`).
+    validation: bool,
 }
 
 impl D3D12Backend {
-    pub fn new(_config: &RhiConfig) -> RhiResult<Self> {
+    pub fn new(config: &RhiConfig) -> RhiResult<Self> {
         let factory: IDXGIFactory1 = unsafe {
             CreateDXGIFactory1().map_err(|e| {
                 RhiError::DeviceCreationError(format!("IDXGIFactory1 creation failed: {e}"))
@@ -93,6 +96,7 @@ impl D3D12Backend {
         Ok(Self {
             factory: DxCom(factory),
             adapters,
+            validation: config.validation,
         })
     }
 
@@ -303,7 +307,10 @@ impl Backend for D3D12Backend {
 
     fn create_device(&self, physical: &PhysicalDevice, desc: &DeviceDesc) -> RhiResult<Device> {
         let info = self.find_adapter(physical)?;
-        let (device, queue, fence) = Self::create_device_objects(&info.adapter, desc.validation)?;
+        let (device, queue, fence) = Self::create_device_objects(
+            &info.adapter,
+            validation_requested(self.validation, desc.validation),
+        )?;
 
         let queues = vec![Queue {
             family_index: 0,
@@ -319,5 +326,28 @@ impl Backend for D3D12Backend {
 
     fn wait_idle(&self, device: &Device) -> RhiResult<()> {
         self.wait_device_idle(device)
+    }
+}
+
+/// Whether the D3D12 debug layer should be enabled.
+///
+/// Either request is enough: the backend's `RhiConfig::validation` used to be
+/// dropped (the constructor took `_config`), so a caller who asked for
+/// validation through the config got none while `DeviceDesc::validation`
+/// worked.
+fn validation_requested(configured: bool, per_device: bool) -> bool {
+    configured || per_device
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validation_requested;
+
+    #[test]
+    fn the_backend_level_validation_request_is_honoured() {
+        assert!(validation_requested(true, false));
+        assert!(validation_requested(false, true));
+        assert!(validation_requested(true, true));
+        assert!(!validation_requested(false, false));
     }
 }

@@ -134,10 +134,11 @@ impl Frustum {
         // Row 3 of the matrix contains the plane equations
         let m = matrix.to_cols_array();
 
-        // Near plane (column 3 + column 2)
+        // Near plane. Vulkan clip space is 0 <= z <= w, so the near plane is
+        // the z row itself; OpenGL's -w <= z <= w would add the w row.
         let p3 = Vec3::new(m[3], m[7], m[11]);
         let p2 = Vec3::new(m[2], m[6], m[10]);
-        frustum.planes[0] = FrustumPlane::new(p3 + p2, m[15] + m[14]);
+        frustum.planes[0] = FrustumPlane::new(p2, m[14]);
 
         // Far plane (column 3 - column 2)
         frustum.planes[1] = FrustumPlane::new(p3 - p2, m[15] - m[14]);

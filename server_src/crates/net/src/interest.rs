@@ -65,6 +65,22 @@ impl InterestManager {
         }
     }
 
+    /// MATCH-02: a new match has none of the old world in view.
+    ///
+    /// Every grid, visibility set and owner mapping is emptied. One lock at a
+    /// time, same as the add/remove paths, so a concurrent reader sees either
+    /// the old row or the empty table — never a half-cleared grid.
+    pub fn reset(&self) {
+        self.ship_grid.write().clear();
+        self.player_grid.write().clear();
+        self.station_grid.write().clear();
+        self.projectile_grid.write().clear();
+        self.compartment_grid.write().clear();
+        self.player_interests.write().clear();
+        self.entity_layers.write().clear();
+        self.subject_owners.write().clear();
+    }
+
     /// Stage I: declare that an untracked event subject belongs to a tracked
     /// entity. Bulkheads and pumps have no spatial grid of their own, so this
     /// is the explicit rule that lets their state changes use the owning
@@ -259,16 +275,16 @@ impl InterestManager {
 
     /// Recompute a player's visible sets in place, without cloning.
     ///
-    /// This is the per-tick hot path (`update_all_interests` calls it for every
-    /// player every tick). The previous body cloned the whole `PlayerInterest`
-    /// out of the map, built five fresh `HashSet`s, then cloned the whole
-    /// structure again on write-back — two full clones plus five allocations per
-    /// player per tick. At 200 players that is thousands of HashSet
-    /// allocations per tick, which is the measured `sim+sync` cost during a
-    /// connect flood. This version reads only the small scalars up front, does
-    /// the grid queries lock-free, and then clears+refills the stored sets
-    /// under a single write lock. Same result, no clones.
-    fn recompute_interest_in_place(&self, player_id: u32) {
+    /// This is the per-tick hot path's worker. The previous body cloned the
+    /// whole `PlayerInterest` out of the map, built five fresh `HashSet`s, then
+    /// cloned the whole structure again on write-back. This version reads only
+    /// the small scalars up front, does the grid queries lock-free, and then
+    /// clears+refills the stored sets under a single write lock.
+    ///
+    /// `due` selects the layers to refresh, in `InterestLayer` order. The live
+    /// path refreshes each layer at the rate the config declares for it;
+    /// `compute_interest` asks for all of them.
+    fn recompute_interest_layers(&self, player_id: u32, due: [bool; 4]) {
         use smallvec::SmallVec;
         type Ids = SmallVec<[EntityId; 24]>;
 
@@ -283,7 +299,7 @@ impl InterestManager {
         };
 
         let mut visible_ships: Ids = SmallVec::new();
-        {
+        if due[InterestLayer::SHIP.0 as usize] {
             let ship_grid = self.ship_grid.read();
             for ship in ship_grid.query_radius(position, self.config.ship_radius) {
                 visible_ships.push(ship.entity_id());
@@ -294,55 +310,78 @@ impl InterestManager {
         let mut visible_players: Ids = SmallVec::new();
         let mut visible_compartments: Ids = SmallVec::new();
         if !ship_id.is_nil() {
-            {
-                let station_grid = self.station_grid.read();
-                for station in station_grid.query_radius(position, self.config.player_radius) {
-                    if station.ship_id == ship_id {
-                        visible_stations.push(station.entity_id());
+            // Same-ship content is filtered by `ship_id`, not by distance:
+            // the radius only has to cover the hull (see
+            // SAME_SHIP_INTERIOR_RADIUS), or a crew member at the bow loses
+            // the stern station of their own ship.
+            let interior_radius = self.config.player_radius.max(SAME_SHIP_INTERIOR_RADIUS);
+            let compartment_radius = self
+                .config
+                .compartments_radius
+                .max(SAME_SHIP_INTERIOR_RADIUS);
+            if due[InterestLayer::COMPARTMENTS.0 as usize] {
+                {
+                    let station_grid = self.station_grid.read();
+                    for station in station_grid.query_radius(position, interior_radius) {
+                        if station.ship_id == ship_id {
+                            visible_stations.push(station.entity_id());
+                        }
+                    }
+                }
+                {
+                    let compartment_grid = self.compartment_grid.read();
+                    for comp in compartment_grid.query_radius(position, compartment_radius) {
+                        if comp.ship_id == ship_id {
+                            visible_compartments.push(comp.entity_id());
+                        }
                     }
                 }
             }
-            {
+            if due[InterestLayer::PLAYER.0 as usize] {
                 let player_grid = self.player_grid.read();
-                for player in player_grid.query_radius(position, self.config.player_radius) {
+                for player in player_grid.query_radius(position, interior_radius) {
                     if player.current_ship == Some(ship_id) {
                         visible_players.push(player.entity_id());
-                    }
-                }
-            }
-            {
-                let compartment_grid = self.compartment_grid.read();
-                for comp in compartment_grid.query_radius(position, self.config.compartments_radius)
-                {
-                    if comp.ship_id == ship_id {
-                        visible_compartments.push(comp.entity_id());
                     }
                 }
             }
         }
 
         let mut visible_projectiles: Ids = SmallVec::new();
-        {
+        if due[InterestLayer::PROJECTILES.0 as usize] {
             let projectile_grid = self.projectile_grid.read();
             for proj in projectile_grid.query_radius(position, self.config.projectiles_radius) {
                 visible_projectiles.push(proj.entity_id());
             }
         }
 
-        // One write lock; clear+refill the existing sets in place.
+        // One write lock; only the refreshed layers are clear+refilled in
+        // place, so a skipped layer keeps the set its last pass produced.
         let mut interests = self.player_interests.write();
         if let Some(interest) = interests.get_mut(&player_id) {
-            interest.visible_ships.clear();
-            interest.visible_ships.extend(visible_ships);
-            interest.visible_stations.clear();
-            interest.visible_stations.extend(visible_stations);
-            interest.visible_players.clear();
-            interest.visible_players.extend(visible_players);
-            interest.visible_projectiles.clear();
-            interest.visible_projectiles.extend(visible_projectiles);
-            interest.visible_compartments.clear();
-            interest.visible_compartments.extend(visible_compartments);
+            if due[InterestLayer::SHIP.0 as usize] {
+                interest.visible_ships.clear();
+                interest.visible_ships.extend(visible_ships);
+            }
+            if due[InterestLayer::COMPARTMENTS.0 as usize] {
+                interest.visible_stations.clear();
+                interest.visible_stations.extend(visible_stations);
+                interest.visible_compartments.clear();
+                interest.visible_compartments.extend(visible_compartments);
+            }
+            if due[InterestLayer::PLAYER.0 as usize] {
+                interest.visible_players.clear();
+                interest.visible_players.extend(visible_players);
+            }
+            if due[InterestLayer::PROJECTILES.0 as usize] {
+                interest.visible_projectiles.clear();
+                interest.visible_projectiles.extend(visible_projectiles);
+            }
         }
+    }
+
+    fn recompute_interest_in_place(&self, player_id: u32) {
+        self.recompute_interest_layers(player_id, [true; 4]);
     }
 
     pub fn compute_interest(&self, player_id: u32) -> PlayerInterest {
@@ -484,52 +523,80 @@ impl InterestManager {
         layer: InterestLayer,
     ) -> SmallVec<[EntityId; 32]> {
         let interests = self.player_interests.read();
-        if let Some(interest) = interests.get(&player_id) {
-            match layer {
-                InterestLayer::SHIP => interest.visible_ships.iter().copied().collect(),
-                // Bug №174: compartments and stations share this layer.
-                InterestLayer::COMPARTMENTS => {
-                    let mut result = SmallVec::new();
-                    result.extend(interest.visible_compartments.iter().copied());
-                    result.extend(interest.visible_stations.iter().copied());
-                    result
-                }
-                InterestLayer::PLAYER => {
-                    // Bug №174: stations moved to COMPARTMENTS.
-                    let mut result = SmallVec::new();
-                    result.extend(interest.visible_players.iter().copied());
-                    result
-                }
-                InterestLayer::PROJECTILES => {
-                    interest.visible_projectiles.iter().copied().collect()
-                }
-                InterestLayer::ALL => {
-                    let mut result = SmallVec::new();
-                    result.extend(interest.visible_ships.iter().copied());
-                    result.extend(interest.visible_compartments.iter().copied());
-                    result.extend(interest.visible_players.iter().copied());
-                    result.extend(interest.visible_stations.iter().copied());
-                    result.extend(interest.visible_projectiles.iter().copied());
-                    result
-                }
-                InterestLayer(_) => SmallVec::new(),
+        let Some(interest) = interests.get(&player_id) else {
+            return SmallVec::new();
+        };
+        let mut result: SmallVec<[EntityId; 32]> = match layer {
+            InterestLayer::SHIP => interest.visible_ships.iter().copied().collect(),
+            // Bug №174: compartments and stations share this layer.
+            InterestLayer::COMPARTMENTS => {
+                let mut result = SmallVec::new();
+                result.extend(interest.visible_compartments.iter().copied());
+                result.extend(interest.visible_stations.iter().copied());
+                result
             }
-        } else {
-            SmallVec::new()
+            InterestLayer::PLAYER => {
+                // Bug №174: stations moved to COMPARTMENTS.
+                interest.visible_players.iter().copied().collect()
+            }
+            InterestLayer::PROJECTILES => interest.visible_projectiles.iter().copied().collect(),
+            InterestLayer::ALL => {
+                let mut result = SmallVec::new();
+                result.extend(interest.visible_ships.iter().copied());
+                result.extend(interest.visible_compartments.iter().copied());
+                result.extend(interest.visible_players.iter().copied());
+                result.extend(interest.visible_stations.iter().copied());
+                result.extend(interest.visible_projectiles.iter().copied());
+                result
+            }
+            InterestLayer(_) => SmallVec::new(),
+        };
+        // The sets are HashSets: their iteration order is seeded per process.
+        // A listing handed to a caller must not change between two runs of the
+        // same state.
+        result.sort_unstable();
+        result
+    }
+
+    /// Per-tick refresh for every tracked player, at the per-layer rates the
+    /// config declares.
+    ///
+    /// The rates (`ship_update_rate`, `compartments_update_rate`,
+    /// `player_update_rate`, `projectiles_update_rate`) existed in the config
+    /// and were read by nothing: every player recomputed every layer on every
+    /// tick. Now a layer is refreshed when `tick % period == player_id %
+    /// period`, so each layer runs at its declared rate and players are
+    /// staggered instead of all recomputing on the same tick.
+    ///
+    /// Uses the in-place recompute so the hot path allocates nothing per
+    /// player (see `recompute_interest_layers`).
+    pub fn update_all_interests(&self, tick: u64) {
+        let player_ids: Vec<u32> = self.player_interests.read().keys().copied().collect();
+        for player_id in player_ids {
+            let mut due = [false; 4];
+            for layer in [
+                InterestLayer::SHIP,
+                InterestLayer::COMPARTMENTS,
+                InterestLayer::PLAYER,
+                InterestLayer::PROJECTILES,
+            ] {
+                let period = update_period_ticks(self.update_rate(layer));
+                due[layer.0 as usize] = tick % period == player_id as u64 % period;
+            }
+            if due.iter().any(|due| *due) {
+                self.recompute_interest_layers(player_id, due);
+            }
         }
     }
 
-    /// Per-tick refresh for every tracked player.
-    ///
-    /// Uses the in-place recompute so the hot path allocates nothing per
-    /// player (see `recompute_interest_in_place`). The previous version called
-    /// `compute_interest`, which cloned the whole `PlayerInterest` twice per
-    /// player per tick; at 200 players that dominated the tick budget during a
-    /// connect flood.
-    pub fn update_all_interests(&self) {
-        let player_ids: Vec<u32> = self.player_interests.read().keys().copied().collect();
-        for player_id in player_ids {
-            self.recompute_interest_in_place(player_id);
+    /// The configured refresh rate for one interest layer, in Hz.
+    fn update_rate(&self, layer: InterestLayer) -> f32 {
+        match layer {
+            InterestLayer::SHIP => self.config.ship_update_rate,
+            InterestLayer::COMPARTMENTS => self.config.compartments_update_rate,
+            InterestLayer::PLAYER => self.config.player_update_rate,
+            InterestLayer::PROJECTILES => self.config.projectiles_update_rate,
+            _ => f32::INFINITY,
         }
     }
 
@@ -562,6 +629,26 @@ pub struct InterestStats {
     pub tracked_players: usize,
 }
 
+/// Ticks between two refreshes of a layer running at `rate_hz`, on the
+/// simulation's own tick rate. A degenerate rate reads as "every tick".
+pub fn update_period_ticks(rate_hz: f32) -> u64 {
+    if !rate_hz.is_finite() || rate_hz <= 0.0 {
+        return 1;
+    }
+    ((rfs_core::time::TICK_RATE as f32 / rate_hz).round() as u64).max(1)
+}
+
+/// How far around the viewer the same-ship interior is queried.
+///
+/// The player, station and compartment sets are filtered to the viewer's OWN
+/// hull, so this is not a detection radius: it only has to cover the whole
+/// hull. A frigate is ~300 m long (declared hull half extents are 150 m), and
+/// a 30-person crew can be spread over every deck, so the default 100 m
+/// player radius used to hide far crewmates and aft stations from their own
+/// ship. 1000 m is generous, stays bounded, and cannot leak another ship's
+/// data: the same-ship check is what decides visibility, not the distance.
+pub const SAME_SHIP_INTERIOR_RADIUS: f32 = 1000.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +664,7 @@ mod tests {
             entity_id: EntityId::new(SHIP_ID),
             ship_class_id: 0,
             transform: Transform::IDENTITY,
+            position_exact: rfs_core::world_position::WorldPosition::ZERO,
             velocity: Vec3f::ZERO,
             angular_velocity: Vec3f::ZERO,
             health: 100.0,
@@ -850,5 +938,96 @@ mod tests {
             "an orphaned compartment must not be replicable"
         );
         assert!(!mgr.should_replicate_entity(VIEWER, EntityId::new(station_id)));
+    }
+
+    /// The visible sets are HashSets, so the listing used to inherit their
+    /// per-process iteration order. Two runs of the same state must publish
+    /// the same listing.
+    #[test]
+    fn visible_entities_are_listed_in_id_order() {
+        let mgr = InterestManager::new(InterestConfig::default());
+        let mut interest = PlayerInterest {
+            player_id: VIEWER,
+            ..PlayerInterest::default()
+        };
+        for id in [9u64, 2, 5] {
+            interest.visible_ships.insert(EntityId::new(id));
+            interest.visible_players.insert(EntityId::new(id));
+        }
+        mgr.player_interests.write().insert(VIEWER, interest);
+
+        let ships: Vec<EntityId> = mgr
+            .get_visible_entities(VIEWER, InterestLayer::SHIP)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            ships,
+            vec![EntityId::new(2), EntityId::new(5), EntityId::new(9)],
+            "one layer must be sorted"
+        );
+        let all: Vec<EntityId> = mgr
+            .get_visible_entities(VIEWER, InterestLayer::ALL)
+            .into_iter()
+            .collect();
+        assert!(
+            all.windows(2).all(|pair| pair[0] <= pair[1]),
+            "the ALL listing must be sorted too: {all:?}"
+        );
+    }
+
+    /// The configured per-layer rates are real now: 10 Hz ships at 30 ticks
+    /// is every third tick, and each player's slot is staggered by its id.
+    #[test]
+    fn the_live_refresh_honours_the_configured_rates_and_staggers_players() {
+        let mgr = InterestManager::new(InterestConfig::default());
+        mgr.add_ship(make_ship());
+        mgr.add_player(make_player(), EntityId::new(SHIP_ID));
+        mgr.compute_interest(VIEWER); // the first-full path: all layers fresh
+
+        let near = EntityId::new(999);
+        let mut extra = make_ship();
+        extra.entity_id = near;
+        mgr.add_ship(extra);
+
+        let period = update_period_ticks(InterestConfig::default().ship_update_rate);
+        assert_eq!(period, 3, "10 Hz at 30 ticks is every third tick");
+        let phase = VIEWER as u64 % period;
+        let off = (phase + 1) % period;
+
+        mgr.update_all_interests(off);
+        assert!(
+            !mgr.should_replicate_entity(VIEWER, near),
+            "the ship layer refreshed outside this player's slot"
+        );
+
+        mgr.update_all_interests(phase);
+        assert!(
+            mgr.should_replicate_entity(VIEWER, near),
+            "the ship layer never refreshed at its declared rate"
+        );
+    }
+
+    /// A crew member across the hull stays visible: interior visibility is
+    /// the same-ship rule, and the radius only has to cover the hull.
+    #[test]
+    fn a_crew_member_across_the_hull_stays_visible() {
+        let mgr = InterestManager::new(InterestConfig::default());
+        mgr.add_ship(make_ship());
+
+        let mut near = make_player();
+        near.transform.position = Vec3f::new(-140.0, 0.0, 0.0);
+        let mut far = make_player();
+        far.entity_id = EntityId::new(21);
+        far.player_id = 2;
+        far.transform.position = Vec3f::new(140.0, 0.0, 0.0);
+
+        mgr.add_player(near, EntityId::new(SHIP_ID));
+        mgr.add_player(far, EntityId::new(SHIP_ID));
+        mgr.compute_interest(VIEWER);
+
+        assert!(
+            mgr.should_replicate_entity(VIEWER, EntityId::new(21)),
+            "a crewmate 280 m away on the same 300 m hull fell outside the old 100 m radius"
+        );
     }
 }

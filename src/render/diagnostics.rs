@@ -20,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 /// How serious a diagnostic is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Severity {
     /// Something is broken and rendering is affected.
     Error = 0,
@@ -67,11 +67,23 @@ fn min_severity() -> Severity {
     }
 }
 
-/// `subsystem -> message -> times seen`.
-fn seen() -> &'static Mutex<HashMap<(&'static str, String), u64>> {
-    static SEEN: OnceLock<Mutex<HashMap<(&'static str, String), u64>>> = OnceLock::new();
+/// `(severity, subsystem, message) -> times seen`.
+///
+/// Severity is part of the key: the same text reported as a warning and as an
+/// error is two different diagnostics, and counting them together made the
+/// count lie about both.
+fn seen() -> &'static Mutex<HashMap<(Severity, &'static str, String), u64>> {
+    static SEEN: OnceLock<Mutex<HashMap<(Severity, &'static str, String), u64>>> = OnceLock::new();
     SEEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
+
+/// The most distinct messages the repeat table tracks.
+///
+/// Keyed by unique text, the table would otherwise grow with every message a
+/// long session ever printed. Past the cap a new message is still printed, it
+/// is just not counted: evicting an entry instead would restart a noisy
+/// condition's count and reprint it as new.
+pub const MAX_TRACKED_MESSAGES: usize = 4096;
 
 /// Report a diagnostic.
 ///
@@ -91,33 +103,96 @@ pub fn report(severity: Severity, subsystem: &'static str, message: impl std::fm
             eprintln!("{}{subsystem}: {message}", severity.prefix());
             return;
         };
-        let entry = map.entry((subsystem, message.clone())).or_insert(0);
-        *entry += 1;
-        *entry
+        let key = (severity, subsystem, message.clone());
+        if !map.contains_key(&key) && map.len() >= MAX_TRACKED_MESSAGES {
+            None
+        } else {
+            let entry = map.entry(key).or_insert(0);
+            *entry += 1;
+            Some(*entry)
+        }
     };
     match count {
-        1 => eprintln!("{}{subsystem}: {message}", severity.prefix()),
+        Some(1) => eprintln!("{}{subsystem}: {message}", severity.prefix()),
         // Reported on the second sighting so a condition that resolves is not
         // permanently silent, then every hundredth so a long run still shows
         // that it is ongoing.
-        2 => eprintln!(
+        Some(2) => eprintln!(
             "{}{subsystem}: {message} (now repeating)",
             severity.prefix()
         ),
-        n if n % 100 == 0 => {
+        Some(n) if n % 100 == 0 => {
             eprintln!("{}{subsystem}: {message} (x{n})", severity.prefix())
         }
-        _ => {}
+        Some(_) => {}
+        // Past the cap: printed once, uncounted.
+        None => eprintln!("{}{subsystem}: {message}", severity.prefix()),
     }
 }
 
-/// How many times this exact diagnostic has been reported.
+/// How many times this exact diagnostic has been reported at `severity`.
+pub fn repeat_count_at(severity: Severity, subsystem: &str, message: &str) -> u64 {
+    seen()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&(severity, subsystem, message.to_string()))
+                .copied()
+        })
+        .unwrap_or(0)
+}
+
+/// How many times this exact text has been reported, at any severity.
+///
+/// The highest per-severity count: a caller asking "was this seen?" gets the
+/// answer the severity-split table can honestly give.
 pub fn repeat_count(subsystem: &str, message: &str) -> u64 {
     seen()
         .lock()
         .ok()
-        .and_then(|map| map.get(&(subsystem, message.to_string())).copied())
+        .map(|map| {
+            map.iter()
+                .filter(|((_, s, m), _)| *s == subsystem && m == message)
+                .map(|(_, count)| *count)
+                .max()
+                .unwrap_or(0)
+        })
         .unwrap_or(0)
+}
+
+/// Report a diagnostic once per message, remembering it even at the table cap.
+///
+/// [`report`] stops tracking new messages past [`MAX_TRACKED_MESSAGES`] to keep
+/// memory bounded, so a `warn_once` built on `repeat_count` printed every call
+/// once the cap was reached - the exact spam it exists to prevent. This path
+/// evicts the least repeated entry when the table is full: the cap still bounds
+/// memory, and the message that was just seen is the one remembered. Evicting a
+/// noisy condition can reprint it once later; an unbounded table or permanent
+/// spam are both worse.
+pub fn report_once(severity: Severity, subsystem: &'static str, message: impl std::fmt::Display) {
+    if severity > min_severity() {
+        return;
+    }
+    let message = message.to_string();
+    let Ok(mut map) = seen().lock() else {
+        eprintln!("{}{subsystem}: {message}", severity.prefix());
+        return;
+    };
+    let key = (severity, subsystem, message.clone());
+    if map.contains_key(&key) {
+        return;
+    }
+    if map.len() >= MAX_TRACKED_MESSAGES {
+        let least_seen = map
+            .iter()
+            .min_by_key(|(_, count)| **count)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = least_seen {
+            map.remove(&key);
+        }
+    }
+    map.insert(key, 1);
+    eprintln!("{}{subsystem}: {message}", severity.prefix());
 }
 
 /// Forget every count, so a later report prints in full again.
@@ -168,16 +243,79 @@ macro_rules! error {
 }
 
 /// Report a warning once. For conditions that cannot usefully repeat.
+///
+/// Uses [`report_once`], which remembers the message even when the repeat
+/// table is at its cap; the old `repeat_count == 0` check spammed there.
 #[macro_export]
 macro_rules! warn_once {
-    ($subsystem:expr, $($arg:tt)*) => {{
-        let message = format!($($arg)*);
-        if $crate::render::diagnostics::repeat_count($subsystem, &message) == 0 {
-            $crate::render::diagnostics::report(
-                $crate::render::diagnostics::Severity::Warn,
-                $subsystem,
-                message,
-            );
+    ($subsystem:expr, $($arg:tt)*) => {
+        $crate::render::diagnostics::report_once(
+            $crate::render::diagnostics::Severity::Warn,
+            $subsystem,
+            format_args!($($arg)*),
+        )
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One test, not two: the repeat table is global, and two tests touching it
+    // in parallel race on `reset`.
+    #[test]
+    fn the_repeat_table_is_capped_and_a_new_message_still_prints() {
+        reset();
+        // The same text at two severities is two diagnostics, not one.
+        report(Severity::Warn, "severity-test", "same text");
+        report(Severity::Error, "severity-test", "same text");
+        assert_eq!(
+            repeat_count_at(Severity::Warn, "severity-test", "same text"),
+            1
+        );
+        assert_eq!(
+            repeat_count_at(Severity::Error, "severity-test", "same text"),
+            1
+        );
+        report(Severity::Warn, "severity-test", "same text");
+        assert_eq!(
+            repeat_count_at(Severity::Warn, "severity-test", "same text"),
+            2
+        );
+        assert_eq!(
+            repeat_count_at(Severity::Error, "severity-test", "same text"),
+            1,
+            "the warning's repeat must not leak into the error"
+        );
+        reset();
+
+        for index in 0..MAX_TRACKED_MESSAGES {
+            report(Severity::Warn, "cap-test", format!("message {index}"));
         }
-    }};
+        // One past the cap: printed, but not tracked.
+        report(Severity::Warn, "cap-test", "one past the cap");
+        assert_eq!(
+            repeat_count("cap-test", "one past the cap"),
+            0,
+            "a message past the cap must not grow the table"
+        );
+        // A known message keeps counting normally.
+        assert_eq!(repeat_count("cap-test", "message 0"), 1);
+        report(Severity::Warn, "cap-test", "message 0");
+        assert_eq!(repeat_count("cap-test", "message 0"), 2);
+        // `warn_once`'s path must remember a new message even at the cap, or
+        // it prints on every call.
+        report_once(Severity::Warn, "cap-test", "once past the cap");
+        assert_eq!(
+            repeat_count_at(Severity::Warn, "cap-test", "once past the cap"),
+            1
+        );
+        report_once(Severity::Warn, "cap-test", "once past the cap");
+        assert_eq!(
+            repeat_count_at(Severity::Warn, "cap-test", "once past the cap"),
+            1,
+            "a remembered message must not print again"
+        );
+        reset();
+    }
 }

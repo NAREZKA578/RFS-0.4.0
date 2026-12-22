@@ -159,7 +159,11 @@ if "%FAILED%"=="0" (
   echo [RFS] SOME TESTS FAILED - see full output above
 )
 echo.
-echo Press any key to close this window...
-pause >nul
+rem No pause by default: the script must not block automation. Pass --pause
+rem to keep the window open when it is started by double-click.
+if /i "%~1"=="--pause" (
+  echo Press any key to close this window...
+  pause >nul
+)
 if "%FAILED%"=="0" exit /b 0
 exit /b 1

@@ -127,13 +127,22 @@ impl PoolAllocator {
         for i in 0..block.free_runs.len() {
             let run = block.free_runs[i];
             // First fit on the lowest suitably aligned offset in this run.
-            let start = crate::utils::alignment::align_up(run.offset, alignment);
-            if start < run.offset {
-                // align_up would have wrapped past the run.
+            // `try_align_up` instead of `align_up`: a run near the top of the
+            // address space cannot be rounded up without overflowing, and the
+            // old call panicked there (the `start < run.offset` guard below it
+            // could never fire because the panic came first).
+            let Some(start) = crate::utils::alignment::try_align_up(run.offset, alignment) else {
                 continue;
-            }
+            };
             let lead = start - run.offset;
-            if lead + size > run.size {
+            // Checked, not `lead + size`: a request near u64::MAX wraps the
+            // sum to a small number, passes the fit check, and then corrupts
+            // the free list below (`consumed.size - size` underflows). A
+            // wrapping request cannot fit any run.
+            let Some(end) = start.checked_add(size) else {
+                continue;
+            };
+            if end > run.offset.saturating_add(run.size) {
                 continue;
             }
 
@@ -245,8 +254,14 @@ impl MemoryAllocator for PoolAllocator {
         }
         self.add_block_with_size(block_size);
         let index = self.blocks.len() - 1;
-        let offset = Self::carve(&mut self.blocks[index], desc.size, alignment)
-            .ok_or(RhiError::OutOfMemory)?;
+        let Some(offset) = Self::carve(&mut self.blocks[index], desc.size, alignment) else {
+            // The freshly added block cannot serve the request (its run does
+            // not align, or the aligned range overflows). Keeping it would
+            // leave a block forever accounting for bytes that no allocation
+            // can ever use, and would eventually trip the pool cap.
+            self.blocks.remove(index);
+            return Err(RhiError::OutOfMemory);
+        };
         self.blocks[index].live.insert(offset, desc.size);
         self.record_alloc(desc.size);
         Ok(Allocation {
@@ -402,6 +417,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A request near `u64::MAX` plus the alignment padding wraps
+    /// `lead + size` to a small number; the old fit check let it through and
+    /// the free-list split then underflowed. It must be a plain OutOfMemory
+    /// with the pool still usable.
+    #[test]
+    fn a_wrapping_request_is_out_of_memory_not_corruption() {
+        let mut a = PoolAllocator::new(0, 1024, 1);
+        a.limit_bytes(1024);
+        a.allocate(&desc(64, 16)).unwrap();
+        let err = a
+            .allocate(&desc(u64::MAX - 4000, 4096))
+            .expect_err("a request that wraps the address space cannot fit");
+        assert!(matches!(err, RhiError::OutOfMemory), "got {err:?}");
+        // The free list still serves what it did before.
+        assert!(a.allocate(&desc(64, 16)).is_ok());
+        assert_eq!(a.get_memory_stats().current_usage, 128);
+    }
+
+    /// `align_up` panics when the run starts near the top of the address
+    /// space; carving such a run must simply find no fit.
+    #[test]
+    fn carving_near_the_end_of_the_address_space_does_not_panic() {
+        let mut block = PoolBlock {
+            offset: u64::MAX - 64,
+            size: 64,
+            free_runs: vec![FreeRun {
+                offset: u64::MAX - 64,
+                size: 64,
+            }],
+            live: std::collections::HashMap::new(),
+        };
+        // align_up(u64::MAX - 64, 128) overflows u64.
+        assert_eq!(PoolAllocator::carve(&mut block, 16, 128), None);
+        assert_eq!(block.free_runs.len(), 1, "a failed carve must not split");
+        // A smaller alignment still works on the same run.
+        assert_eq!(
+            PoolAllocator::carve(&mut block, 16, 16),
+            Some(u64::MAX - 63)
+        );
+    }
+
+    /// A block added for one request and then unable to serve it must be
+    /// dropped again, or it accounts for bytes forever.
+    #[test]
+    fn a_block_that_cannot_serve_the_request_is_not_kept() {
+        let mut a = PoolAllocator::new(0, 10, 1);
+        a.allocate(&desc(1, 1)).unwrap(); // leaves the run 1..10
+        let err = a
+            .allocate(&desc(9, 8))
+            .expect_err("8-aligned 9 bytes do not fit a 10-byte block");
+        assert!(matches!(err, RhiError::OutOfMemory), "got {err:?}");
+        assert_eq!(a.block_count(), 1, "the unusable block must be removed");
+        assert_eq!(a.total_bytes(), 10);
     }
 
     /// Bug №226: the old allocator consumed a whole block per allocation, so

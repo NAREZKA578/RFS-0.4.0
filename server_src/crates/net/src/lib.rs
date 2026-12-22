@@ -1,12 +1,14 @@
 pub mod auth;
 pub mod bandwidth;
 pub mod channel;
+pub mod cipher;
 pub mod client;
 pub mod command;
 pub mod connection;
 pub mod fragment;
 pub mod interest;
 pub mod limits;
+pub mod probe;
 pub mod server;
 pub mod snapshot;
 pub(crate) mod socket;

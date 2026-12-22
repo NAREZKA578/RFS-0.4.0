@@ -26,7 +26,11 @@ const SPACING: f32 = 3000.0;
 /// zero obstacles that clone is nearly free, so a benchmark on the default map
 /// measures the defect as invisible. The obstacles are the payload.
 fn bench_world(ships: usize, obstacles: usize) -> WorldMap {
-    let radius = (ships as f32 * SPACING * 0.5 + 5_000.0).max(25_000.0);
+    // Same geometry as the match's spawn line: ships stand at i * SPACING
+    // from the origin, so the LAST one is at (ships - 1) * SPACING. Sizing
+    // from half the line put the tail outside the world, and the benchmark
+    // then measured the boundary clamp instead of the tick.
+    let radius = (ships.saturating_sub(1) as f32 * SPACING + 5_000.0).max(25_000.0);
     WorldMap::procedural("bench-open-sea", 1, radius, obstacles)
         .expect("the benchmark world failed its own validation")
 }

@@ -293,6 +293,17 @@ mod tests {
         assert_eq!(Format::RGBA8_SNORM.to_dxgi(), 31);
         assert_eq!(Format::RGBA16_SFLOAT.to_dxgi(), 10);
         assert_eq!(Format::RGBA32_SFLOAT.to_dxgi(), 2);
+        // These four used to point at other formats' codes: R32G32_UINT was
+        // 45 (D24_UNORM_S8_UINT), R32G32_SINT 46, and R32G32_SFLOAT was absent.
+        assert_eq!(Format::R32G32_SFLOAT.to_dxgi(), 15);
+        assert_eq!(Format::R32G32_UINT.to_dxgi(), 16);
+        assert_eq!(Format::R32G32_SINT.to_dxgi(), 17);
+        assert_eq!(Format::R32G32B32_SFLOAT.to_dxgi(), 6);
+        assert_ne!(
+            Format::R32G32_UINT.to_dxgi(),
+            Format::D24_UNORM_S8_UINT.to_dxgi(),
+            "a colour format must not share a code with a depth/stencil one"
+        );
     }
 
     /// Bug №178: D32_SFLOAT mapped to 0x88F2, which is not a GL depth format.

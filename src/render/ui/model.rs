@@ -3,8 +3,8 @@
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 //!
 //! Track item №724. Before this file the UI was half-dead in the ways the
-//! defect registry knows: `HUD::render`/`Menu::render`/`Minimap::render` were
-//! stubs with zero callers, and `UIPass` drew only its debug marker. The model
+//! defect registry knows: `HUD::render`/`Menu::render` were stubs with zero
+//! callers, and `UIPass` drew only its debug marker. The model
 //! here is the single producer of the commands the pass queues per frame:
 //!
 //!  - the pass owns an `Arc<Mutex<UiModel>>` (see `UIPass::with_model`) and
@@ -22,7 +22,6 @@
 
 use super::hud::HUD;
 use super::menu::Menu;
-use super::minimap::Minimap;
 use crate::render::textures::Texture;
 use crate::rhi::ui::UiCommand;
 use crate::rhi::Texture as RhiTexture;
@@ -72,13 +71,11 @@ impl UiBatch {
 /// is asked to draw.
 ///
 /// Default means "everything on" for a model compiled on its own (a test, a
-/// preview). Production still publishes no minimap: `UiModel::new()` leaves the
-/// minimap option `None`, so the gate is only a seam, not an in-game feature.
+/// preview).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiGates {
     pub hud: bool,
     pub menu: bool,
-    pub minimap: bool,
 }
 
 impl Default for UiGates {
@@ -86,21 +83,18 @@ impl Default for UiGates {
         Self {
             hud: true,
             menu: true,
-            minimap: true,
         }
     }
 }
 
 /// Everything the UI draws this frame, as plain data.
 ///
-/// `menu` and `minimap` are options because their absence is a state, not a
-/// default — the main menu is on, the pause menu is not, and production never
-/// publishes a minimap. The HUD is always there; if it has no elements its own
-/// compile is empty and costs nothing.
+/// `menu` is an option because its absence is a state, not a default — the
+/// main menu is on, the pause menu is not. The HUD is always there; if it has
+/// no elements its own compile is empty and costs nothing.
 pub struct UiModel {
     pub hud: HUD,
     pub menu: Option<Menu>,
-    pub minimap: Option<Minimap>,
 }
 
 impl UiModel {
@@ -108,21 +102,19 @@ impl UiModel {
         Self {
             hud: HUD::default(),
             menu: None,
-            minimap: None,
         }
     }
 
     /// Publishes the logical screen size to the HUD, which is the only part
-    /// that resolves elements through alignment math. Menus and the minimap
-    /// are positioned in absolute pixels by their owners.
+    /// that resolves elements through alignment math. Menus are positioned in
+    /// absolute pixels by their owners.
     pub fn set_screen_size(&mut self, width: u32, height: u32) {
         self.hud.set_screen_size(width, height);
     }
 
     /// Compiles the whole model into one batch, every part on. Order within
-    /// the batch is the read order below: HUD, menu, minimap — bottom to top
-    /// by design, since the menu and the overlays must win over the HUD if
-    /// they overlap.
+    /// the batch is the read order below: HUD, then menu — bottom to top by
+    /// design, since the menu must win over the HUD if they overlap.
     pub fn compile(&self) -> UiBatch {
         let mut batch = UiBatch::default();
         self.compile_into(&mut batch, UiGates::default());
@@ -139,11 +131,6 @@ impl UiModel {
         if gates.menu {
             if let Some(menu) = &self.menu {
                 menu.to_commands(batch);
-            }
-        }
-        if gates.minimap {
-            if let Some(minimap) = &self.minimap {
-                minimap.to_commands(batch);
             }
         }
     }

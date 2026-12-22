@@ -15,6 +15,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 use rfs_client::render::graph::node::RenderPassNode;
 use rfs_client::render::graph::RenderGraph;
+use rfs_client::render::lighting::light_buffer::{pack_light, LIGHT_STRIDE_FLOATS};
 use rfs_client::render::passes::cluster::{ClusterConfig, ClusterPass};
 use rfs_client::render::scene::Scene;
 use rfs_client::render::RenderContext;
@@ -46,19 +47,16 @@ fn open_device() -> Arc<rhi::Device> {
     )
 }
 
-/// One light, in the layout the scene's light buffer uses: the position is a
-/// `vec3` and so is the colour, and a `vec3` inside a struct is 16-aligned, so
-/// the fields sit at 0, 16, 32 and 36 and the stride is 48.
-fn one_light() -> [f32; 12] {
-    let mut light = [0f32; 12];
-    light[0] = 0.0;
-    light[1] = 0.0;
-    light[2] = 0.0;
-    light[4] = 1.0;
-    light[5] = 1.0;
-    light[6] = 1.0;
-    light[8] = 1.0;
-    light[9] = 20.0;
+/// One light, packed with the canonical layout the scene's light buffer uses
+/// (`pack_light`): position at 0, colour at 4, intensity at 7 and radius at 8,
+/// stride 12 floats. Hand-writing the offsets is exactly how the intensity
+/// once ended up in the padding and the picture went dark.
+fn one_light() -> [f32; LIGHT_STRIDE_FLOATS] {
+    let mut light = [0f32; LIGHT_STRIDE_FLOATS];
+    assert!(
+        pack_light(&mut light, 0, Vec3::ZERO, Vec3::ONE, 1.0, 20.0),
+        "the light buffer must hold one light"
+    );
     light
 }
 

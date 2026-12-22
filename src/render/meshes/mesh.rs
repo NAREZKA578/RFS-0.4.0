@@ -67,6 +67,61 @@ impl Vertex {
         self.color = color;
         self
     }
+
+    /// The pipeline's vertex-input layout for this struct.
+    ///
+    /// Derived from the struct, never from a sum of format sizes: `Vertex` is
+    /// `#[repr(C)]` and glam's `Vec4` is 16-byte aligned, so it contains
+    /// padding that the sum does not. A pipeline declaring summed offsets is
+    /// not rejected by the driver - it silently reads each vertex from the
+    /// wrong address, which shows up as geometry that is not the geometry in
+    /// the buffer. Every mesh-drawing pass and the material pipelines share
+    /// this one definition, so they cannot drift apart.
+    pub fn input_state() -> crate::rhi::VertexInputState {
+        use std::mem::{offset_of, size_of};
+
+        use crate::rhi::{VertexBinding, VertexInputRate};
+
+        crate::rhi::VertexInputState {
+            bindings: vec![VertexBinding {
+                binding: 0,
+                stride: size_of::<Self>() as u32,
+                input_rate: VertexInputRate::Vertex,
+            }],
+            attributes: vec![
+                crate::rhi::VertexAttribute {
+                    binding: 0,
+                    location: 0,
+                    format: crate::rhi::Format::R32G32B32_SFLOAT,
+                    offset: offset_of!(Self, position) as u32,
+                },
+                crate::rhi::VertexAttribute {
+                    binding: 0,
+                    location: 1,
+                    format: crate::rhi::Format::R32G32B32_SFLOAT,
+                    offset: offset_of!(Self, normal) as u32,
+                },
+                crate::rhi::VertexAttribute {
+                    binding: 0,
+                    location: 2,
+                    format: crate::rhi::Format::RGBA32_SFLOAT,
+                    offset: offset_of!(Self, tangent) as u32,
+                },
+                crate::rhi::VertexAttribute {
+                    binding: 0,
+                    location: 3,
+                    format: crate::rhi::Format::R32G32_SFLOAT,
+                    offset: offset_of!(Self, tex_coord) as u32,
+                },
+                crate::rhi::VertexAttribute {
+                    binding: 0,
+                    location: 4,
+                    format: crate::rhi::Format::RGBA32_SFLOAT,
+                    offset: offset_of!(Self, color) as u32,
+                },
+            ],
+        }
+    }
 }
 
 impl Default for Vertex {

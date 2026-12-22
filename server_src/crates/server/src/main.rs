@@ -7,19 +7,17 @@ use anyhow::{Context, Result};
 use rfs_core::entity::{EntityId, PlayerEntity, ProjectileEntity};
 use rfs_core::math::{Quatf, Transform, Vec3f};
 use rfs_core::ocean::OceanSpec;
-use rfs_core::packet::{DisconnectReason, GameEvent, InputAckPacket, PlayerPosture, ServerCommand};
+use rfs_core::packet::{DisconnectReason, GameEvent, InputAckPacket, ServerCommand};
 use rfs_core::spatial::InterestConfig;
 use rfs_core::time::{TICK_DURATION, TICK_DURATION_MS};
 use rfs_core::weather::WeatherState;
-use rfs_damage::damage::DamageSystem;
 use rfs_net::*;
 use rfs_server::config::MatchConfig;
 use rfs_server::control::TickCadence;
 use rfs_server::match_::{
-    arg_value, broadcast_player_deaths, despawn_player, handle_respawn, load_ship_classes,
-    load_world, resolve_input_target, resolve_ship_count, spawn_is_blocked, spawn_player,
-    summarize_spawn_placement, PlayerMeta, SpawnPlacementIssue, TrackedShip, DEFAULT_SHIP_CLASS_ID,
-    SHIP_ID, SHIP_ID_STRIDE, SHIP_SPACING,
+    arg_value, broadcast_player_deaths, chat_allowed, despawn_player, handle_respawn,
+    load_ship_classes, load_world, reset_match, resolve_input_target, resolve_ship_count,
+    spawn_match_ships, spawn_player, PlayerMeta, ShipEntry, CHAT_COOLDOWN_TICKS,
 };
 use rfs_server::net::handle_command;
 use rfs_server::tick::{apply_input, core_game_event, resolve_deferred_shots, DeferredShot};
@@ -160,7 +158,7 @@ fn match_interest_config(weather: WeatherState) -> InterestConfig {
 fn target_ship_for_connection(
     roster: &[EntityId],
     connection_id: u32,
-    alive: impl Fn(EntityId) -> bool,
+    sim: &TickSystem,
 ) -> Option<EntityId> {
     if roster.is_empty() {
         return None;
@@ -169,7 +167,59 @@ fn target_ship_for_connection(
     (0..roster.len())
         .map(|k| (start + k) % roster.len())
         .map(|i| roster[i])
-        .find(|id| alive(*id))
+        .find(|id| hull_is_available(sim, *id))
+}
+
+/// Whether a hull can take a player: present in the sim AND operational.
+/// A sinking wreck is still `get_ship`-able, so presence alone would seat a
+/// player on a hull that is already going down — the same starvation №751
+/// fixed for a hull the sim had removed.
+fn hull_is_available(sim: &TickSystem, id: EntityId) -> bool {
+    sim.get_ship(id).is_some_and(|ship| ship.is_operational())
+}
+
+/// How many roster hulls can still fight. The roster keeps a hull until the
+/// match resets, so its length counts sunk ships too; `status.ships` means
+/// the ones still fighting (Bug №353).
+fn operational_ship_count<'a>(
+    sim: &TickSystem,
+    ids: impl IntoIterator<Item = &'a EntityId>,
+) -> usize {
+    ids.into_iter()
+        .filter(|id| hull_is_available(sim, **id))
+        .count()
+}
+
+/// One report window's sent deltas per layer, from the net's cumulative
+/// counters, advancing `last` to `current` for the next window. A raw copy
+/// made every report after the first look like the whole run happened in one
+/// window (Bug №353).
+fn window_sent_deltas(current: &[u64], last: &mut Vec<u64>) -> Vec<u64> {
+    let window = current
+        .iter()
+        .enumerate()
+        .map(|(layer, total)| total.saturating_sub(last.get(layer).copied().unwrap_or(0)))
+        .collect();
+    *last = current.to_vec();
+    window
+}
+
+/// The connection ids a ban must drop right now.
+///
+/// The ban list holds what the operator typed, while a live session's address
+/// carries an ephemeral port. Comparing the exact `SocketAddr` (the old code)
+/// meant a ban on `10.1.2.3` never dropped the session already connected as
+/// `10.1.2.3:5555`. This applies the ban list's own host rule to each live
+/// address.
+fn banned_connection_ids(
+    sessions: impl IntoIterator<Item = (u32, std::net::SocketAddr)>,
+    ban_list: &BanList,
+) -> Vec<u32> {
+    sessions
+        .into_iter()
+        .filter(|(_, addr)| ban_list.is_banned(&addr.to_string()))
+        .map(|(connection_id, _)| connection_id)
+        .collect()
 }
 
 /// The net half of the once-per-second refresh: every counter copied from
@@ -194,6 +244,7 @@ fn net_status_snapshot(net: &NetServer) -> NetStatus {
         dropped_outbox: net.dropped_outbox(),
         first_fulls_total: net.first_fulls_built(),
         session_rejects: net.session_rejects(),
+        session_rejects_by_reason: net.session_reject_breakdown().to_vec(),
         pending_challenges: net.pending_challenges(),
     }
 }
@@ -236,10 +287,18 @@ async fn main() -> Result<()> {
     // the same directive the old single-layer subscriber applied.
     let (ring_layer, control_ring) =
         rfs_server::control::ring::RingLayer::new(rfs_server::control::ring::DEFAULT_RING_CAP);
+    // The operator's RUST_LOG wins when it is set: appending a hard "info"
+    // directive to it silently disabled every debug! line, which is exactly
+    // the output someone debugging a handshake needs.
+    let filter = if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::EnvFilter::from_default_env()
+    } else {
+        tracing_subscriber::EnvFilter::new("info")
+    };
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
         .with(ring_layer)
-        .with(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
+        .with(filter)
         .init();
 
     let args: Vec<String> = std::env::args().collect();
@@ -330,11 +389,6 @@ async fn main() -> Result<()> {
     // map validation if the config the operator chose cannot start at all.
     let world = load_world(&args, ship_count)?;
 
-    struct ShipEntry {
-        id: EntityId,
-        tracked: TrackedShip,
-    }
-
     let mut sim = TickSystem::new();
     // Stage III / 6.3 + 6.4: live matches float on the shared sea, scaled
     // exactly once by the tick against the same roll the client receives.
@@ -354,69 +408,11 @@ async fn main() -> Result<()> {
     // frigate fallback), not by calling `create_default_frigate()` per ship —
     // one door from a class to a ship, with the JSON path live.
     let classes = load_ship_classes(config_path.parent()).context("ship classes")?;
-    let mut ships: Vec<ShipEntry> = Vec::with_capacity(ship_count);
-    let mut spawn_placement_issues: Vec<SpawnPlacementIssue> = Vec::new();
-    // Plan §19.1: several ships so bots spread across crews instead of one point.
-    for i in 0..ship_count {
-        let ship_id = EntityId::new(SHIP_ID + i as u64 * SHIP_ID_STRIDE);
-        let ship = classes
-            .create_ship(
-                DEFAULT_SHIP_CLASS_ID,
-                ship_id,
-                Arc::new(DamageSystem::new()),
-            )
-            .with_context(|| format!("building ship {i} from class {DEFAULT_SHIP_CLASS_ID}"))?;
-        let mut initial_state = ship.get_state();
-        let wanted = Vec3f::new(i as f32 * SHIP_SPACING, 0.0, 0.0);
-        // Clamped, not trusted: the spawn line is generated, and a map smaller
-        // than the line would leave the tail ships outside the world. `moved`
-        // says whether that happened instead of letting the tick's boundary
-        // clamp hide it a few frames later.
-        let (spawn, moved) = world.clamp_point(wanted);
-        let inside_obstacle = spawn_is_blocked(&world, spawn);
-        if moved {
-            debug!(
-                "ship {:?} wanted to spawn at {:?}, outside the world; clamped to {:?}",
-                ship_id, wanted, spawn
-            );
-        }
-        if let Some(blocking) = inside_obstacle {
-            debug!(
-                "ship {:?} spawns inside obstacle {} at {:?}",
-                ship_id, blocking, spawn
-            );
-        }
-        if moved || inside_obstacle.is_some() {
-            spawn_placement_issues.push(SpawnPlacementIssue {
-                ship_id,
-                clamped: moved,
-                inside_obstacle,
-            });
-        }
-        initial_state.transform = Transform::new(spawn, Quatf::IDENTITY, Vec3f::ONE);
-        ship.apply_state(initial_state);
-
-        let tracked = TrackedShip::capture(&ship);
-        sim.add_ship(ship);
-
-        let ship_handle = sim.get_ship(ship_id).expect("ship registered");
-        let ship_entity = tracked.ship_entity(&ship_handle.get_state());
-        for compartment in &ship_entity.compartments {
-            interest.add_compartment(compartment.clone());
-        }
-        for station in &ship_entity.stations {
-            interest.add_station(station.clone());
-        }
-        net.update_entity_interest(ship_entity);
-        ships.push(ShipEntry {
-            id: ship_id,
-            tracked,
-        });
-    }
-
-    if let Some(summary) = summarize_spawn_placement(&spawn_placement_issues) {
-        warn!("{summary}");
-    }
+    // MATCH-02: the initial roster and every later match go through the same
+    // spawn door, so a restart cannot drift from the placement rules, the
+    // interest registration or the static tables captured here.
+    let mut ships: Vec<ShipEntry> =
+        spawn_match_ships(&classes, &world, ship_count, &sim, &interest, &net)?;
     net.start();
     info!(
         "server listening on {} (match {}), ships={}",
@@ -442,6 +438,12 @@ async fn main() -> Result<()> {
         net.match_id().to_string(),
         local_addr.to_string(),
         local_addr.port(),
+    ));
+    // One roll for the whole match, so it is published once here rather than
+    // recomputed per tick.
+    status_handle.set_weather(&format!(
+        "{:?} (force {:.2}, visibility {:.0} m)",
+        weather.kind, weather.storm_force, weather.visibility
     ));
     let hub = EventHub::new();
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<ControlOrder>(QUEUE_CAP);
@@ -493,6 +495,7 @@ async fn main() -> Result<()> {
             // `rotate_token` swaps it after the new file is written.
             token: Arc::new(RwLock::new(token)),
             token_path: token_path.clone(),
+            ban_transaction: Arc::new(tokio::sync::Mutex::new(())),
             queue: control_tx,
             actions: actions
                 .clone()
@@ -554,6 +557,8 @@ async fn main() -> Result<()> {
     // Bug №783: watermark по input.tick per player/connection — устаревшие
     // входы отбрасываются (ack при отказе всё равно отдаётся).
     let mut input_watermark: HashMap<u32, u32> = HashMap::new();
+    // Chat is one broadcast per line; bound it per connection (№1037).
+    let mut chat_cooldown: HashMap<u32, u64> = HashMap::new();
     // Bug №783: the two throttle trackers for the flap hunt. `published_throttle`
     // watches the value the interest grid is handed (what ship_data.throttle on
     // the wire is built from); `input_reject` watches the accepted→rejected
@@ -566,7 +571,7 @@ async fn main() -> Result<()> {
     let mut deferred_shots: Vec<DeferredShot> = Vec::new();
     // Owner decision (2026-10-19): VoteKick lives and its strength is
     // config-driven; the machine runs on the sim's own tick count.
-    let mut vote_kick = VoteKickState::new(match_config.vote_kick);
+    let mut vote_kick = VoteKickState::new(match_config.vote_kick.clone());
     let mut projectile_ids: HashSet<EntityId> = HashSet::new();
     // Plan §19.1: measure tick cost as bots scale up.
     let mut tick_time_sum = Duration::ZERO;
@@ -603,6 +608,12 @@ async fn main() -> Result<()> {
     // difference against the last one. Same shape as the round/packet counters
     // above, which is why it reads the same way in the log.
     let mut last_skipped = 0u64;
+    // The ran count is monotonic exactly like skipped: reporting the cumulative
+    // number as "ran" made the second window claim every tick since start.
+    let mut last_ran = 0u64;
+    // `sent_deltas_by_layer` is cumulative too; the window figure the perf line
+    // and PerfStatus publish is the difference against the previous report.
+    let mut last_sent_by_layer: Vec<u64> = Vec::new();
 
     // ---- stage 2: the soft-stop state (А.2 item 2) ----
     // `Some` from the moment a queued `stop` named a wait: the loop counts
@@ -657,6 +668,12 @@ async fn main() -> Result<()> {
         // against a disconnect or a second stop resolves idempotently here,
         // and every outcome lands in the journal.
         let mut stop_at_once = false;
+        // MATCH-02: `end_match` and `restart_match` both stand up a fresh
+        // match; the option makes them share one teardown/bring-up path so the
+        // two can never drift, and carries the state the new match ends in so
+        // a `start_match` queued after either one is not overwritten with
+        // "waiting".
+        let mut reset_requested: Option<(&'static str, &'static str)> = None;
         while let Ok(order) = control_rx.try_recv() {
             // The journal line pairs door and loop by identical text —
             // computed before the destructure consumes the order.
@@ -769,20 +786,34 @@ async fn main() -> Result<()> {
                     );
                 }
                 ControlOrder::Ban {
-                    target: _target,
+                    target: _,
                     reason: _reason,
                 } => {
                     // Stage 3: the ban list file was already written by the
-                    // door. A reconnect from this address is refused by the
-                    // ClientConnected check above; a live disconnect of an
-                    // already-connected player requires net to expose the
-                    // connection id by address — left for the Steam ID stage
-                    // of step 3, when targets are Steam IDs rather than raw
-                    // addresses.
+                    // door. Bug №975: a session that is connected right now
+                    // must be dropped too, or the ban only bites on the next
+                    // reconnect. The match runs on the host, not the exact
+                    // `ip:port` the old code parsed: a ban target is usually the
+                    // bare address, which never equals a live peer's endpoint.
+                    let sessions: Vec<(u32, std::net::SocketAddr)> = players
+                        .keys()
+                        .filter_map(|connection_id| {
+                            net.get_connection(*connection_id)
+                                .map(|connection| (*connection_id, connection.addr))
+                        })
+                        .collect();
+                    let mut live = false;
+                    for connection_id in banned_connection_ids(sessions, &loop_ban_list.read()) {
+                        live |= net.disconnect_client(connection_id, DisconnectReason::Banned);
+                    }
                     stop_records(
                         &actions,
                         &order_line,
-                        "queued; ban list file updated, reconnect refused at connect",
+                        if live {
+                            "queued; ban list file updated, live session disconnected, reconnect refused at connect"
+                        } else {
+                            "queued; ban list file updated, reconnect refused at connect"
+                        },
                     );
                 }
                 ControlOrder::Unban { target: _target } => {
@@ -795,11 +826,12 @@ async fn main() -> Result<()> {
                     );
                 }
                 ControlOrder::EndMatch => {
-                    // Stage 4: move to ending, announce to everyone. The
-                    // server keeps running — a later start_match or
-                    // restart_match moves it onwards. All clients are
-                    // disconnected with Banned? No — ServerShutdown is the
-                    // end-of-match farewell, and they can reconnect.
+                    // Stage 4: announce the end, then MATCH-02 replaces the
+                    // match in place. The "ending" word is published first so
+                    // watchers see the transition; the reset below ends at
+                    // "waiting", which is the state of the match that now
+                    // exists. Clients are disconnected with `MatchEnded` (not
+                    // `ServerShutdown`) and may reconnect into the new match.
                     status_handle.set_match_state("ending");
                     hub.publish(json!({
                         "event": "state",
@@ -809,27 +841,95 @@ async fn main() -> Result<()> {
                     net.broadcast_event(GameEvent::Announcement {
                         text: "Матч завершается.".into(),
                     });
-                    stop_records(&actions, &order_line, "queued; match ending announced");
+                    reset_requested = Some(("waiting", "the match is waiting for players"));
+                    stop_records(
+                        &actions,
+                        &order_line,
+                        "queued; match ended for every client, a fresh match is being built",
+                    );
                 }
                 ControlOrder::StartMatch => {
-                    status_handle.set_match_state("in_progress");
-                    hub.publish(json!({
-                        "event": "state",
-                        "state": "in_progress",
-                        "text": "the match is in progress",
-                    }));
+                    if reset_requested.is_some() {
+                        // A reset earlier in this drain will publish its state
+                        // after building the new match; the start that came
+                        // after it is the state the new match ends in.
+                        reset_requested = Some(("in_progress", "the match is in progress"));
+                    } else {
+                        status_handle.set_match_state("in_progress");
+                        hub.publish(json!({
+                            "event": "state",
+                            "state": "in_progress",
+                            "text": "the match is in progress",
+                        }));
+                    }
                     stop_records(&actions, &order_line, "queued; match is now in progress");
                 }
                 ControlOrder::RestartMatch => {
-                    status_handle.set_match_state("waiting");
-                    hub.publish(json!({
-                        "event": "state",
-                        "state": "waiting",
-                        "text": "the match is waiting for players",
-                    }));
-                    stop_records(&actions, &order_line, "queued; match reset to waiting");
+                    // No separate teardown here: the shared block after the
+                    // queue does the same reset `EndMatch` uses.
+                    reset_requested = Some(("waiting", "the match is waiting for players"));
+                    stop_records(
+                        &actions,
+                        &order_line,
+                        "queued; match reset to a fresh waiting match",
+                    );
                 }
             }
+        }
+        if let Some((next_state, next_text)) = reset_requested {
+            // MATCH-02: the one teardown/bring-up path for `end_match` and
+            // `restart_match`.
+            //
+            // The farewell goes out before the state it names is deleted:
+            // `disconnect_all` queues one `Disconnect(MatchEnded)` per
+            // connection and emits `ClientDisconnected`. The event drain later
+            // in this same iteration sees a cleared players map, so its
+            // despawn is the idempotent no-op it is designed to be.
+            let old_match = net.match_id();
+            net.disconnect_all(DisconnectReason::MatchEnded);
+            reset_match(
+                &mut sim,
+                &net,
+                &interest,
+                &classes,
+                &world,
+                ship_count,
+                &mut ships,
+                &mut players,
+            )
+            .context("building the next match")?;
+            // Match-scoped state that lives in the loop, not in the library:
+            // it has to go with the match it belonged to, or match N+1 starts
+            // with match N's watermarks, pending shots and vote.
+            input_watermark.clear();
+            input_reject.clear();
+            chat_cooldown.clear();
+            deferred_shots.clear();
+            projectile_ids.clear();
+            published_throttle.clear();
+            // The rules the door last applied, not the file's first read: a
+            // `reload` between matches must survive the reset (the same live
+            // value `config` answers with).
+            vote_kick = VoteKickState::new(loop_redacted.read().vote_kick.clone());
+            // The status snapshot names the live match, not the one the door
+            // saw at startup.
+            status_handle.set_match_id(&net.match_id().to_string());
+            status_handle.set_match_state(next_state);
+            hub.publish(json!({
+                "event": "state",
+                "state": next_state,
+                "text": next_text,
+            }));
+            info!(
+                "match {old_match} ended; new match {} has {} ship(s)",
+                net.match_id(),
+                ships.len(),
+            );
+            stop_records(
+                &actions,
+                "match reset",
+                "new match id, zero tick, fresh roster; clients were disconnected with MatchEnded",
+            );
         }
         if stop_at_once {
             break;
@@ -935,9 +1035,7 @@ async fn main() -> Result<()> {
                     // honest answer is a disconnect with a reason, never a
                     // silent skip.
                     let roster: Vec<EntityId> = ships.iter().map(|e| e.id).collect();
-                    let target = target_ship_for_connection(&roster, connection_id, |id| {
-                        sim.get_ship(id).is_some()
-                    });
+                    let target = target_ship_for_connection(&roster, connection_id, &sim);
                     match target {
                         Some(entity_id) => {
                             let ship = sim
@@ -970,6 +1068,7 @@ async fn main() -> Result<()> {
                     }));
                     input_watermark.remove(&connection_id);
                     input_reject.remove(&connection_id);
+                    chat_cooldown.remove(&connection_id);
                     despawn_player(&sim, &net, connection_id, &mut players);
                 }
                 ServerEvent::ClientTimeout { connection_id } => {
@@ -981,6 +1080,7 @@ async fn main() -> Result<()> {
                     }));
                     input_watermark.remove(&connection_id);
                     input_reject.remove(&connection_id);
+                    chat_cooldown.remove(&connection_id);
                     despawn_player(&sim, &net, connection_id, &mut players);
                 }
                 ServerEvent::ClientInput {
@@ -1077,6 +1177,25 @@ async fn main() -> Result<()> {
                             Some("player is dead".into()),
                         );
                     } else {
+                        if matches!(&command.command, ServerCommand::ChatMessage { .. }) {
+                            let now = sim.tick_now().0;
+                            if !chat_allowed(
+                                chat_cooldown.get(&connection_id).copied(),
+                                now,
+                                CHAT_COOLDOWN_TICKS,
+                            ) {
+                                net.send_command_ack(
+                                    connection_id,
+                                    command.command_id,
+                                    false,
+                                    Some("chat is rate-limited".into()),
+                                );
+                                continue;
+                            }
+                            // The cooldown starts with the attempt, like the
+                            // repair window: a refused line still costs it.
+                            chat_cooldown.insert(connection_id, now);
+                        }
                         let actor = players
                             .get(&connection_id)
                             .map(|m| (m.ship_id, m.player_entity_id));
@@ -1123,6 +1242,20 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                ServerEvent::Error {
+                    connection_id,
+                    error,
+                } => {
+                    // Diagnostics used to fall into `_ => {}`: a failed send
+                    // or a malformed datagram vanished from the operator's
+                    // log entirely.
+                    match connection_id {
+                        Some(connection_id) => {
+                            warn!("client {connection_id} error: {error}");
+                        }
+                        None => warn!("server error: {error}"),
+                    }
+                }
                 _ => {}
             }
         }
@@ -1163,7 +1296,7 @@ async fn main() -> Result<()> {
                 let live_ships: Vec<EntityId> = ships
                     .iter()
                     .map(|e| e.id)
-                    .filter(|id| sim.get_ship(*id).is_some())
+                    .filter(|id| hull_is_available(&sim, *id))
                     .collect();
                 for (cid, meta) in orphaned {
                     net.remove_player(cid, meta.player_entity_id);
@@ -1190,12 +1323,18 @@ async fn main() -> Result<()> {
             // appear here first, or nowhere.
             let previous = published_throttle.insert(entry.id, state.throttle);
             if previous.is_none_or(|p| (p - state.throttle).abs() > f32::EPSILON) {
-                info!(
+                // Debug: a change-only trace is still per-tick hot-path noise.
+                debug!(
                     "throttle published: ship {:?} {:?} -> {:+.3} (tick {})",
                     entry.id.0, previous, state.throttle, result.tick.0
                 );
             }
-            let ship_entity = entry.tracked.ship_entity(&state);
+            let ship_entity = entry.tracked.ship_entity(
+                &state,
+                sim.ship_position_exact(entry.id).unwrap_or_else(|| {
+                    rfs_core::world_position::WorldPosition::from_vec3(state.transform.position)
+                }),
+            );
             for compartment in ship_entity.compartments.iter() {
                 interest.update_compartment(compartment.clone());
             }
@@ -1215,6 +1354,12 @@ async fn main() -> Result<()> {
                     Quatf::IDENTITY,
                     Vec3f::ONE,
                 );
+                // The interest snapshot is the only player replication there
+                // is: it must publish the meta's real state, not a hardcoded
+                // healthy standing figure. A dead crew member (hull sinking)
+                // is drawn dead at zero health until a respawn builds the
+                // fresh meta.
+                let (posture, health) = meta.replicated_vitals();
                 let updated = PlayerEntity {
                     entity_id: meta.player_entity_id,
                     player_id: *connection_id,
@@ -1222,8 +1367,8 @@ async fn main() -> Result<()> {
                     team: 0,
                     transform,
                     velocity: state.velocity,
-                    posture: PlayerPosture::Standing,
-                    health: 100.0,
+                    posture,
+                    health,
                     max_health: 100.0,
                     stamina: 100.0,
                     max_stamina: 100.0,
@@ -1258,6 +1403,7 @@ async fn main() -> Result<()> {
                 entity_id: projectile.entity_id,
                 projectile_type: projectile.projectile_type,
                 position: projectile.position,
+                position_exact: projectile.position_exact,
                 velocity: projectile.velocity,
                 spawn_tick: projectile.spawn_tick.0 as u32,
                 lifetime: projectile.lifetime,
@@ -1283,7 +1429,7 @@ async fn main() -> Result<()> {
 
         let entity_sync_done = std::time::Instant::now();
 
-        interest.update_all_interests();
+        interest.update_all_interests(result.tick.0);
         let interest_done = std::time::Instant::now();
 
         for event in &result.events {
@@ -1351,8 +1497,11 @@ async fn main() -> Result<()> {
             // Bug №175: sent deltas per layer. A low CLIENT-side per-layer count
             // has two possible causes, and only this distinguishes them: the
             // server diffed an unchanged layer to nothing, or the client dropped
-            // something that was sent.
-            let sent_by_layer = net.sent_deltas_by_layer();
+            // something that was sent. The net counter is cumulative, so the
+            // window figure is the per-layer difference (a raw copy made the
+            // second report look like the whole run happened in one window).
+            let sent_by_layer_now = net.sent_deltas_by_layer();
+            let sent_by_layer = window_sent_deltas(&sent_by_layer_now, &mut last_sent_by_layer);
             let first_fulls = net.first_fulls_built();
             let first_fulls_delta =
                 first_fulls.saturating_sub(std::mem::replace(&mut last_first_fulls, first_fulls));
@@ -1363,7 +1512,8 @@ async fn main() -> Result<()> {
             // instead of it. `loop avg` over budget says the iteration was slow;
             // it cannot say whether the missing ticks were slow or skipped, and
             // those two have different fixes.
-            let ran_this_report = cadence.ran();
+            let ran_this_report = cadence.ran().saturating_sub(last_ran);
+            last_ran = cadence.ran();
             let skipped_this_report = cadence.skipped().saturating_sub(last_skipped);
             last_skipped = cadence.skipped();
             info!(
@@ -1510,11 +1660,15 @@ async fn main() -> Result<()> {
         // command names first. They are copied from values the loop already
         // holds — no new computation sits between one tick's end and the
         // next one's start.
+        // The roster keeps a hull until the match resets, so its length counts
+        // sunk ships too. `ships` in the status answer means hulls still
+        // fighting, the same availability rule the spawn path uses.
+        let operational_ships = operational_ship_count(&sim, ships.iter().map(|entry| &entry.id));
         status_handle.update_tick(
             result.tick.0,
             started.elapsed().as_secs(),
             players.len(),
-            ships.len(),
+            operational_ships,
         );
         // Once a second, and never inside a measured phase: the net half
         // and the player listing cost an iterator walk, and that walk must
@@ -1622,8 +1776,15 @@ mod spawn_target_tests {
     //! the admitted-but-playerless starve: no first full snapshot, every
     //! input answered `accepted = false`. The roster walk guarantees a
     //! living hull when one exists and names `None` only when none does.
+    //!
+    //! "Living" is `is_operational`, not "present": a sinking wreck stays in
+    //! the sim until the match resets, and seating a player on it is the same
+    //! starvation with a different cause.
 
     use super::*;
+    use rfs_damage::damage::DamageSystem;
+    use rfs_server::match_::{SHIP_ID, SHIP_ID_STRIDE};
+    use rfs_ship::ship::{Ship, ShipConfig};
 
     fn roster(n: u64) -> Vec<EntityId> {
         (0..n)
@@ -1631,19 +1792,40 @@ mod spawn_target_tests {
             .collect()
     }
 
+    fn sim_with(ships: &[EntityId]) -> TickSystem {
+        let sim = TickSystem::new();
+        for id in ships {
+            sim.add_ship(Ship::new(
+                ShipConfig::default(),
+                *id,
+                Arc::new(DamageSystem::new()),
+            ));
+        }
+        sim
+    }
+
+    fn sink(sim: &TickSystem, id: EntityId) {
+        let ship = sim.get_ship(id).expect("the hull exists");
+        let mut state = ship.get_state();
+        state.is_sinking = true;
+        ship.apply_state(state);
+    }
+
     #[test]
     fn a_connection_lands_on_its_fair_slot_while_every_ship_lives() {
         let ships = roster(4);
+        let sim = sim_with(&ships);
         // The fair rotation kept: connection 6 of 4 ships → slot 2, not slot 0.
-        let target = target_ship_for_connection(&ships, 6, |id| id != EntityId::new(0));
+        let target = target_ship_for_connection(&ships, 6, &sim);
         assert_eq!(target, Some(ships[2]), "6 % 4 = 2 is the fair slot");
     }
 
     #[test]
     fn a_sunk_fair_slot_moves_the_connection_to_the_next_living_hull() {
         let ships = roster(4);
-        let sunk = ships[1];
-        let target = target_ship_for_connection(&ships, 1, |id| id != sunk);
+        let sim = sim_with(&ships);
+        sink(&sim, ships[1]);
+        let target = target_ship_for_connection(&ships, 1, &sim);
         assert_eq!(
             target,
             Some(ships[2]),
@@ -1651,19 +1833,39 @@ mod spawn_target_tests {
         );
     }
 
+    /// The hull is still `get_ship`-able, so a presence check would hand it
+    /// out; operational is the rule.
+    #[test]
+    fn a_sinking_hull_is_skipped_even_though_the_sim_still_has_it() {
+        let ships = roster(2);
+        let sim = sim_with(&ships);
+        sink(&sim, ships[0]);
+        assert!(
+            sim.get_ship(ships[0]).is_some(),
+            "a sinking hull is still present"
+        );
+        assert!(!hull_is_available(&sim, ships[0]));
+        assert_eq!(target_ship_for_connection(&ships, 0, &sim), Some(ships[1]));
+    }
+
     #[test]
     fn the_walk_wraps_around_the_end_of_the_roster() {
         let ships = roster(4);
-        let sunk = &ships[3];
+        let sim = sim_with(&ships);
+        sink(&sim, ships[3]);
         // Connection 11 → fair slot 3 (sunk); walking on wraps to slot 0.
-        let target = target_ship_for_connection(&ships, 11, |id| id != *sunk);
+        let target = target_ship_for_connection(&ships, 11, &sim);
         assert_eq!(target, Some(ships[0]), "the walk wraps to the roster head");
     }
 
     #[test]
     fn every_dead_hull_names_none_instead_of_guessing() {
         let ships = roster(3);
-        let target = target_ship_for_connection(&ships, 1, |_id| false);
+        let sim = sim_with(&ships);
+        for id in &ships {
+            sink(&sim, *id);
+        }
+        let target = target_ship_for_connection(&ships, 1, &sim);
         assert_eq!(
             target, None,
             "no living hull anywhere is the honest dead end, not a silent skip"
@@ -1673,7 +1875,88 @@ mod spawn_target_tests {
     #[test]
     fn an_empty_roster_is_none_not_a_panic() {
         let empty: Vec<EntityId> = Vec::new();
-        assert_eq!(target_ship_for_connection(&empty, 1, |_id| true), None);
-        assert_eq!(target_ship_for_connection(&empty, 1, |_id| false), None);
+        let sim = sim_with(&[]);
+        assert_eq!(target_ship_for_connection(&empty, 1, &sim), None);
+    }
+
+    /// The live-disconnect half of a ban: a session on `ip:port` must match a
+    /// ban typed as the bare address (and the other way around), while an
+    /// unrelated host stays connected.
+    #[test]
+    fn a_ban_drops_the_live_session_on_the_same_host() {
+        let mut list = BanList::default();
+        list.ban("10.1.2.3".into(), "test".into(), "console".into());
+        let sessions = vec![
+            (7u32, "10.1.2.3:5555".parse().expect("an address")),
+            (8u32, "10.1.2.4:5555".parse().expect("an address")),
+        ];
+        assert_eq!(banned_connection_ids(sessions, &list), vec![7]);
+
+        let mut list = BanList::default();
+        list.ban("10.1.2.3:7777".into(), "test".into(), "console".into());
+        assert_eq!(
+            banned_connection_ids(
+                vec![(9u32, "10.1.2.3:5555".parse().expect("an address"))],
+                &list
+            ),
+            vec![9],
+            "the stored port is ephemeral; the host is the identity"
+        );
+    }
+}
+
+#[cfg(test)]
+mod status_source_tests {
+    //! Bug №353: the status answer must carry window figures and fighting
+    //! hulls, not run totals and the whole roster. `publish_perf` only copies
+    //! what the loop computed, so the computation itself is what these pin.
+
+    use super::*;
+    use rfs_damage::damage::DamageSystem;
+    use rfs_ship::ship::{Ship, ShipConfig};
+
+    #[test]
+    fn the_per_layer_figure_is_the_window_not_the_running_total() {
+        let mut last = Vec::new();
+        assert_eq!(
+            window_sent_deltas(&[10, 20, 30], &mut last),
+            vec![10, 20, 30]
+        );
+        assert_eq!(
+            window_sent_deltas(&[15, 20, 35], &mut last),
+            vec![5, 0, 5],
+            "the second report repeated the running total instead of the window"
+        );
+        // A layer list that grows between windows keeps the old baseline.
+        assert_eq!(
+            window_sent_deltas(&[16, 21, 35, 4], &mut last),
+            vec![1, 1, 0, 4]
+        );
+    }
+
+    #[test]
+    fn the_status_ship_count_is_the_operational_hulls_not_the_roster() {
+        let sim = TickSystem::new();
+        let living = EntityId::new(100);
+        let sinking = EntityId::new(101);
+        for id in [living, sinking] {
+            sim.add_ship(Ship::new(
+                ShipConfig::default(),
+                id,
+                Arc::new(DamageSystem::new()),
+            ));
+        }
+        let wreck = sim.get_ship(sinking).expect("the hull exists");
+        let mut state = wreck.get_state();
+        state.is_sinking = true;
+        wreck.apply_state(state);
+
+        let roster = [living, sinking];
+        assert_eq!(
+            operational_ship_count(&sim, roster.iter()),
+            1,
+            "a sinking hull is still in the roster, but it is not fighting"
+        );
+        assert_eq!(roster.len(), 2, "the roster really did keep both hulls");
     }
 }

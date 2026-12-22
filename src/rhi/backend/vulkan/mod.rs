@@ -84,6 +84,13 @@ impl Backend for VulkanBackend {
             desc,
             &extensions,
         )?;
+        // The instance enabled VK_EXT_debug_utils for the messenger when the
+        // loader had it; the device-level marker entry points come from the
+        // same loader. Without the extension the markers are dropped, not
+        // turned into frame errors (see the recorder).
+        let debug_utils = self.destroyable.debug_utils.as_ref().map(|_| {
+            ash::ext::debug_utils::Device::new(&self.destroyable.instance, &logical.device)
+        });
         let resource = Box::new(device::VulkanLogicalDeviceResource::new(
             logical.device,
             &self.reports[index].memory_properties,
@@ -91,6 +98,7 @@ impl Backend for VulkanBackend {
             handle,
             desc.features.sampler_anisotropy,
             self.destroyable.clone(),
+            debug_utils,
         )?);
         Ok(Device::from_parts(
             self.reports[index].clone(),

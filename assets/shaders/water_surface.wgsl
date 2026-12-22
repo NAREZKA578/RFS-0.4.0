@@ -24,12 +24,18 @@
 // Attribute locations match `vertex_input_state()`:
 //   0 position  vec3   offset 0
 //   1 normal    vec3   offset 12
-//   2 tangent   vec4   offset 24
-//   3 tex_coord vec2   offset 40
-//   4 color     vec4   offset 48
+//   2 tangent   vec4   offset 32
+//   3 tex_coord vec2   offset 48
+//   4 color     vec4   offset 64
+// (glam's `Vec4` is 16-byte aligned, so the struct has padding; stride 80.)
 
 struct Uniforms {
     mvp: mat4x4<f32>,
+    // Bug #950: not read by this shader - it is the first vec4 of the block the
+    // geometry pipeline also binds, and the geometry shader reads it. The
+    // block is per item, and the sky draw reuses item zero's descriptor set,
+    // so the prefix has to keep the geometry shader's layout. Removing it here
+    // would move every field after it.
     light_dir: vec4<f32>,
     light_color: vec4<f32>,
     ambient: vec4<f32>,
@@ -40,7 +46,7 @@ struct Uniforms {
     camera_position: vec4<f32>,
     // xyz = normalised direction *towards* the sun, in world space.
     sun_direction: vec4<f32>,
-    // x = seconds, y = clarity, z = foam intensity, w = reserved.
+    // x = seconds, y = clarity, z = foam intensity, w = foam-map strength.
     water_params: vec4<f32>,
     // rgb = fog/horizon colour, a = fog density.
     fog_color: vec4<f32>,
@@ -61,8 +67,11 @@ struct Uniforms {
     wave3: vec4<f32>,
     // Phase speed of each wave, in radians per second.
     wave_speeds: vec4<f32>,
-    // Camera basis for the skybox; the water only reads the sun/time fields
-    // above, but the struct keeps the shared buffer offsets identical.
+    // Bug #949: not read here. These three are the camera basis the sky
+    // shader reads, and the sky draw borrows item zero's descriptor set - so
+    // item zero's buffer must carry them even when item zero is water. They
+    // are a layout contract, not dead data: deleting them would slide
+    // focus_position and effect_params onto the sky's offsets.
     sky_right: vec4<f32>,
     sky_up: vec4<f32>,
     sky_forward: vec4<f32>,
@@ -75,6 +84,16 @@ struct Uniforms {
 
 @group(0) @binding(0)
 var<uniform> uniforms: Uniforms;
+
+// The water material's foam map and the sampler that reads it, bound once
+// with the descriptor sets. `water_extra.w` is the strength: it is 0 when the
+// material carries no map (the bound image is then a 1x1 white stand-in), so
+// the modulation below is an exact identity and the picture cannot change by
+// merely owning the bindings.
+@group(0) @binding(1)
+var foam_texture: texture_2d<f32>;
+@group(0) @binding(2)
+var water_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -229,16 +248,21 @@ fn gerstner_tangents(
     let dx = wave.x;
     let dz = wave.y;
 
+    // The derivative of the horizontal displacement `-qa*dx*cos(theta)` is
+    // `+qa*dx^2*k*sin(theta)`: the minus of the displacement and the minus of
+    // d(cos) cancel. A negative sign here would describe the opposite
+    // displacement - crests spreading instead of sharpening - and the normal
+    // would belong to that other surface.
     var result: Tangents;
     result.tx = vec3<f32>(
-        1.0 - qa * dx * dx * k * s,
+        1.0 + qa * dx * dx * k * s,
         amplitude * k * dx * c,
-        -qa * dx * dz * k * s,
+        qa * dx * dz * k * s,
     );
     result.tz = vec3<f32>(
-        -qa * dx * dz * k * s,
+        qa * dx * dz * k * s,
         amplitude * k * dz * c,
-        1.0 - qa * dz * dz * k * s,
+        1.0 + qa * dz * dz * k * s,
     );
     return result;
 }
@@ -525,6 +549,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // rather than as whitecaps. Two noise octaves give the edge a lacy break
     // instead of the smooth blobs a single octave produced, and the slope
     // term puts foam on the faces that are actually breaking.
+    // Sampled here, in uniform control flow: `textureSample` takes implicit
+    // derivatives, and inside the divergent `if` below they are undefined
+    // (spirv-lint names exactly that block).
+    let foam_map = textureSample(foam_texture, water_sampler, wave_position * 0.06).r;
     var foam = 0.0;
     if (foam_fade > 0.002) {
         let foam_noise = value_noise(
@@ -576,6 +604,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
             0.0,
             1.0,
         );
+        // The material's foam map breaks the procedural pattern's
+        // self-similarity at a scale the four noise octaves cannot reach. Its
+        // strength is the material's answer (0 = no map), never the binding's:
+        // the stand-in is white, and treating "a texture is bound" as "there
+        // is a texture" would double every patch.
+        // The map's strength rides `water_params.w`; `water_extra.w` is the
+        // Gerstner choppiness and has nothing to do with foam.
+        foam = clamp(foam * mix(1.0, foam_map * 2.0, uniforms.water_params.w), 0.0, 1.0);
     }
 
     // Foam is white where the sun reaches it and blue-grey in shadow; the old

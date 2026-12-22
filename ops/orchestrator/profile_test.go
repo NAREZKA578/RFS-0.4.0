@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -149,3 +150,29 @@ func TestDefaultProfile(t *testing.T) {
 }
 
 var _ = time.Now
+
+// TestProfileAcceptsDurationStrings: the README always showed "5s"-style
+// durations, but time.Duration only decodes from numbers. Both forms must load.
+func TestProfileAcceptsDurationStrings(t *testing.T) {
+	var p Profile
+	if err := json.Unmarshal([]byte(`{"name":"main","bin_path":"/bin/x","restart_delay":"5s","health_check_interval":"250ms"}`), &p); err != nil {
+		t.Fatalf("string durations: %v", err)
+	}
+	if p.RestartDelay != 5*time.Second {
+		t.Errorf("restart_delay = %v, want 5s", p.RestartDelay)
+	}
+	if p.HealthCheckInterval != 250*time.Millisecond {
+		t.Errorf("health_check_interval = %v, want 250ms", p.HealthCheckInterval)
+	}
+
+	if err := json.Unmarshal([]byte(`{"name":"n","restart_delay":1500000000}`), &p); err != nil {
+		t.Fatalf("numeric duration: %v", err)
+	}
+	if p.RestartDelay != 1500*time.Millisecond {
+		t.Errorf("numeric restart_delay = %v, want 1.5s", p.RestartDelay)
+	}
+
+	if err := json.Unmarshal([]byte(`{"restart_delay":"not-a-duration"}`), &p); err == nil {
+		t.Error("an invalid duration string should be refused")
+	}
+}

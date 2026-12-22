@@ -4,15 +4,17 @@
 //! produced here and committed as a `.spv` file. That keeps the runtime free
 //! of a shader compiler while still letting the sources stay readable WGSL.
 //!
-//! Run it explicitly after editing any `.wgsl`:
+//! A normal `cargo test` run CHECKS the committed binaries against their
+//! sources and never rewrites them. After editing any `.wgsl`, regenerate
+//! explicitly:
 //!
 //! ```text
-//! cargo test -p client_tests --test compile_shaders -- --ignored --nocapture
+//! $env:RFS_WRITE_SPIRV=1; cargo test -p client_tests --test compile_shaders
+//! $env:RFS_WRITE_DXIL=1;  cargo test -p client_tests --test compile_shaders
 //! ```
 //!
-//! It is `#[ignore]`d on purpose: a normal `cargo test` run must not rewrite
-//! committed assets as a side effect, or a test run could silently change what
-//! the render tests are actually exercising.
+//! There is no `#[ignore]`d test to forget: the write is a mode of the same
+//! check that runs every time.
 
 use std::path::PathBuf;
 
@@ -64,9 +66,12 @@ fn shader_pairs() -> Vec<(PathBuf, PathBuf)> {
     pairs
 }
 
-#[test]
-#[ignore = "regenerates committed .spv assets; run explicitly after editing WGSL"]
-fn compile_shaders() {
+/// Regenerates the committed SPIR-V when `RFS_WRITE_SPIRV` is set; the check
+/// below is what a normal run does.
+fn write_spirv_if_asked() {
+    if std::env::var_os("RFS_WRITE_SPIRV").is_none() {
+        return;
+    }
     for (src, spv) in shader_pairs() {
         let source = std::fs::read_to_string(&src).expect("read WGSL");
         let bytes = wgsl_to_spirv(&source);
@@ -87,8 +92,8 @@ fn committed_spirv_is_present_and_well_formed() {
     for (src, spv) in shader_pairs() {
         let bytes = std::fs::read(&spv).unwrap_or_else(|e| {
             panic!(
-                "{} has no compiled .spv ({e}).\nRun: cargo test -p client_tests \
-                 --test compile_shaders -- --ignored --nocapture",
+                "{} has no compiled .spv ({e}).\nRun with RFS_WRITE_SPIRV=1: \
+                 cargo test -p client_tests --test compile_shaders",
                 src.display()
             )
         });
@@ -166,13 +171,14 @@ fn committed_spirv_is_present_and_well_formed() {
 /// committed file is stale.
 #[test]
 fn committed_spirv_matches_its_source() {
+    write_spirv_if_asked();
     for (src, spv) in shader_pairs() {
         let source = std::fs::read_to_string(&src).expect("read WGSL");
         let built = wgsl_to_spirv(&source);
         let committed = std::fs::read(&spv).unwrap_or_else(|e| {
             panic!(
-                "{} has no compiled .spv ({e}).\nRun: cargo test -p client_tests \
-                 --test compile_shaders -- --ignored --nocapture",
+                "{} has no compiled .spv ({e}).\nRun with RFS_WRITE_SPIRV=1: \
+                 cargo test -p client_tests --test compile_shaders",
                 src.display()
             )
         });
@@ -180,12 +186,245 @@ fn committed_spirv_matches_its_source() {
             built == committed,
             "{} is stale: the committed {} is not what the source compiles to \
              ({} bytes committed, {} bytes compiled).\nEvery render test is \
-             running the old shader. Regenerate with:\n  cargo test -p client_tests \
-             --test compile_shaders -- --ignored --nocapture",
+             running the old shader. Regenerate with:\n  $env:RFS_WRITE_SPIRV=1; \
+             cargo test -p client_tests --test compile_shaders",
             src.display(),
             spv.display(),
             committed.len(),
             built.len()
         );
+    }
+}
+
+// ---------------------------------------------------------------- DXIL (A1)
+//
+// The Direct3D 12 half of the shader assets: the same SPIR-V goes through
+// spirv-cross to HLSL and then dxc to DXIL. The two tools are external (they
+// ship with the Vulkan SDK), so a machine without them SKIPS, the same
+// contract the GPU tests keep. The output is committed next to the `.spv`,
+// `<shader>.<stage>.dxil`, because a runtime that needed a compiler would be
+// the thing A1 is supposed to avoid.
+
+/// One shader stage: the SPIR-V entry point, the DXIL profile, and the names
+/// the HLSL entry point may carry, in the order dxc should try them.
+///
+/// `main` comes first. spirv-cross emits a wrapper `main` that calls the real
+/// body (`vert_main`, `frag_main`, `comp_main`); those inner names are also
+/// valid dxc entry points, and compiling one of them yields a shader that
+/// does nothing. Trying them first committed 37 empty DXIL assets and every
+/// container-magic check passed. The wrappers stay as a fallback for a source
+/// that has no `main`.
+struct Stage {
+    suffix: &'static str,
+    entry: &'static str,
+    profile: &'static str,
+    hlsl_names: &'static [&'static str],
+}
+
+const STAGES: [Stage; 3] = [
+    Stage {
+        suffix: "vert",
+        entry: "vs_main",
+        profile: "vs_6_0",
+        hlsl_names: &["main", "vert_main"],
+    },
+    Stage {
+        suffix: "frag",
+        entry: "fs_main",
+        profile: "ps_6_0",
+        hlsl_names: &["main", "frag_main"],
+    },
+    Stage {
+        suffix: "comp",
+        entry: "cs_main",
+        profile: "cs_6_0",
+        hlsl_names: &["main", "comp_main"],
+    },
+];
+
+/// The stages a WGSL source declares, read from the source itself so the
+/// presence check needs no compiler.
+fn declared_stages(source: &str) -> Vec<&'static Stage> {
+    let mut stages = Vec::new();
+    if source.contains("@vertex") {
+        stages.push(&STAGES[0]);
+    }
+    if source.contains("@fragment") {
+        stages.push(&STAGES[1]);
+    }
+    if source.contains("@compute") {
+        stages.push(&STAGES[2]);
+    }
+    stages
+}
+
+/// The DXIL file one shader's stage is committed as.
+fn dxil_path(spv: &std::path::Path, stage: &Stage) -> PathBuf {
+    spv.with_file_name(format!(
+        "{}.{}.dxil",
+        spv.file_stem().unwrap_or_default().to_string_lossy(),
+        stage.suffix
+    ))
+}
+
+/// spirv-cross and dxc, from the environment, from PATH, or from the
+/// repository's Vulkan SDK. `None` means this machine cannot build DXIL.
+fn shader_tools() -> Option<(PathBuf, PathBuf)> {
+    fn find(name: &str, env: &str) -> Option<PathBuf> {
+        if let Ok(path) = std::env::var(env) {
+            return Some(PathBuf::from(path));
+        }
+        let exe = format!("{name}.exe");
+        if let Ok(path) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let candidate = dir.join(&exe);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        let sdk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("UPl")
+            .join("installers")
+            .join("vul")
+            .join("Bin")
+            .join(&exe);
+        sdk.is_file().then_some(sdk)
+    }
+    Some((
+        find("spirv-cross", "RFS_SPIRV_CROSS")?,
+        find("dxc", "RFS_DXC")?,
+    ))
+}
+
+/// Compiles every shader stage into its committed DXIL when `RFS_WRITE_DXIL`
+/// is set; the check below is what a normal run does.
+fn write_dxil_if_asked() {
+    if std::env::var_os("RFS_WRITE_DXIL").is_none() {
+        return;
+    }
+    use std::process::Command;
+
+    let Some((spirv_cross, dxc)) = shader_tools() else {
+        eprintln!("skipped: spirv-cross and dxc are not installed");
+        return;
+    };
+    for (src, spv) in shader_pairs() {
+        let source = std::fs::read_to_string(&src).expect("read WGSL");
+        for stage in declared_stages(&source) {
+            // The HLSL is committed too: D3D11 has no DXIL path, it compiles
+            // this source with D3DCompile into SM 5.0 at runtime.
+            let hlsl = spv.with_file_name(format!(
+                "{}.{}.hlsl",
+                spv.file_stem().unwrap_or_default().to_string_lossy(),
+                stage.suffix
+            ));
+            let status = Command::new(&spirv_cross)
+                .args([
+                    "--hlsl",
+                    "--shader-model",
+                    "50",
+                    "--stage",
+                    stage.suffix,
+                    "--entry",
+                    stage.entry,
+                ])
+                .arg(&spv)
+                .arg("--output")
+                .arg(&hlsl)
+                .status()
+                .expect("run spirv-cross");
+            if !status.success() || !hlsl.is_file() {
+                eprintln!("{}: no {} stage in the SPIR-V", spv.display(), stage.suffix);
+                continue;
+            }
+            let target = dxil_path(&spv, stage);
+            let mut built = false;
+            for name in stage.hlsl_names {
+                let status = Command::new(&dxc)
+                    .args(["-T", stage.profile, "-E", name])
+                    .arg(&hlsl)
+                    .arg("-Fo")
+                    .arg(&target)
+                    .status()
+                    .expect("run dxc");
+                if status.success() && target.is_file() {
+                    println!("{} -> {} ({name})", src.display(), target.display());
+                    built = true;
+                    break;
+                }
+            }
+            assert!(
+                built,
+                "{}: dxc refused the {} stage",
+                spv.display(),
+                stage.suffix
+            );
+        }
+    }
+}
+
+/// Runs in a normal pass: every declared stage has its committed DXIL (a
+/// DXBC container) and its committed HLSL source (what D3D11 compiles).
+#[test]
+fn committed_dxil_is_present_and_well_formed() {
+    write_dxil_if_asked();
+    for (src, spv) in shader_pairs() {
+        let source = std::fs::read_to_string(&src).expect("read WGSL");
+        for stage in declared_stages(&source) {
+            let path = dxil_path(&spv, stage);
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+                panic!(
+                    "{} has no committed DXIL ({e}).\nRun with RFS_WRITE_DXIL=1: \
+                     cargo test -p client_tests --test compile_shaders",
+                    path.display()
+                )
+            });
+            assert!(bytes.len() > 4, "{} is empty", path.display());
+            assert_eq!(
+                &bytes[..4],
+                b"DXBC",
+                "{} is not a DXBC/DXIL container",
+                path.display()
+            );
+            // The container magic proves nothing about what is inside: 37
+            // committed DXIL assets were valid containers holding `ret void`,
+            // because dxc was pointed at spirv-cross's helper entry. With dxc
+            // available, disassemble and require the real entry point.
+            if let Some((_, dxc)) = shader_tools() {
+                let dump = std::process::Command::new(&dxc)
+                    .arg("-dumpbin")
+                    .arg(&path)
+                    .output()
+                    .unwrap_or_else(|e| panic!("cannot run {}: {e}", dxc.display()));
+                let text = String::from_utf8_lossy(&dump.stdout);
+                assert!(
+                    dump.status.success(),
+                    "{}: dxc -dumpbin failed:\n{text}",
+                    path.display()
+                );
+                assert!(
+                    text.contains("@main("),
+                    "{}: the DXIL entry point is not `main`; an empty helper was \
+                     compiled.\nRun with RFS_WRITE_DXIL=1: \
+                     cargo test -p client_tests --test compile_shaders",
+                    path.display()
+                );
+                if stage.suffix == "vert" {
+                    assert!(
+                        text.contains("OutputPositionPresent=1"),
+                        "{}: a vertex shader with no output position writes nothing",
+                        path.display()
+                    );
+                }
+            }
+            let hlsl = path.with_extension("hlsl");
+            let text = std::fs::read_to_string(&hlsl).unwrap_or_else(|e| {
+                panic!("{} has no committed HLSL source ({e})", hlsl.display())
+            });
+            assert!(!text.trim().is_empty(), "{} is empty", hlsl.display());
+        }
     }
 }

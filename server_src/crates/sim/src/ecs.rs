@@ -22,6 +22,7 @@
 //! may fuse stages; it is not itself a parallel executor.
 
 use std::collections::{hash_map::Entry, HashMap};
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 use rfs_core::entity::EntityId;
@@ -251,6 +252,27 @@ impl EntityRegistry {
         self.live == 0
     }
 
+    /// MATCH-02: end every identity at once for a new match.
+    ///
+    /// Generations are advanced, not erased: a slot freed here is recycled at
+    /// the next generation, so an id minted for the old match stays stale even
+    /// though its index comes back. Clearing `slots` wholesale would reset the
+    /// generation counter and let an old handle address the new world's entity.
+    pub fn clear(&mut self) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.alive {
+                slot.alive = false;
+                slot.mask = ComponentMask::default();
+                if slot.generation < u32::MAX {
+                    slot.generation += 1;
+                    self.free.push(index as u32);
+                }
+            }
+        }
+        self.adopted.clear();
+        self.live = 0;
+    }
+
     pub fn mask(&self, id: EntityId) -> ComponentMask {
         if id.generation() != 0 {
             return self
@@ -301,11 +323,34 @@ impl EntityRegistry {
 /// last entry into the hole and fixes that one lookup, so iteration stays
 /// compact without leaving tombstones behind. Order-sensitive passes call
 /// [`Self::iter_ordered`]; they never rely on this physical order.
+///
+/// The id-sorted slot order that the ordered views walk is computed once per
+/// table change and reused: it lives in `order` and every `&mut self` method
+/// that can reorder, add or drop rows invalidates it. Bug №1036: recomputing
+/// and sorting it on every ordered read made each tick pay O(n log n) plus an
+/// allocation per view for an order that had not changed.
 #[derive(Debug)]
 pub struct ComponentStorage<T> {
     entities: Vec<EntityId>,
     values: Vec<T>,
     index: HashMap<EntityId, usize>,
+    order: OnceLock<Vec<usize>>,
+}
+
+/// Slots sorted by entity id. The one place the canonical order is built.
+fn sorted_slots(entities: &[EntityId]) -> Vec<usize> {
+    #[cfg(test)]
+    ORDER_SORTS.with(|count| count.set(count.get() + 1));
+    let mut order: Vec<usize> = (0..entities.len()).collect();
+    order.sort_unstable_by_key(|&slot| entities[slot]);
+    order
+}
+
+// Test-only counter of how many times the canonical order was rebuilt. It is
+// thread-local so parallel tests do not see each other's sorts.
+#[cfg(test)]
+thread_local! {
+    static ORDER_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<T> Default for ComponentStorage<T> {
@@ -314,6 +359,7 @@ impl<T> Default for ComponentStorage<T> {
             entities: Vec::new(),
             values: Vec::new(),
             index: HashMap::new(),
+            order: OnceLock::new(),
         }
     }
 }
@@ -324,6 +370,9 @@ impl<T: Clone> Clone for ComponentStorage<T> {
             entities: self.entities.clone(),
             values: self.values.clone(),
             index: self.index.clone(),
+            // The canonical order is derived state, not owned data: a clone
+            // rebuilds it lazily instead of copying a stale index.
+            order: OnceLock::new(),
         }
     }
 }
@@ -339,6 +388,15 @@ impl<T> ComponentStorage<T> {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// MATCH-02: drop every row for a new match while keeping the allocated
+    /// capacity, so match N+1 reuses the memory match N already paid for.
+    pub fn clear(&mut self) {
+        self.entities.clear();
+        self.values.clear();
+        self.index.clear();
+        self.order = OnceLock::new();
     }
 
     pub fn contains(&self, id: EntityId) -> bool {
@@ -364,11 +422,13 @@ impl<T> ComponentStorage<T> {
         self.entities.push(id);
         self.values.push(value);
         self.index.insert(id, slot);
+        self.order = OnceLock::new();
         None
     }
 
     pub fn remove(&mut self, id: EntityId) -> Option<T> {
         let slot = *self.index.get(&id)?;
+        self.order = OnceLock::new();
         let last = self.values.len() - 1;
         let value = if slot == last {
             self.values.pop()?
@@ -398,15 +458,20 @@ impl<T> ComponentStorage<T> {
         self.values.iter()
     }
 
+    /// The id-sorted slot order, built once per table change.
+    fn ordered_slots(&self) -> &[usize] {
+        self.order.get_or_init(|| sorted_slots(&self.entities))
+    }
+
     /// Deterministic view: every pass that can affect the result walks this
     /// order, never the physical insertion order of the sparse set.
     pub fn iter_ordered(&self) -> impl Iterator<Item = (EntityId, &T)> {
-        let mut order: Vec<usize> = (0..self.values.len()).collect();
-        order.sort_unstable_by_key(|&slot| self.entities[slot]);
+        let order = self.ordered_slots();
         let entities = &self.entities;
         let values = &self.values;
         order
-            .into_iter()
+            .iter()
+            .copied()
             .map(move |slot| (entities[slot], &values[slot]))
     }
 
@@ -434,6 +499,7 @@ impl<T> ComponentStorage<T> {
         let entities = std::mem::take(&mut self.entities);
         let values = std::mem::take(&mut self.values);
         self.index.clear();
+        self.order = OnceLock::new();
         for (id, mut value) in entities.into_iter().zip(values) {
             if predicate(id, &mut value) {
                 let slot = self.values.len();
@@ -448,6 +514,9 @@ impl<T> ComponentStorage<T> {
     /// it visits rows must visit them by entity id, not by insertion order.
     /// Survivors keep their physical order, so a removal cannot reorder the
     /// remaining shells relative to a replay made with a different spawn order.
+    ///
+    /// The visit order is the cached canonical one when it is still valid
+    /// (Bug №1036: it used to be rebuilt and sorted on every call).
     pub fn retain_mut_ordered<F>(&mut self, mut predicate: F)
     where
         F: FnMut(EntityId, &mut T) -> bool,
@@ -455,9 +524,8 @@ impl<T> ComponentStorage<T> {
         let entities = std::mem::take(&mut self.entities);
         let mut values = std::mem::take(&mut self.values);
         self.index.clear();
+        let order = self.order.take().unwrap_or_else(|| sorted_slots(&entities));
 
-        let mut order: Vec<usize> = (0..entities.len()).collect();
-        order.sort_unstable_by_key(|&slot| entities[slot]);
         let mut keep = vec![false; entities.len()];
         for &slot in &order {
             if predicate(entities[slot], &mut values[slot]) {
@@ -726,6 +794,70 @@ mod tests {
         );
     }
 
+    /// Sorts performed since the last call, on this test's thread.
+    fn order_sorts() -> usize {
+        ORDER_SORTS.with(|count| count.replace(0))
+    }
+
+    /// Bug №1036: every ordered read used to build and sort `Vec<usize>` of all
+    /// slots. The canonical order is now built once per table change and
+    /// shared by every ordered view until a mutation invalidates it.
+    #[test]
+    fn ordered_views_reuse_one_sorted_index_until_the_table_changes() {
+        let mut table = ComponentStorage::new();
+        for id in [9, 2, 5] {
+            table.insert(EntityId::new(id), id);
+        }
+        let _ = order_sorts();
+
+        let ids: Vec<u64> = table.iter_ordered().map(|(id, _)| id.0).collect();
+        assert_eq!(ids, vec![2, 5, 9]);
+        let _: Vec<&u64> = table.values_ordered().collect();
+        let _: Vec<(EntityId, &u64)> = table.iter_ordered().collect();
+        assert_eq!(
+            order_sorts(),
+            1,
+            "each ordered read rebuilt and re-sorted the index"
+        );
+
+        table.insert(EntityId::new(7), 7);
+        let ids: Vec<u64> = table.iter_ordered().map(|(id, _)| id.0).collect();
+        assert_eq!(ids, vec![2, 5, 7, 9], "an insert left a stale order");
+        assert_eq!(
+            order_sorts(),
+            1,
+            "an insert must rebuild the index exactly once"
+        );
+
+        table.remove(EntityId::new(2));
+        let values: Vec<u64> = table.values_ordered().copied().collect();
+        assert_eq!(values, vec![5, 7, 9], "a remove left a stale order");
+        assert_eq!(
+            order_sorts(),
+            1,
+            "a remove must rebuild the index exactly once"
+        );
+
+        let mut visited = Vec::new();
+        table.retain_mut_ordered(|id, _| {
+            visited.push(id.0);
+            true
+        });
+        assert_eq!(visited, vec![5, 7, 9], "retain lost the cached order");
+        assert_eq!(
+            order_sorts(),
+            0,
+            "retain rebuilt an order that was already valid"
+        );
+        let ids: Vec<u64> = table.iter_ordered().map(|(id, _)| id.0).collect();
+        assert_eq!(ids, vec![5, 7, 9]);
+        assert_eq!(
+            order_sorts(),
+            1,
+            "retain left a stale order behind for the next read"
+        );
+    }
+
     #[test]
     fn two_readers_are_parallel_but_a_writer_is_not() {
         let reads = StageAccess::new(ComponentMask::HULL_STATE, ComponentMask::EMPTY);
@@ -774,5 +906,119 @@ mod tests {
             scheduler.validate_stages([("advance", declared), ("unknown", declared)]),
             Err(SchedulerError::UnknownStage("unknown"))
         );
+    }
+
+    /// Deterministic property check, no dependency: the registry under 20 000
+    /// random operations must match a reference model of the live set, and a
+    /// dead id must never come back to life -- not even after `clear()`.
+    #[test]
+    fn the_registry_matches_a_reference_model_under_random_operations() {
+        let mut state = 0x5EED_1234_5678_9ABCu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut registry = EntityRegistry::new();
+        let mut live: Vec<EntityId> = Vec::new();
+        let mut ever = std::collections::HashSet::new();
+        let mut dead = std::collections::HashSet::new();
+
+        for _ in 0..20_000 {
+            match next() % 4 {
+                0 | 1 => {
+                    let id = registry.spawn();
+                    assert!(ever.insert(id), "an id was minted twice: {id:?}");
+                    assert!(!dead.contains(&id), "a dead id came back: {id:?}");
+                    assert!(registry.is_alive(id));
+                    live.push(id);
+                }
+                2 if !live.is_empty() => {
+                    let id = live.swap_remove((next() as usize) % live.len());
+                    assert!(registry.despawn(id), "a live id refused to despawn");
+                    dead.insert(id);
+                    assert!(!registry.is_alive(id));
+                    assert!(!registry.despawn(id), "a dead id despawned twice");
+                }
+                3 if !live.is_empty() => {
+                    let id = live[(next() as usize) % live.len()];
+                    assert!(registry.add_component(id, ComponentMask::HULL));
+                    assert!(registry.has_component(id, ComponentMask::HULL));
+                }
+                _ => {}
+            }
+            assert_eq!(registry.len(), live.len(), "the live count drifted");
+            for id in &live {
+                assert!(registry.is_alive(*id), "a live id is not alive");
+            }
+        }
+
+        // MATCH-02: `clear` invalidates every live handle by advancing
+        // generations, so recycled slots never reopen an old identity.
+        let before = live.clone();
+        registry.clear();
+        assert_eq!(registry.len(), 0);
+        for id in before.iter() {
+            assert!(!registry.is_alive(*id), "clear left {id:?} alive");
+        }
+        let fresh = registry.spawn();
+        assert!(!before.contains(&fresh), "clear reopened an old identity");
+        assert!(!dead.contains(&fresh));
+    }
+
+    /// Deterministic property check for the sparse set: 20 000 random
+    /// insert/remove/get operations against a `HashMap` model. Invariants:
+    /// the length agrees, the physical table has no duplicate id, and the
+    /// ordered view is exactly the model sorted by id.
+    #[test]
+    fn component_storage_matches_a_hash_map_model_under_random_operations() {
+        let mut state = 0x00DD_BA11u64 | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut storage: ComponentStorage<u64> = ComponentStorage::new();
+        let mut model: HashMap<EntityId, u64> = HashMap::new();
+
+        for step in 0..20_000u64 {
+            let id = EntityId::from_parts((next() % 128) as u32, (next() % 3) as u32 + 1);
+            match next() % 5 {
+                0..=2 => {
+                    let value = next();
+                    assert_eq!(storage.insert(id, value), model.insert(id, value));
+                }
+                3 => assert_eq!(storage.remove(id), model.remove(&id)),
+                _ => assert_eq!(storage.get(id).copied(), model.get(&id).copied()),
+            }
+            assert_eq!(storage.len(), model.len(), "length drifted at {step}");
+
+            let ids: Vec<EntityId> = storage.iter().map(|(id, _)| id).collect();
+            let unique: std::collections::HashSet<EntityId> = ids.iter().copied().collect();
+            assert_eq!(ids.len(), unique.len(), "duplicate id at {step}");
+
+            // The ordered view is the expensive one: check it periodically.
+            if step % 32 == 0 {
+                let ordered: Vec<EntityId> = storage.iter_ordered().map(|(id, _)| id).collect();
+                let mut expected: Vec<EntityId> = model.keys().copied().collect();
+                expected.sort_unstable();
+                assert_eq!(ordered, expected, "the ordered view drifted at {step}");
+                for (id, value) in storage.iter_ordered() {
+                    assert_eq!(model.get(&id), Some(value));
+                }
+            }
+        }
+
+        // A retention pass keeps exactly the rows the predicate accepted and
+        // publishes them in id order afterwards.
+        storage.retain_mut_ordered(|_, value| *value % 2 == 0);
+        model.retain(|_, value| *value % 2 == 0);
+        assert_eq!(storage.len(), model.len());
+        let survivors: Vec<EntityId> = storage.iter_ordered().map(|(id, _)| id).collect();
+        let mut expected: Vec<EntityId> = model.keys().copied().collect();
+        expected.sort_unstable();
+        assert_eq!(survivors, expected);
     }
 }

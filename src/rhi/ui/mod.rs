@@ -7,7 +7,6 @@
 //! - Retained mode UI elements
 //! - HUD (Heads-Up Display) support
 //! - Menu system
-//! - Minimap rendering
 //! - Debug overlays
 //!
 //! # Architecture
@@ -33,7 +32,10 @@ pub mod text;
 /// orphaned again.
 pub mod theme;
 
-pub use theme::{AnimationEasing, ButtonState, InputState, NvidiaStyle, ThemeManager, UiTheme};
+pub use theme::{
+    AnimationEasing, ButtonState, InputState, NvidiaStyle, ThemeManager, UiState, UiStateStyle,
+    UiTheme,
+};
 
 pub use elements::{
     SliderOrientation, UiElement, UiElementBuilder, UiElementData, UiElementId, UiElementType,
@@ -41,10 +43,13 @@ pub use elements::{
 };
 pub use input::UiModifiers;
 pub use input::{
-    draw_order, hit_test, next_focusable, update as update_input, UiClick, UiInputEvent,
-    UiInputState, UiInteraction, UiKey,
+    draw_order, hit_test, hit_test_clipped, modal_scope, next_focusable, next_focusable_in,
+    update as update_input, UiClick, UiInputEvent, UiInputState, UiInteraction, UiKey,
 };
-pub use layout::{UiAnchor, UiConstraints, UiLayout, UiLayoutMode, UiLayoutResult};
+pub use layout::{
+    intersect_rect, rect_contains_point, resolve_clips, UiAnchor, UiConstraints, UiLayout,
+    UiLayoutMode, UiLayoutResult, UiRect,
+};
 pub use pass::{ui_ortho_projection, UiRenderPass};
 pub use renderer::{UiRenderStats, UiRenderTarget, UiRenderer, UiRendererConfig, UiVertex};
 pub use shaders::{UiShaderManager, UiShaderSource, UiShaderType};
@@ -62,6 +67,19 @@ pub enum UiCommand {
         size: f32,
         color: [f32; 4],
         font: Option<String>,
+    },
+    /// A text run laid out through [`text::UiTextLayout`]: wrapped at
+    /// `max_width` and aligned inside it. `Text` stays the unwrapped
+    /// single-line form every existing caller emits.
+    TextBlock {
+        content: String,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: [f32; 4],
+        font: Option<String>,
+        max_width: f32,
+        align: UiAlignment,
     },
     Rectangle {
         x: f32,

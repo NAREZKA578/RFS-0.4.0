@@ -18,6 +18,9 @@ pub mod common;
 pub mod d3d11;
 #[cfg(all(target_os = "windows", feature = "d3d12"))]
 pub mod d3d12;
+/// The DXGI/D3D-common conversion tables shared by the two D3D backends.
+#[cfg(all(target_os = "windows", any(feature = "d3d11", feature = "d3d12")))]
+pub(crate) mod dxgi;
 #[cfg(feature = "vulkan")]
 pub mod vulkan;
 

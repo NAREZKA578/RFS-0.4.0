@@ -1,0 +1,12 @@
+Copyright (c) 2026 RFS Team and NAREZKA578
+
+All rights reserved.
+
+This repository and its contents are proprietary software. No license,
+express or implied, is granted to copy, modify, distribute, sublicense or
+sell any part of it without prior written permission from the copyright
+holders.
+
+Third-party components remain under their own licenses, as declared in the
+Cargo manifests and their license files (for example the SIL OFL 1.1 fonts
+under `assets/fonts/`).

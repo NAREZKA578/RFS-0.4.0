@@ -191,13 +191,15 @@ fn stub_compiler_compiles_and_roundtrips() {
     let module = compiler.compile(&desc).unwrap();
     assert_eq!(module.desc().code, vec![1, 2, 3]);
 
+    // The stub has no bytecode compiler: passing the source through as
+    // "SPIR-V" produced bytes no driver accepts.
     let spirv = compiler
         .compile_to_spirv("void main(){}", rhi::ShaderStage::VERTEX)
-        .unwrap();
-    assert_eq!(spirv, b"void main(){}");
+        .expect_err("the stub cannot produce SPIR-V");
+    assert!(spirv.contains("NotSupported"), "{spirv}");
 
     let glsl = compiler
-        .compile_to_glsl(&spirv, rhi::ShaderStage::VERTEX)
+        .compile_to_glsl(b"void main(){}", rhi::ShaderStage::VERTEX)
         .unwrap();
     assert_eq!(glsl, "void main(){}");
 

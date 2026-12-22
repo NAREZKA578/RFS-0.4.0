@@ -72,9 +72,10 @@ use crate::rhi::{
 pub struct ParticleCompositePassState {
     pub pipeline: GraphicsPipeline,
     pub descriptor_layout: DescriptorSetLayout,
-    /// One set, written once: the particle pass's image is stable for the
-    /// composite's life — the pass draws into the same image every frame, so
-    /// the set is written once and rebound per frame.
+    /// The set over the particle pass's image. Written once per image, not
+    /// once for the composite's life: the particle target is rebuilt on
+    /// resize (its pass releases the old one), so the set is refreshed
+    /// whenever the source image it names changes.
     pub descriptor_set: Option<DescriptorSet>,
     /// The pass over the frame: `Load`, the image in `PresentSrc` at both
     /// ends. The overlay contract of the presentation UI pass.
@@ -177,8 +178,9 @@ impl ParticleCompositePass {
         device: &crate::rhi::Device,
         particle_state: Arc<Mutex<ParticlePassState>>,
         color_format: crate::rhi::Format,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
+        let stages = spirv.into();
         use crate::rhi::error::RhiError;
         use crate::rhi::pipeline::graphics::{BlendFactor, BlendOp, PrimitiveTopology};
         use crate::rhi::{
@@ -261,14 +263,23 @@ impl ParticleCompositePass {
             )
             .map_err(|e| RhiError::BackendError(format!("the composite descriptor layout: {e}")))?;
 
+        // One module per stage: SPIR-V carries both entry points, DXIL not.
         let module = device
             .create_shader_module(&ShaderModuleDesc {
-                code: spirv.to_vec(),
+                code: stages.vertex,
                 format: ShaderFormat::SpirV,
                 entry_point: Some("vs_main".into()),
                 name: Some("particles_composite".into()),
             })
             .map_err(|e| RhiError::BackendError(format!("the composite shader module: {e}")))?;
+        let fragment_module = device
+            .create_shader_module(&ShaderModuleDesc {
+                code: stages.fragment,
+                format: ShaderFormat::SpirV,
+                entry_point: Some("fs_main".into()),
+                name: Some("particles_composite fragment".into()),
+            })
+            .map_err(|e| RhiError::BackendError(format!("the composite fragment module: {e}")))?;
 
         let desc = GraphicsPipelineDesc {
             shader_stages: vec![
@@ -279,7 +290,7 @@ impl ParticleCompositePass {
                 },
                 PipelineShaderStage {
                     stage: crate::rhi::ShaderStage::FRAGMENT,
-                    module,
+                    module: fragment_module,
                     entry_point: "fs_main".into(),
                 },
             ],
@@ -355,8 +366,9 @@ impl ParticleCompositePass {
         };
         if state.offscreen_color_target != color_target {
             state.offscreen_color_target = color_target;
+            // No device here: the old framebuffer is left for the composition
+            // path to release when it rebuilds (bug class №289).
             state.offscreen_color_view = None;
-            state.offscreen_framebuffer = None;
             state.offscreen_extent = None;
         }
     }
@@ -486,6 +498,78 @@ impl ParticleCompositePass {
             .ok()
             .and_then(|state| state.source_texture.clone())
     }
+
+    /// Keep the descriptor set and the barrier's source image in step with
+    /// the particle pass's current target.
+    ///
+    /// The target is rebuilt on resize and the old image is released, so a
+    /// set cached from an earlier frame can name freed memory: the barrier
+    /// then references an invalid `VkImage` (caught by the validation layer,
+    /// lost device in the worst case). Comparing the live image against the
+    /// cached one and rewriting on change is what makes the composite safe
+    /// across a resize.
+    ///
+    /// Returns whether the pass has a usable set pointing at the live image.
+    fn refresh_source(state: &mut ParticleCompositePassState, device: &crate::rhi::Device) -> bool {
+        let (texture, view) = {
+            let Ok(particle) = state.particle_state.lock() else {
+                crate::error!(
+                    "particles_composite",
+                    "the particle pass's state lock is poisoned; the pass will not draw"
+                );
+                return false;
+            };
+            (
+                particle.output_texture.clone(),
+                particle.output_view.clone(),
+            )
+        };
+        let (Some(texture), Some(view)) = (texture, view) else {
+            crate::error!(
+                "particles_composite",
+                "the particle pass has no image or view; the pass will not draw"
+            );
+            return false;
+        };
+        if state.source_texture.as_ref() == Some(&texture) && state.descriptor_set.is_some() {
+            return true;
+        }
+
+        if let Some(old) = state.descriptor_set.take() {
+            device.release_descriptor_set(&old);
+        }
+        let set = match device.create_descriptor_set(&state.descriptor_layout) {
+            Ok(set) => set,
+            Err(e) => {
+                crate::error!(
+                    "particles_composite",
+                    "the descriptor set could not be created: {e}"
+                );
+                return false;
+            }
+        };
+        if let Err(e) = device.write_descriptors(
+            &set,
+            &[DescriptorWrite {
+                dst_set: set.clone(),
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptors: vec![DescriptorInfo::Texture(view, None)],
+            }],
+        ) {
+            crate::error!(
+                "particles_composite",
+                "the descriptors could not be written: {e}"
+            );
+            device.release_descriptor_set(&set);
+            return false;
+        }
+        state.descriptor_set = Some(set);
+
+        // Remember the source image, so the barrier can name it.
+        state.source_texture = Some(texture);
+        true
+    }
 }
 
 impl RenderPass for ParticleCompositePass {
@@ -510,80 +594,15 @@ impl RenderPass for ParticleCompositePass {
         let Some(state) = self.state.as_ref() else {
             return;
         };
-        // The composite's own state first: the particle handle lives in it.
         let Ok(mut state) = state.lock() else {
             return;
         };
-        // The image and its view live in the particle pass's state, not in the
-        // graph: the pass draws into its own image, and the composite asks it
-        // through the handle the caller wired.
-        let Ok(particle) = state.particle_state.lock() else {
-            crate::error!(
+        if !Self::refresh_source(&mut state, device) {
+            crate::warn!(
                 "particles_composite",
-                "the particle pass's state lock is poisoned; the pass will not draw"
+                "the source image is not ready at initialize; execute retries"
             );
-            if let Some(old) = state.descriptor_set.take() {
-                device.release_descriptor_set(&old);
-            }
-            return;
-        };
-        let Some(texture) = particle.output_texture.clone() else {
-            crate::error!(
-                "particles_composite",
-                "the particle pass has no image; the pass will not draw"
-            );
-            drop(particle);
-            if let Some(old) = state.descriptor_set.take() {
-                device.release_descriptor_set(&old);
-            }
-            return;
-        };
-        let Some(view) = particle.output_view.clone() else {
-            crate::error!(
-                "particles_composite",
-                "the particle pass's image has no view; the pass will not draw"
-            );
-            drop(particle);
-            if let Some(old) = state.descriptor_set.take() {
-                device.release_descriptor_set(&old);
-            }
-            return;
-        };
-        drop(particle);
-
-        if let Some(old) = state.descriptor_set.take() {
-            device.release_descriptor_set(&old);
         }
-        let set = match device.create_descriptor_set(&state.descriptor_layout) {
-            Ok(set) => set,
-            Err(e) => {
-                crate::error!(
-                    "particles_composite",
-                    "the descriptor set could not be created: {e}"
-                );
-                return;
-            }
-        };
-        if let Err(e) = device.write_descriptors(
-            &set,
-            &[DescriptorWrite {
-                dst_set: set.clone(),
-                dst_binding: 0,
-                dst_array_element: 0,
-                descriptors: vec![DescriptorInfo::Texture(view, None)],
-            }],
-        ) {
-            crate::error!(
-                "particles_composite",
-                "the descriptors could not be written: {e}"
-            );
-            device.release_descriptor_set(&set);
-            return;
-        }
-        state.descriptor_set = Some(set);
-
-        // Remember the source image, so the barrier can name it.
-        state.source_texture = Some(texture);
     }
 
     fn execute(
@@ -603,28 +622,29 @@ impl RenderPass for ParticleCompositePass {
         let Ok(mut state) = state.lock() else {
             return PassOutcome::skipped("the state lock is poisoned");
         };
+        // The particle target may have been rebuilt since the set was written
+        // (a resize releases the old image); a set over a released image is a
+        // barrier on freed memory. Refresh first, then use.
+        if !Self::refresh_source(&mut state, device.as_ref()) {
+            return PassOutcome::skipped("the particle source image is not available");
+        }
         let Some(descriptor_set) = state.descriptor_set.clone() else {
             return PassOutcome::skipped("no descriptor set");
         };
 
-        // The live count, read through the particle pass's state: a frame
-        // where the particle pass draws nothing must composite nothing —
-        // blending a stale image over the frame would put last frame's
-        // particles on this frame's picture.
-        let live = {
+        // Whether the particle pass actually recorded a draw this frame,
+        // read through its state. The live count is not the same question: a
+        // pass that skipped (disabled, no framebuffer, a rejected command)
+        // leaves its image as the previous frame left it, and blending that
+        // over the frame would put stale particles on the picture.
+        let drew = {
             let Ok(particle) = state.particle_state.lock() else {
                 return PassOutcome::skipped("the particle pass's state lock is poisoned");
             };
-            let Some(system) = particle.system.as_ref() else {
-                return PassOutcome::skipped("the particle pass has no system");
-            };
-            let Ok(system) = system.lock() else {
-                return PassOutcome::skipped("the particle system's lock is poisoned");
-            };
-            system.particle_count()
+            particle.drew_this_frame
         };
-        if live == 0 {
-            return PassOutcome::skipped("no live particles");
+        if !drew {
+            return PassOutcome::skipped("the particle pass drew nothing this frame");
         }
 
         let Some((framebuffer, render_pass)) =
@@ -650,9 +670,9 @@ impl RenderPass for ParticleCompositePass {
         // The source read: the same barrier the mirror pass puts in front of
         // the water's reflection read — the graph's order is not a memory
         // dependency, and a sample descriptor is legal only on an image in
-        // `ShaderReadOnlyOptimal`. The old layout is the particle render
-        // pass's `final_layout` — a fact from the pass's own description, not
-        // the tracker, which cannot see a render pass boundary.
+        // `ShaderReadOnlyOptimal`. The tracker learns every render pass's
+        // `final_layout` after submit, so `auto_layout` lets it supply the
+        // old layout; the named one stays as the fallback.
         if let Some(texture) = state.source_texture.as_ref() {
             commands.push(Command::PipelineBarrier(
                 crate::rhi::sync::barrier::PipelineBarrier {
@@ -666,6 +686,7 @@ impl RenderPass for ParticleCompositePass {
                         dst_access: AccessFlags::SHADER_READ,
                         old_layout: TextureLayout::ColorAttachmentOptimal,
                         new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                        auto_layout: true,
                         ..Default::default()
                     }],
                 },

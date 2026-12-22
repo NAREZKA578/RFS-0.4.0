@@ -111,15 +111,18 @@ fn verify_pattern(data: &[u8], seed: u8) -> Result<(), String> {
     Ok(())
 }
 
+/// The log path: `RFS_BUFFER_STRESS_LOG` when set, otherwise the platform's
+/// temp directory. A hardcoded developer path made the test write into one
+/// machine's directory (and fail or pollute elsewhere).
 fn log_path() -> PathBuf {
-    let preferred = PathBuf::from(r"C:\Users\НАРЕЗКА\AppData\Local\Temp\opencode");
-    if preferred.exists() {
-        preferred.join("buffer_stress_full.log")
-    } else {
-        std::env::temp_dir().join("buffer_stress_full.log")
+    match std::env::var_os("RFS_BUFFER_STRESS_LOG") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::temp_dir().join("buffer_stress_full.log"),
     }
 }
 
+/// Holds GPU buffers alive for ten seconds and writes a multi-megabyte log:
+/// part of the normal suite, not a hidden one.
 #[test]
 fn all_buffers_full_fill_hold_10s_with_full_log() {
     let path = log_path();

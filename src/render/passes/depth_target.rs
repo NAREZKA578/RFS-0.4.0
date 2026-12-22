@@ -116,9 +116,19 @@ impl DepthTarget {
                 Ok(view) => view,
                 Err(e) => {
                     crate::error!("depth", "the depth view could not be created: {e}");
+                    // The texture was created and is ours; dropping the handle
+                    // would leave the image in the backend's teardown list.
+                    device.release_texture(&texture);
                     return None;
                 }
             };
+            // View before image: the view is created from the image.
+            if let Some(old) = state.view.take() {
+                device.release_texture_view(&old);
+            }
+            if let Some(old) = state.texture.take() {
+                device.release_texture(&old);
+            }
             state.texture = Some(texture);
             state.view = Some(view);
             state.width = width;
@@ -169,5 +179,115 @@ impl DepthTarget {
             .lock()
             .map(|state| (state.width, state.height))
             .unwrap_or((0, 0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::rhi::backend::common::BackendResource;
+    use crate::rhi::{GraphicsApi, PhysicalDevice, PhysicalDeviceType, Queue, QueueFlags};
+
+    /// What the backend was asked to release.
+    #[derive(Default)]
+    struct Releases {
+        textures: AtomicUsize,
+        views: AtomicUsize,
+    }
+
+    /// A device with no GPU whose releases are observable.
+    struct CountingBackend {
+        releases: Arc<Releases>,
+    }
+
+    impl BackendResource for CountingBackend {
+        fn as_raw(&self) -> *const () {
+            std::ptr::null()
+        }
+
+        fn backend_type(&self) -> GraphicsApi {
+            GraphicsApi::Vulkan
+        }
+
+        fn release_texture(&self, _texture: &Texture) {
+            self.releases.textures.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn release_texture_view(&self, _view: &TextureView) {
+            self.releases.views.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_device() -> (Arc<Device>, Arc<Releases>) {
+        let releases = Arc::new(Releases::default());
+        let device = Arc::new(Device::from_parts(
+            PhysicalDevice {
+                name: "depth target test".into(),
+                vendor_id: 0,
+                device_id: 0,
+                device_type: PhysicalDeviceType::Cpu,
+                features: Default::default(),
+                limits: Default::default(),
+                memory_properties: Default::default(),
+                queue_families: Vec::new(),
+            },
+            vec![Queue {
+                family_index: 0,
+                index: 0,
+                flags: QueueFlags::GRAPHICS,
+            }],
+            Box::new(CountingBackend {
+                releases: releases.clone(),
+            }),
+        ));
+        (device, releases)
+    }
+
+    /// A resize replaces the shared depth image and view. Replacing the Rust
+    /// handles without releasing them left a pair in the backend teardown list
+    /// per size change, for the whole session.
+    #[test]
+    fn resizing_releases_the_previous_depth_image_and_view() {
+        let (device, releases) = counting_device();
+        let target = DepthTarget::new();
+
+        assert!(target.view(&device, 64, 64).is_some());
+        assert_eq!(target.generation(), 1);
+        assert_eq!(releases.textures.load(Ordering::SeqCst), 0);
+        assert_eq!(releases.views.load(Ordering::SeqCst), 0);
+
+        // Same size: the cached pair is reused, nothing is released.
+        assert!(target.view(&device, 64, 64).is_some());
+        assert_eq!(target.generation(), 1);
+        assert_eq!(releases.textures.load(Ordering::SeqCst), 0);
+        assert_eq!(releases.views.load(Ordering::SeqCst), 0);
+
+        // The written flag is the readers' gate: it starts unset, a writer
+        // sets it, and a recreated image must clear it again.
+        assert!(!target.is_written());
+        target.mark_written();
+        assert!(target.is_written());
+
+        // Resize: the old view and image are released, not merely dropped.
+        assert!(target.view(&device, 128, 64).is_some());
+        assert!(
+            !target.is_written(),
+            "a recreated image has no contents; the gate must close"
+        );
+        assert_eq!(
+            target.generation(),
+            2,
+            "a resize must invalidate framebuffer caches"
+        );
+        assert_eq!(releases.views.load(Ordering::SeqCst), 1);
+        assert_eq!(releases.textures.load(Ordering::SeqCst), 1);
+
+        assert!(target.view(&device, 32, 32).is_some());
+        assert_eq!(target.generation(), 3);
+        assert_eq!(releases.views.load(Ordering::SeqCst), 2);
+        assert_eq!(releases.textures.load(Ordering::SeqCst), 2);
     }
 }

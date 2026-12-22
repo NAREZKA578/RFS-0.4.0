@@ -27,11 +27,22 @@ pub struct BulkheadEdge {
     pub connects_b: EntityId,
     pub is_sealed: bool,
     pub is_destroyed: bool,
+    /// Structural strength: it prices hit points and sealing, NOT how fast
+    /// water crosses an open hole (see `effective_resistance`).
     pub seal_strength: f32,
+    /// Resistance a SEALED bulkhead would present. Water never crosses a
+    /// sealed bulkhead (`is_passable` is checked first), so this is
+    /// bookkeeping for a future "water presses against a closed door" model,
+    /// not a throttle on the flow through an open one.
     pub flow_resistance: f32,
     pub health: f32,
     pub max_health: f32,
 }
+
+/// Resistance of an open hole. Every passable bulkhead is a fully open
+/// doorway, so they all share it regardless of `seal_strength`; the constant
+/// exists so the value has one name instead of a literal in the flow formula.
+pub const OPEN_BULKHEAD_RESISTANCE: f32 = 0.1;
 
 impl CompartmentNode {
     pub fn new(entity_id: EntityId, name: String, max_capacity: f32, pump_capacity: f32) -> Self {
@@ -84,6 +95,12 @@ pub const FLOODED_FILL_RATIO: f32 = 0.9;
 /// See [`FLOODED_FILL_RATIO`] — the "critical, flooding is winning" threshold.
 pub const CRITICAL_FILL_RATIO: f32 = 0.5;
 
+/// Fraction of the hull's total compartment capacity shipped as water that
+/// means the ship is lost. The ship crate's sinking check and the propagation
+/// model's `is_ship_lost` both read it from here, so the two cannot disagree
+/// about when a hull is gone.
+pub const TOTAL_LOSS_FILL_RATIO: f32 = 0.7;
+
 impl BulkheadEdge {
     /// Creates an intact bulkhead in the CLOSED (sealed) state.
     ///
@@ -133,16 +150,30 @@ impl BulkheadEdge {
         !self.is_sealed || self.is_destroyed
     }
 
+    /// Resistance to water crossing this bulkhead.
+    ///
+    /// While the bulkhead is passable the hole is fully open, so every open
+    /// bulkhead has the same resistance: `seal_strength` is structural, not a
+    /// hole size, and making a stronger door throttle flow would be backwards.
+    /// A sealed bulkhead keeps its own `flow_resistance`, but the propagation
+    /// pass never moves water through one (`is_passable` is checked first),
+    /// so that branch only matters to a future model that lets water
+    /// accumulate against a closed door.
     pub fn effective_resistance(&self) -> f32 {
         if self.is_passable() {
-            0.1
+            OPEN_BULKHEAD_RESISTANCE
         } else {
             self.flow_resistance
         }
     }
 }
 
-pub type CompartmentGraph = Graph<CompartmentNode, BulkheadEdge>;
+/// The compartment graph is UNDIRECTED: a bulkhead is one hole between two
+/// spaces, and every reader (water flow, fire, connectivity) walks it from
+/// both ends. A directed graph made `get_connected_compartments` list only
+/// outgoing edges and let `get_bulkhead_between` miss a reverse pair, so a
+/// second synthetic edge could be added in parallel (scan finding).
+pub type CompartmentGraph = Graph<CompartmentNode, BulkheadEdge, petgraph::Undirected>;
 
 pub struct DamageGraph {
     graph: CompartmentGraph,
@@ -159,7 +190,7 @@ impl Default for DamageGraph {
 impl DamageGraph {
     pub fn new() -> Self {
         Self {
-            graph: Graph::new(),
+            graph: Graph::new_undirected(),
             node_map: HashMap::new(),
             edge_map: HashMap::new(),
         }
@@ -213,26 +244,20 @@ impl DamageGraph {
     }
 
     pub fn add_bulkhead(&mut self, edge: BulkheadEdge) -> Option<EdgeIndex> {
-        let idx_a = self.node_map.get(&edge.connects_a)?;
-        let idx_b = self.node_map.get(&edge.connects_b)?;
-        // Duplicate id must not orphan the old edge: remove it first.
+        let idx_a = *self.node_map.get(&edge.connects_a)?;
+        let idx_b = *self.node_map.get(&edge.connects_b)?;
+        // Duplicate id must not orphan the old edge: remove it first. Like a
+        // node removal, `remove_edge` swaps the last edge into the hole, so
+        // every edge_map entry after it can now name another bulkhead unless
+        // the maps are rebuilt (same class as Bug №64).
         if let Some(old) = self.edge_map.remove(&edge.entity_id) {
             self.graph.remove_edge(old);
+            self.rebuild_maps();
         }
 
-        let edge_idx = self.graph.add_edge(*idx_a, *idx_b, edge.clone());
+        let edge_idx = self.graph.add_edge(idx_a, idx_b, edge.clone());
         self.edge_map.insert(edge.entity_id, edge_idx);
         Some(edge_idx)
-    }
-
-    pub fn remove_bulkhead(&mut self, entity_id: EntityId) -> Option<BulkheadEdge> {
-        if let Some(idx) = self.edge_map.remove(&entity_id) {
-            let removed = self.graph.remove_edge(idx);
-            self.rebuild_maps();
-            removed
-        } else {
-            None
-        }
     }
 
     /// Re-derive node_map/edge_map from the surviving weights (Bug №64:
@@ -282,28 +307,69 @@ impl DamageGraph {
                 result.push(self.graph[other].entity_id);
             }
         }
+        // Edge order is registration order (a HashMap upstream); a flow pass
+        // that sums transfers must see the same order in every process.
+        result.sort_unstable_by_key(|id: &EntityId| id.0);
+        // A hole authored on both sides is two parallel edges to the same
+        // neighbour. The flow pass must see the neighbour once, or it moves
+        // water twice per pass (scan finding).
+        result.dedup();
         result
     }
 
     pub fn get_bulkhead_between(&self, a: EntityId, b: EntityId) -> Option<EntityId> {
         if let (Some(idx_a), Some(idx_b)) = (self.node_map.get(&a), self.node_map.get(&b)) {
-            // Any connecting edge is the bulkhead between the two compartments;
-            // only one is ever created per pair, so the first one is the answer.
+            // Parallel records of one hole are possible, so "the first edge"
+            // was insertion-order-dependent. Smallest id is the same answer in
+            // every process and agrees with the canonical orders elsewhere.
             return self
                 .graph
                 .edges_connecting(*idx_a, *idx_b)
-                .next()
-                .map(|edge| edge.weight().entity_id);
+                .map(|edge| edge.weight().entity_id)
+                .min_by_key(|id| id.0);
         }
         None
     }
 
+    /// Seal or open every record of the hole between two compartments.
+    ///
+    /// The ship authors one hole per side, so the graph holds parallel edges
+    /// with different ids. Sealing only the id the command named left the twin
+    /// open - the water model merged them as "any record open wins" and the
+    /// command acked a seal that did nothing (scan finding). Returns whether
+    /// any record was found.
+    pub fn set_bulkhead_seal_between(&mut self, a: EntityId, b: EntityId, sealed: bool) -> bool {
+        let (Some(idx_a), Some(idx_b)) = (self.node_map.get(&a), self.node_map.get(&b)) else {
+            return false;
+        };
+        let edges: Vec<_> = self
+            .graph
+            .edges_connecting(*idx_a, *idx_b)
+            .map(|edge| edge.id())
+            .collect();
+        let mut found = false;
+        for edge in edges {
+            if let Some(weight) = self.graph.edge_weight_mut(edge) {
+                found = true;
+                if sealed && weight.is_destroyed {
+                    // A destroyed hole cannot be sealed; leave it passable.
+                    continue;
+                }
+                weight.is_sealed = sealed;
+            }
+        }
+        found
+    }
+
     pub fn seal_bulkhead(&mut self, bulkhead_id: EntityId) -> bool {
-        if let Some(edge) = self.get_bulkhead_mut(bulkhead_id) {
-            edge.is_sealed = true;
-            true
-        } else {
-            false
+        match self.get_bulkhead_mut(bulkhead_id) {
+            // A destroyed bulkhead is a hole: setting the seal changes nothing
+            // the flow reads, so the command must refuse instead of acking.
+            Some(edge) if !edge.is_destroyed => {
+                edge.is_sealed = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -317,6 +383,14 @@ impl DamageGraph {
     }
 
     pub fn damage_bulkhead(&mut self, bulkhead_id: EntityId, damage: f32) -> bool {
+        // Bug №1034 (in-zone audit): `NaN.max(0.0)` is 0.0, so a NaN hit
+        // reported success while changing nothing, and +inf destroyed the
+        // bulkhead outright. Same discipline as `apply_damage`: unusable
+        // amounts are refused instead of silently reinterpreted.
+        let damage = crate::finite::positive_or_zero(damage);
+        if damage <= 0.0 {
+            return false;
+        }
         if let Some(edge) = self.get_bulkhead_mut(bulkhead_id) {
             edge.health -= damage.max(0.0);
             if edge.health <= 0.0 {
@@ -330,36 +404,10 @@ impl DamageGraph {
         }
     }
 
-    pub fn repair_bulkhead(&mut self, bulkhead_id: EntityId, amount: f32) -> bool {
-        if let Some(edge) = self.get_bulkhead_mut(bulkhead_id) {
-            edge.health = (edge.health + amount.max(0.0)).min(edge.max_health);
-            if edge.health > 0.0 && edge.is_destroyed {
-                // Bug №64: a repaired bulkhead used to stay OPEN forever
-                // (is_destroyed cleared, but is_sealed stayed false and the
-                // resistance was never restored).
-                edge.is_destroyed = false;
-                edge.is_sealed = true;
-                edge.flow_resistance = 1.0 / edge.seal_strength.max(0.1);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
     pub fn breach_compartment(&mut self, compartment_id: EntityId) -> bool {
         if let Some(node) = self.get_compartment_mut(compartment_id) {
             node.is_breached = true;
             node.is_sealed = false;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn seal_compartment(&mut self, compartment_id: EntityId) -> bool {
-        if let Some(node) = self.get_compartment_mut(compartment_id) {
-            node.is_sealed = true;
             true
         } else {
             false
@@ -466,23 +514,26 @@ impl DamageGraph {
     }
 
     pub fn all_compartments(&self) -> Vec<&CompartmentNode> {
-        self.graph.node_weights().collect()
-    }
-
-    pub fn all_bulkheads(&self) -> Vec<&BulkheadEdge> {
-        self.graph.edge_weights().collect()
+        // Ordered by entity id, not by insertion order: callers sum these
+        // (total water, loss checks) and the nodes are registered from a
+        // HashMap, whose order is seeded per process. Same value order as
+        // `iter_nodes`.
+        let mut nodes: Vec<&CompartmentNode> = self.graph.node_weights().collect();
+        nodes.sort_unstable_by_key(|node| node.entity_id.0);
+        nodes
     }
 
     pub fn iter_nodes(&self) -> impl Iterator<Item = (EntityId, &CompartmentNode)> {
-        self.graph
+        // Sorted by id: insertion order is the order the ship's HashMap
+        // happened to register nodes in, and propagation sums must not
+        // depend on the process hash seed.
+        let mut nodes: Vec<(EntityId, &CompartmentNode)> = self
+            .graph
             .node_indices()
             .map(|idx| (self.graph[idx].entity_id, &self.graph[idx]))
-    }
-
-    pub fn iter_edges(&self) -> impl Iterator<Item = (EntityId, &BulkheadEdge)> {
-        self.graph
-            .edge_references()
-            .map(|edge| (edge.weight().entity_id, edge.weight()))
+            .collect();
+        nodes.sort_unstable_by_key(|(id, _)| id.0);
+        nodes.into_iter()
     }
 }
 #[cfg(test)]
@@ -818,5 +869,172 @@ mod tests {
         node.current_level = FLOODED_FILL_RATIO * node.max_capacity + 0.01;
         assert!(node.is_flooded(), "past the named ratio it is flooded");
         assert!(node.is_critical());
+    }
+
+    /// A bulkhead is one hole between two spaces: connectivity and lookup
+    /// must answer from both ends. The graph used to be directed, so
+    /// `get_connected_compartments(b)` missed `a` and `get_bulkhead_between`
+    /// missed the reverse pair (scan finding).
+    #[test]
+    fn a_bulkhead_connects_and_resolves_from_both_ends() {
+        let mut g = DamageGraph::new();
+        g.add_compartment(compartment(1));
+        g.add_compartment(compartment(2));
+        let edge = BulkheadEdge::open(EntityId::new(10), EntityId::new(1), EntityId::new(2), 100.0);
+        g.add_bulkhead(edge);
+
+        assert_eq!(
+            g.get_connected_compartments(EntityId::new(1)).as_slice(),
+            &[EntityId::new(2)]
+        );
+        assert_eq!(
+            g.get_connected_compartments(EntityId::new(2)).as_slice(),
+            &[EntityId::new(1)],
+            "the second end saw no connection"
+        );
+        assert_eq!(
+            g.get_bulkhead_between(EntityId::new(2), EntityId::new(1)),
+            Some(EntityId::new(10)),
+            "the reverse pair missed the bulkhead"
+        );
+    }
+
+    /// Scan finding: a hole authored on both sides is two parallel edges. The
+    /// neighbour was listed twice (water moved twice per pass),
+    /// `get_bulkhead_between` answered by insertion order, and sealing one
+    /// record left the twin open.
+    #[test]
+    fn a_hole_authored_twice_is_one_neighbour_and_its_records_seal_together() {
+        let mut g = DamageGraph::new();
+        let a = EntityId::new(10);
+        let b = EntityId::new(11);
+        g.add_compartment(compartment(10));
+        g.add_compartment(compartment(11));
+        g.add_bulkhead(BulkheadEdge::open(EntityId::new(7), a, b, 100.0));
+        g.add_bulkhead(BulkheadEdge::open(EntityId::new(5), a, b, 100.0));
+
+        assert_eq!(
+            g.get_connected_compartments(a).as_slice(),
+            &[b],
+            "the twin edge listed the neighbour twice"
+        );
+        assert_eq!(
+            g.get_bulkhead_between(a, b),
+            Some(EntityId::new(5)),
+            "the answer depended on insertion order"
+        );
+
+        assert!(g.set_bulkhead_seal_between(a, b, true));
+        for id in [EntityId::new(5), EntityId::new(7)] {
+            assert!(
+                g.get_bulkhead(id).expect("the record exists").is_sealed,
+                "record {id:?} stayed open"
+            );
+        }
+    }
+
+    /// Re-adding a bulkhead id removed the old edge, and petgraph's
+    /// `remove_edge` swaps the last edge into the hole: without rebuilding the
+    /// map, the other ids point at another bulkhead or at nothing (the edge
+    /// twin of Bug №64).
+    #[test]
+    fn re_adding_a_bulkhead_keeps_the_other_edge_ids_pointing_at_their_own_edges() {
+        let mut g = DamageGraph::new();
+        for id in 1..=4 {
+            g.add_compartment(compartment(id));
+        }
+        g.add_bulkhead(BulkheadEdge::open(
+            EntityId::new(11),
+            EntityId::new(1),
+            EntityId::new(2),
+            100.0,
+        ));
+        g.add_bulkhead(BulkheadEdge::open(
+            EntityId::new(12),
+            EntityId::new(2),
+            EntityId::new(3),
+            100.0,
+        ));
+        g.add_bulkhead(BulkheadEdge::open(
+            EntityId::new(13),
+            EntityId::new(3),
+            EntityId::new(4),
+            100.0,
+        ));
+
+        // Replace the middle edge with the same id.
+        g.add_bulkhead(BulkheadEdge::open(
+            EntityId::new(12),
+            EntityId::new(1),
+            EntityId::new(4),
+            50.0,
+        ));
+
+        assert_eq!(
+            g.get_bulkhead(EntityId::new(11)).unwrap().connects_a,
+            EntityId::new(1)
+        );
+        let replaced = g.get_bulkhead(EntityId::new(12)).unwrap();
+        assert_eq!(replaced.connects_a, EntityId::new(1));
+        assert_eq!(replaced.connects_b, EntityId::new(4));
+        assert_eq!(
+            g.get_bulkhead(EntityId::new(13)).unwrap().connects_a,
+            EntityId::new(3)
+        );
+        assert_eq!(g.bulkhead_count(), 3);
+    }
+
+    /// The propagation pass sums in iteration order; nodes are registered from
+    /// a HashMap, whose order is seeded per process. The exposed orders must be
+    /// canonical (by id) for a replay to be reproducible.
+    #[test]
+    fn iteration_order_is_canonical_not_registration_order() {
+        let mut forward = DamageGraph::new();
+        let mut backward = DamageGraph::new();
+        for id in [3, 1, 2] {
+            forward.add_compartment(compartment(id));
+        }
+        for id in [1, 2, 3] {
+            backward.add_compartment(compartment(id));
+        }
+        let ids = |g: &DamageGraph| -> Vec<u64> { g.iter_nodes().map(|(id, _)| id.0).collect() };
+        assert_eq!(ids(&forward), vec![1, 2, 3]);
+        assert_eq!(ids(&forward), ids(&backward));
+        let all = |g: &DamageGraph| -> Vec<u64> {
+            g.all_compartments().iter().map(|n| n.entity_id.0).collect()
+        };
+        assert_eq!(all(&forward), all(&backward));
+    }
+
+    /// Bug №1034 (in-zone audit): `NaN.max(0.0)` is 0.0, so a NaN hit used to
+    /// report success while changing nothing, and +inf destroyed the bulkhead
+    /// outright. Both must be refused like `apply_damage` refuses them.
+    #[test]
+    fn unusable_bulkhead_damage_is_refused() {
+        let mut g = DamageGraph::new();
+        g.add_compartment(compartment(1));
+        g.add_compartment(compartment(2));
+        g.add_bulkhead(BulkheadEdge::open(
+            EntityId::new(10),
+            EntityId::new(1),
+            EntityId::new(2),
+            100.0,
+        ));
+        let health_before = g.get_bulkhead(EntityId::new(10)).unwrap().health;
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 0.0] {
+            assert!(
+                !g.damage_bulkhead(EntityId::new(10), bad),
+                "{bad} reported a hit"
+            );
+        }
+
+        let edge = g.get_bulkhead(EntityId::new(10)).unwrap();
+        assert_eq!(edge.health, health_before, "unusable damage changed health");
+        assert!(!edge.is_destroyed, "unusable damage destroyed the bulkhead");
+        assert!(
+            !g.damage_bulkhead(EntityId::new(99), 1.0),
+            "an unknown bulkhead reported a hit"
+        );
     }
 }

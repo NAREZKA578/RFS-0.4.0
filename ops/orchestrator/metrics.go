@@ -99,4 +99,3 @@ func readDarwinProcessMetrics(pid int) (float64, float64) {
 	_ = pid
 	return 0, 0
 }
-

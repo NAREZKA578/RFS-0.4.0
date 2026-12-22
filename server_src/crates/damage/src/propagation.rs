@@ -1,3 +1,21 @@
+//! Flooding/fire model over a [`DamageGraph`].
+//!
+//! # Authority boundary (Bug №1034)
+//!
+//! This module is a self-contained simulation over a [`DamageGraph`]:
+//! equalisation between compartments, pumps, fire spread, and edge-triggered
+//! Flooded/Critical events. Since the 2026-12-19 unification it is what the
+//! live ship tick runs: `rfs_ship::flooding::advance` rebuilds the graph from
+//! `ShipState::compartment_states`, steps a [`FloodingSimulator`], and writes
+//! the result back. The old per-compartment helpers (`Compartment::update`)
+//! survive only as a compatibility API for `Tool/harness`.
+//!
+//! What is shared: the flooded/critical/total-loss thresholds come from
+//! [`crate::graph`] constants, and unusable input guards come from
+//! [`crate::finite`]. The flow coefficients and the pump model are this
+//! module's numbers; the ship crate configures and consumes them instead of
+//! keeping a second copy.
+
 use crate::graph::{CompartmentNode, DamageGraph};
 use rfs_core::entity::EntityId;
 use serde::{Deserialize, Serialize};
@@ -72,6 +90,23 @@ pub enum PropagationEventType {
 
 impl PropagationSystem {
     pub fn new(config: PropagationConfig) -> Self {
+        // Bug №1034 (in-zone audit): a non-finite rate did not stay NaN for
+        // long. It reached `flow.min(source).min(room)`, and `f32::min`
+        // returns the OTHER operand for NaN, so the downstream
+        // `actual_flow.is_finite()` guard saw a large finite number and moved
+        // a compartment's worth of water in one call. Sanitize at the same
+        // boundary the rest of the crate uses.
+        let config = PropagationConfig {
+            water_flow_rate: crate::finite::positive_or_zero(config.water_flow_rate),
+            water_equalization_rate: crate::finite::positive_or_zero(
+                config.water_equalization_rate,
+            ),
+            fire_spread_rate: crate::finite::positive_or_zero(config.fire_spread_rate),
+            fire_spread_threshold: crate::finite::unit_or_zero(config.fire_spread_threshold),
+            smoke_spread_rate: crate::finite::positive_or_zero(config.smoke_spread_rate),
+            gas_spread_rate: crate::finite::positive_or_zero(config.gas_spread_rate),
+            max_iterations_per_tick: config.max_iterations_per_tick,
+        };
         Self {
             config,
             event_queue: VecDeque::new(),
@@ -81,6 +116,13 @@ impl PropagationSystem {
     }
 
     pub fn update(&mut self, graph: &mut DamageGraph, dt: f32) -> Vec<PropagationEvent> {
+        // Bug №1034 (in-zone audit): `dt` reached the flow arithmetic raw. A
+        // NaN step did not merely zero the flow: `NaN.min(x)` returns `x`, so
+        // the `actual_flow.is_finite()` guard downstream saw a large FINITE
+        // number and moved water. Non-finite and negative steps count as no
+        // time passing; the state detectors below still run, since a
+        // Flooded/Critical edge does not need time to pass.
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         let mut events = Vec::new();
 
         self.propagate_water(graph, dt, &mut events);
@@ -274,6 +316,12 @@ impl PropagationSystem {
                         if target.fire_intensity >= self.config.fire_spread_threshold {
                             continue;
                         }
+                        if target.is_flooded() {
+                            // Water wins: the ship's ignite path refuses a
+                            // flooded compartment, so the propagation model
+                            // must not light one behind its back.
+                            continue;
+                        }
 
                         // Bug №64: growth was gated by fastrand — replays and
                         // the authoritative tick became nondeterministic. A
@@ -372,12 +420,16 @@ impl PropagationSystem {
         }
         if let Some(node) = graph.get_compartment_mut(compartment_id) {
             if !node.is_flooded() {
-                node.fire_intensity = intensity.clamp(0.0, 1.0);
+                // Report what was stored, not the raw request: a finite
+                // out-of-range intensity is clamped, and the event amount
+                // must not claim more fire than the node carries.
+                let stored = intensity.clamp(0.0, 1.0);
+                node.fire_intensity = stored;
                 self.event_queue.push_back(PropagationEvent {
                     event_type: PropagationEventType::FireIgnited,
                     source: compartment_id,
                     target: None,
-                    amount: intensity,
+                    amount: stored,
                     substance: SubstanceType::Fire,
                 });
                 return true;
@@ -469,14 +521,6 @@ impl PropagationSystem {
             false
         }
     }
-
-    pub fn get_pending_events(&self) -> &VecDeque<PropagationEvent> {
-        &self.event_queue
-    }
-
-    pub fn clear_events(&mut self) {
-        self.event_queue.clear();
-    }
 }
 
 pub struct FloodingSimulator {
@@ -536,49 +580,12 @@ impl FloodingSimulator {
         &self.graph
     }
 
-    pub fn graph_mut(&mut self) -> &mut DamageGraph {
-        &mut self.graph
-    }
-
-    pub fn get_compartment_state(&self, compartment_id: EntityId) -> Option<CompartmentState> {
-        self.graph
-            .get_compartment(compartment_id)
-            .map(|c| CompartmentState {
-                entity_id: c.entity_id,
-                name: c.name.clone(),
-                water_level: c.current_level,
-                max_water_level: c.max_capacity,
-                fill_ratio: c.fill_ratio(),
-                is_sealed: c.is_sealed,
-                is_breached: c.is_breached,
-                fire_intensity: c.fire_intensity,
-                pump_active: c.pump_active,
-                pump_capacity: c.pump_capacity,
-            })
-    }
-
     pub fn total_water_volume(&self) -> f32 {
         self.graph
             .all_compartments()
             .iter()
             .map(|c| c.current_level)
             .sum()
-    }
-
-    pub fn flooded_compartment_count(&self) -> usize {
-        self.graph
-            .all_compartments()
-            .iter()
-            .filter(|c| c.is_flooded())
-            .count()
-    }
-
-    pub fn critical_compartment_count(&self) -> usize {
-        self.graph
-            .all_compartments()
-            .iter()
-            .filter(|c| c.is_critical())
-            .count()
     }
 
     pub fn is_ship_lost(&self) -> bool {
@@ -600,20 +607,259 @@ impl FloodingSimulator {
         if total_capacity <= 0.0 {
             return false;
         }
-        total_water / total_capacity > 0.7
+        total_water / total_capacity > crate::graph::TOTAL_LOSS_FILL_RATIO
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompartmentState {
-    pub entity_id: EntityId,
-    pub name: String,
-    pub water_level: f32,
-    pub max_water_level: f32,
-    pub fill_ratio: f32,
-    pub is_sealed: bool,
-    pub is_breached: bool,
-    pub fire_intensity: f32,
-    pub pump_active: bool,
-    pub pump_capacity: f32,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{BulkheadEdge, CompartmentNode};
+
+    fn graph_with_two_compartments() -> DamageGraph {
+        let mut graph = DamageGraph::new();
+        graph.add_compartment(CompartmentNode::new(
+            EntityId::new(1),
+            "a".into(),
+            100.0,
+            0.0,
+        ));
+        graph.add_compartment(CompartmentNode::new(
+            EntityId::new(2),
+            "b".into(),
+            100.0,
+            0.0,
+        ));
+        graph.add_bulkhead(BulkheadEdge::open(
+            EntityId::new(10),
+            EntityId::new(1),
+            EntityId::new(2),
+            100.0,
+        ));
+        graph
+    }
+
+    /// Water moves from the fuller compartment to the emptier one and nothing
+    /// is created or destroyed in the move.
+    #[test]
+    fn water_equalizes_between_connected_compartments_and_is_conserved() {
+        let mut graph = graph_with_two_compartments();
+        graph.add_water(EntityId::new(1), 60.0);
+        let before: f32 = graph
+            .all_compartments()
+            .iter()
+            .map(|c| c.current_level)
+            .sum();
+
+        let mut propagation = PropagationSystem::new(PropagationConfig::default());
+        propagation.update(&mut graph, 0.5);
+
+        let a = graph
+            .get_compartment(EntityId::new(1))
+            .unwrap()
+            .current_level;
+        let b = graph
+            .get_compartment(EntityId::new(2))
+            .unwrap()
+            .current_level;
+        assert!(b > 0.0, "no water crossed the open bulkhead");
+        assert!(a < 60.0);
+        assert!(
+            (a + b - before).abs() < 1e-3,
+            "water was created or destroyed: {before} -> {}",
+            a + b
+        );
+    }
+
+    /// A sealed bulkhead is a wall: no water crosses it.
+    #[test]
+    fn a_sealed_bulkhead_stops_the_flow() {
+        let mut graph = graph_with_two_compartments();
+        graph.seal_bulkhead(EntityId::new(10));
+        graph.add_water(EntityId::new(1), 60.0);
+
+        let mut propagation = PropagationSystem::new(PropagationConfig::default());
+        propagation.update(&mut graph, 0.5);
+
+        assert_eq!(
+            graph
+                .get_compartment(EntityId::new(2))
+                .unwrap()
+                .current_level,
+            0.0,
+            "water crossed a sealed bulkhead"
+        );
+    }
+
+    /// Flooded/Critical are edge-triggered: a compartment that stays flooded
+    /// must not re-announce itself every tick.
+    #[test]
+    fn a_flooded_event_fires_on_the_edge_not_every_tick() {
+        let mut graph = DamageGraph::new();
+        graph.add_compartment(CompartmentNode::new(
+            EntityId::new(1),
+            "hold".into(),
+            10.0,
+            0.0,
+        ));
+        graph.add_water(EntityId::new(1), 9.5);
+
+        let mut propagation = PropagationSystem::new(PropagationConfig::default());
+        let first = propagation.update(&mut graph, 0.1);
+        let second = propagation.update(&mut graph, 0.1);
+
+        assert_eq!(
+            first
+                .iter()
+                .filter(|e| e.event_type == PropagationEventType::CompartmentFlooded)
+                .count(),
+            1,
+            "the flooding edge did not fire exactly once"
+        );
+        assert_eq!(
+            second
+                .iter()
+                .filter(|e| e.event_type == PropagationEventType::CompartmentFlooded)
+                .count(),
+            0,
+            "the flooding edge re-fired on a steady state"
+        );
+    }
+
+    /// Scan finding: fire spread lit a compartment that was already flooded,
+    /// while the ship's ignite path refuses one. Water wins in both models.
+    #[test]
+    fn fire_does_not_spread_into_a_flooded_compartment() {
+        let mut graph = graph_with_two_compartments();
+        if let Some(source) = graph.get_compartment_mut(EntityId::new(1)) {
+            source.fire_intensity = 1.0;
+        }
+        graph.add_water(EntityId::new(2), 95.0); // over the flooded ratio
+
+        // The fire phase alone: the water phase would drain the target below
+        // the flooded ratio before the rule under test runs.
+        let mut events = Vec::new();
+        let propagation = PropagationSystem::new(PropagationConfig::default());
+        propagation.propagate_fire(&mut graph, 0.5, &mut events);
+
+        assert_eq!(
+            graph
+                .get_compartment(EntityId::new(2))
+                .unwrap()
+                .fire_intensity,
+            0.0,
+            "fire spread into a flooded compartment"
+        );
+        assert!(
+            graph
+                .get_compartment(EntityId::new(1))
+                .unwrap()
+                .fire_intensity
+                > 0.0,
+            "the source fire must keep burning"
+        );
+    }
+
+    /// Bug №1034 (in-zone audit): `NaN.min(x)` is `x`, so a NaN step slipped
+    /// past the downstream `is_finite` check as a large finite flow and moved
+    /// a whole compartment's worth of water. No time passes for a non-finite
+    /// or negative step.
+    #[test]
+    fn a_non_finite_time_step_moves_no_water() {
+        let mut graph = graph_with_two_compartments();
+        graph.add_water(EntityId::new(1), 80.0);
+        let before_a = graph
+            .get_compartment(EntityId::new(1))
+            .unwrap()
+            .current_level;
+        let before_b = graph
+            .get_compartment(EntityId::new(2))
+            .unwrap()
+            .current_level;
+
+        let mut propagation = PropagationSystem::new(PropagationConfig::default());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let events = propagation.update(&mut graph, bad);
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e.event_type != PropagationEventType::WaterFlow),
+                "{bad} produced a water flow event"
+            );
+            assert_eq!(
+                graph
+                    .get_compartment(EntityId::new(1))
+                    .unwrap()
+                    .current_level,
+                before_a,
+                "{bad} changed the source level"
+            );
+            assert_eq!(
+                graph
+                    .get_compartment(EntityId::new(2))
+                    .unwrap()
+                    .current_level,
+                before_b,
+                "{bad} changed the target level"
+            );
+        }
+    }
+
+    /// Bug №1034 (in-zone audit): a NaN rate became a NaN flow, and
+    /// `NaN.min(room)` handed back `room` — finite, so the downstream guard
+    /// passed it. The config is sanitized once at construction.
+    #[test]
+    fn a_non_finite_configuration_cannot_move_water() {
+        let mut graph = graph_with_two_compartments();
+        graph.add_water(EntityId::new(1), 80.0);
+
+        let config = PropagationConfig {
+            water_equalization_rate: f32::NAN,
+            ..PropagationConfig::default()
+        };
+        let mut propagation = PropagationSystem::new(config);
+        let events = propagation.update(&mut graph, 1.0);
+
+        assert!(
+            events
+                .iter()
+                .all(|e| e.event_type != PropagationEventType::WaterFlow),
+            "a NaN rate produced a water flow event"
+        );
+        assert_eq!(
+            graph
+                .get_compartment(EntityId::new(2))
+                .unwrap()
+                .current_level,
+            0.0,
+            "a NaN rate moved water"
+        );
+    }
+
+    /// The queued FireIgnited event reports the stored (clamped) intensity,
+    /// not the raw request.
+    #[test]
+    fn an_ignite_event_reports_the_intensity_that_was_stored() {
+        let mut graph = graph_with_two_compartments();
+        let mut propagation = PropagationSystem::new(PropagationConfig::default());
+
+        assert!(propagation.ignite_fire(&mut graph, EntityId::new(1), 7.0));
+        let events = propagation.update(&mut graph, 0.1);
+        let ignited: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == PropagationEventType::FireIgnited)
+            .collect();
+        assert_eq!(ignited.len(), 1, "the queued ignite event was lost");
+        assert_eq!(
+            ignited[0].amount, 1.0,
+            "the event claimed more fire than the node stores"
+        );
+        assert_eq!(
+            graph
+                .get_compartment(EntityId::new(1))
+                .unwrap()
+                .fire_intensity,
+            1.0
+        );
+    }
 }

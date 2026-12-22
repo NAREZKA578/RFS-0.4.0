@@ -42,11 +42,22 @@ pub enum VoteOutcome {
     Passed,
     /// A vote against another player is running.
     OtherVoteRunning { target: EntityId },
+    /// The voter opened a vote too recently; `ticks_left` is the wait.
+    Cooldown { ticks_left: u64 },
 }
+
+/// Ticks a player must wait after OPENING a vote before opening another.
+/// Measured on the simulation clock (`resolve`), so a skipped cadence
+/// deadline cannot shorten it. Joining someone else's vote is not limited.
+pub const VOTE_COOLDOWN_TICKS: u64 = 300;
 
 pub struct VoteKickState {
     config: VoteKickConfig,
     active: Option<ActiveVote>,
+    /// Simulation ticks seen by `resolve`; the cooldown's clock.
+    clock: u64,
+    /// When each player last opened a vote.
+    last_initiated: HashMap<EntityId, u64>,
 }
 
 impl VoteKickState {
@@ -54,6 +65,8 @@ impl VoteKickState {
         Self {
             config,
             active: None,
+            clock: 0,
+            last_initiated: HashMap::new(),
         }
     }
 
@@ -80,6 +93,19 @@ impl VoteKickState {
     pub fn cast(&mut self, voter: EntityId, target: EntityId, online: usize) -> VoteOutcome {
         let need = self.votes_needed(online);
 
+        // Only OPENING is rate-limited: joining a vote that already runs is
+        // the point of a vote, but one client must not keep the machine busy.
+        if self.active.is_none() {
+            if let Some(last) = self.last_initiated.get(&voter).copied() {
+                let elapsed = self.clock.saturating_sub(last);
+                if elapsed < VOTE_COOLDOWN_TICKS {
+                    return VoteOutcome::Cooldown {
+                        ticks_left: VOTE_COOLDOWN_TICKS - elapsed,
+                    };
+                }
+            }
+        }
+
         if let Some(active) = &mut self.active {
             if active.target != target {
                 return VoteOutcome::OtherVoteRunning {
@@ -95,6 +121,7 @@ impl VoteKickState {
         } else {
             let mut votes = HashSet::new();
             votes.insert(voter);
+            self.last_initiated.insert(voter, self.clock);
             self.active = Some(ActiveVote {
                 target,
                 votes,
@@ -122,6 +149,11 @@ impl VoteKickState {
     /// it, because an expired vote must not look like a vote that is still
     /// open.
     pub fn resolve(&mut self) -> Option<EntityId> {
+        self.clock = self.clock.saturating_add(1);
+        // Drop cooldown entries the clock has already freed: the map is
+        // keyed by player and would otherwise outlive every session.
+        self.last_initiated
+            .retain(|_, at| self.clock.saturating_sub(*at) < VOTE_COOLDOWN_TICKS);
         let Some(active) = &mut self.active else {
             return None;
         };
@@ -211,6 +243,12 @@ pub fn handle_vote_kick(
                     "a vote against player {:?} is already running",
                     running.0
                 )),
+            );
+        }
+        VoteOutcome::Cooldown { ticks_left } => {
+            acknowledge(
+                false,
+                Some(format!("vote-kick cooldown: {ticks_left} tick(s) left")),
             );
         }
         VoteOutcome::Passed => {
@@ -361,6 +399,52 @@ mod vote_kick_tests {
             state.cast(p(1), p(5), 10),
             VoteOutcome::OtherVoteRunning { target },
             "nine ticks after the ballot the re-armed vote must still be running"
+        );
+    }
+
+    /// One client must not be able to reopen a vote the moment the last one
+    /// expires; a different client is not blocked by someone else's wait.
+    #[test]
+    fn opening_is_rate_limited_per_player() {
+        let mut state = VoteKickState::new(config());
+        let target = p(2);
+
+        assert!(matches!(
+            state.cast(p(1), target, 3),
+            VoteOutcome::Opened { .. }
+        ));
+        // Expire the 10-tick window.
+        for _ in 0..config().window_ticks {
+            state.resolve();
+        }
+        match state.cast(p(1), target, 3) {
+            VoteOutcome::Cooldown { ticks_left } => assert_eq!(
+                ticks_left,
+                VOTE_COOLDOWN_TICKS - config().window_ticks,
+                "the cooldown runs on the simulation clock"
+            ),
+            other => panic!("expected the opener's cooldown, got {other:?}"),
+        }
+        // Someone who never opened a vote is not blocked by that wait.
+        assert!(matches!(
+            state.cast(p(3), target, 3),
+            VoteOutcome::Opened { .. }
+        ));
+    }
+
+    /// The glue refuses every ballot while `enabled()` is false, so a reload
+    /// that disables the feature must be visible on the machine itself.
+    #[test]
+    fn apply_config_carries_the_master_switch_the_glue_reads() {
+        let mut state = VoteKickState::new(config());
+        assert!(state.enabled());
+        state.apply_config(VoteKickConfig {
+            enabled: false,
+            ..config()
+        });
+        assert!(
+            !state.enabled(),
+            "a reloaded disabled flag must reach the check every ballot makes"
         );
     }
 

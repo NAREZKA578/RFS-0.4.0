@@ -34,6 +34,13 @@ pub struct Renderer {
     last_frame_time: Instant,
     /// Is running
     running: bool,
+    /// A frame whose swapchain image was already acquired by
+    /// [`begin_frame`](Self::begin_frame), still to be recorded and presented
+    /// by [`render_frame`](Self::render_frame).
+    frame_begun: bool,
+    /// The swapchain image index acquired for that frame, carried from the
+    /// first half to the present in the second.
+    frame_image_index: u32,
     /// What the last frame cost and drew.
     ///
     /// Kept on the renderer rather than in the graph because it is a fact about
@@ -233,6 +240,8 @@ impl Renderer {
             config: renderer_config,
             last_frame_time: Instant::now(),
             running: true,
+            frame_begun: false,
+            frame_image_index: 0,
             stats: super::RenderStats::new(),
             last_execution_summary: String::new(),
             last_execution_health: (Vec::new(), Vec::new(), Vec::new()),
@@ -271,6 +280,12 @@ impl Renderer {
         // Taken by value, not borrowed: the handover needs `&mut` to mark the old
         // chain as handed over, and `self` is borrowed immutably below.
         let mut old = self.presentation.take();
+        let had_old = old.is_some();
+        // Bug №1066: a re-attach replaces a live chain, and the typed views
+        // over its images keep the back buffers referenced (D3D12: one COM
+        // reference per view), which DXGI refuses to resize. Retire them
+        // before the handover; the refresh below publishes new ones.
+        self.release_presentation_views();
         let swapchain = match old.as_mut() {
             Some(existing) => {
                 self.device
@@ -279,6 +294,14 @@ impl Renderer {
             None => self.device.create_swapchain(&surface, request, None)?,
         };
         self.presentation = Some(Presentation { surface, swapchain });
+        // A replaced chain has new images and views: the generation is what
+        // every cached framebuffer keys on, so it must move even when the
+        // extent is unchanged, and the graph must be told the new extent.
+        if had_old {
+            self.advance_swapchain_generation();
+        }
+        self.render_graph
+            .resize(width.max(1), height.max(1), Some(&self.device));
         // `old` drops here. Its swapchain handle was consumed by Vulkan during
         // the handover, so `Drop` leaves it alone; its surface goes with it.
         //
@@ -301,6 +324,103 @@ impl Renderer {
     /// Whether this renderer has a real surface to present to.
     pub fn has_presentation(&self) -> bool {
         self.presentation.is_some()
+    }
+
+    /// Draw and present one loading frame, before the graph exists.
+    ///
+    /// The window exists from the start, but nothing reaches it until the
+    /// event loop runs; on a multi-second start that is a blank window that
+    /// looks exactly like a hang. This clears the acquired image to a colour
+    /// that brightens with `progress` and presents it, so startup shows
+    /// movement while the real work happens. The caller puts the phase name
+    /// in the window title.
+    ///
+    /// Deliberately minimal: no graph, no UI, no depth. It must work with the
+    /// least possible state, because it runs exactly while that state is
+    /// being built.
+    pub fn present_loading(&mut self, progress: f32) -> RhiResult<()> {
+        let Some(presentation) = self.presentation.as_mut() else {
+            return Ok(());
+        };
+        let Some(format) = presentation.swapchain.rhi_format() else {
+            return Ok(());
+        };
+        let extent = presentation.swapchain.extent();
+        let (width, height) = (extent.width.max(1), extent.height.max(1));
+        // The blocking acquire is the documented offscreen form and is fine
+        // here: a splash frame owns the whole thread and presents at once.
+        let acquired = presentation
+            .swapchain
+            .acquire(u64::MAX, crate::rhi::ash::vk::Semaphore::null())?;
+        let Some(image) = presentation
+            .swapchain
+            .images()
+            .get(acquired.image_index as usize)
+            .copied()
+        else {
+            return Ok(());
+        };
+        let render_pass = self.device.presentation_render_pass(format)?;
+        let (_texture, view) = crate::rhi::Texture::adopt_backend_image(
+            width,
+            height,
+            format,
+            crate::rhi::TextureDimensions::D2,
+            image,
+            acquired.image_view,
+        );
+        let framebuffer = self
+            .device
+            .create_gpu_framebuffer(&crate::rhi::FramebufferDesc {
+                render_pass: render_pass.clone(),
+                attachments: vec![crate::rhi::FramebufferAttachment {
+                    texture_view: view,
+                    layer: 0,
+                    mip_level: 0,
+                }],
+                width,
+                height,
+                layers: 1,
+            })?;
+
+        let level = progress.clamp(0.0, 1.0);
+        // A dark blue that warms towards the project's accent as the work
+        // completes: one clear per frame, readable progress without a UI.
+        let clear = crate::rhi::ClearValue::color(
+            0.02 + 0.14 * level,
+            0.04 + 0.22 * level,
+            0.07 + 0.12 * level,
+            1.0,
+        );
+        // The command owns clones; the originals stay here so the native
+        // objects can be released once the GPU is done with them.
+        let commands = [
+            crate::rhi::Command::BeginRenderPass(
+                crate::rhi::command::pass::render::RenderPassBeginInfo {
+                    render_pass: render_pass.clone(),
+                    framebuffer: framebuffer.clone(),
+                    render_area: crate::rhi::Rect2D {
+                        offset: crate::rhi::Offset2D { x: 0, y: 0 },
+                        extent: crate::rhi::Extent2D { width, height },
+                    },
+                    clear_values: vec![clear],
+                },
+            ),
+            crate::rhi::Command::EndRenderPass,
+        ];
+        self.device.submit_recorded(&commands)?;
+        // The splash has no semaphore choreography; finishing the work before
+        // presenting is the whole synchronisation it needs.
+        self.device.wait_idle()?;
+        // Both objects were created for this one frame and nothing else owns
+        // them: the framebuffer and the pass are native handles, and dropping
+        // the Rust wrappers does not destroy them. Releasing them after the
+        // GPU is idle keeps each splash frame from leaking a pair.
+        self.device.release_framebuffer(&framebuffer);
+        self.device.release_render_pass(&render_pass);
+        presentation
+            .swapchain
+            .present(acquired.image_index, crate::rhi::ash::vk::Semaphore::null())
     }
 
     /// The format the presentation surface actually settled on.
@@ -379,11 +499,95 @@ impl Renderer {
             .initialize(&self.device, &self.context, scene);
     }
 
-    /// Render a frame
-    pub fn render_frame(&mut self, scene: &mut Scene) {
+    /// Begin a frame up to the point where its swapchain image is acquired.
+    ///
+    /// Split from [`render_frame`](Self::render_frame) because the CPU writes
+    /// per-frame data into host-visible buffers (model matrices, uniforms,
+    /// particles) before the graph records, and those writes must not land
+    /// while an earlier submission is still reading the same memory. `acquire`
+    /// is where the RHI waits for the frame slot's fence (Баг №282), so a
+    /// caller that uploads calls this first and `render_frame` after.
+    ///
+    /// Returns false when the frame cannot start (acquire failed, or the chain
+    /// was rebuilt); the caller then skips this frame. `render_frame` alone
+    /// still works: it begins the frame itself.
+    pub fn begin_frame(&mut self, scene: &mut Scene) -> bool {
         if !self.running {
+            return false;
+        }
+        if self.frame_begun {
+            return true;
+        }
+        // Wait for every in-flight submission, not only the slot the acquire
+        // will reuse.
+        //
+        // The uploads that follow this call write host-visible buffers shared
+        // by every frame (uniforms, matrices, particles). With
+        // FRAMES_IN_FLIGHT = 2 the previous frame sits in the other slot and
+        // may still be reading them; the acquire's fence wait only covers this
+        // slot. The RHI exposes no per-slot fence wait to the render layer, so
+        // `wait_idle` is the only backend-neutral guarantee. It costs the
+        // second frame in flight until those buffers become per-frame rings;
+        // landing a write in memory a pending submission is reading is the
+        // worse trade.
+        if let Err(e) = self.device.wait_idle() {
+            crate::error!("renderer", "waiting for in-flight frames failed: {e}");
+            return false;
+        }
+        if !self.begin_frame_inner(scene) {
+            return false;
+        }
+        self.frame_begun = true;
+        true
+    }
+
+    /// Drop a frame started by [`begin_frame`](Self::begin_frame) without
+    /// recording it.
+    ///
+    /// The acquire already signalled the slot's semaphore **and took an
+    /// image**. Draining the semaphore alone makes the next acquire legal but
+    /// leaks the image: Vulkan returns an acquired image only through
+    /// `vkQueuePresentKHR` (or swapchain destruction), so after enough
+    /// cancellations `acquire(u64::MAX)` has nothing left to hand out and
+    /// hangs. The image is therefore presented back with null semaphores —
+    /// nothing rendered, so there is nothing to wait on. The D3D backends
+    /// ignore the semaphore and present their backbuffer; their cancel is
+    /// otherwise a no-op.
+    ///
+    /// A cancelled frame is not a rendered one: the stats and context counters
+    /// advanced by `begin_frame` are restored.
+    pub fn cancel_frame(&mut self) {
+        if !self.frame_begun {
             return;
         }
+        self.frame_begun = false;
+        // Drain the acquire semaphore first: a binary semaphore is consumed
+        // by a submission wait, and the image cannot be presented while its
+        // acquire signal is still pending.
+        self.device.cancel_presentation_frame();
+        if let Some(presentation) = self.presentation.as_ref() {
+            let null = crate::rhi::ash::vk::Semaphore::null();
+            if let Err(e) = presentation.swapchain.present(self.frame_image_index, null) {
+                // An out-of-date chain is rebuilt by the next acquire, and
+                // the image dies with the old chain. Anything else is real.
+                if !matches!(e, RhiError::SwapchainOutOfDate) {
+                    crate::error!(
+                        "renderer",
+                        "returning the cancelled frame's image failed: {e}"
+                    );
+                }
+            }
+        }
+        self.stats.abort_frame();
+        self.context.abort_frame();
+    }
+
+    /// The first half of a frame: clock, scene update, acquire, present arm.
+    ///
+    /// Returns false when the frame cannot start. On success the caller owns
+    /// the frame: it must either call [`render_frame`](Self::render_frame) or
+    /// [`cancel_frame`](Self::cancel_frame).
+    fn begin_frame_inner(&mut self, scene: &mut Scene) -> bool {
         self.render_frame_index = self.render_frame_index.saturating_add(1);
         self.stats.begin_frame();
 
@@ -432,6 +636,11 @@ impl Renderer {
                 // to the frame's submit instead of blocking this thread on a
                 // fence. The CPU now gets ahead of the GPU by up to
                 // `FRAMES_IN_FLIGHT` frames, which is the entire point of the ring.
+                //
+                // This call also waits for the slot's fence before acquiring,
+                // which is the ordering guarantee `begin_frame` exists to give
+                // the uploads: by the time it returns, the submission that last
+                // used this slot has finished.
                 let image_acquired = self
                     .device
                     .backend_resource()
@@ -452,11 +661,11 @@ impl Renderer {
                     // rebuild and a stale acquire look identical from outside.
                     Err(RhiError::SwapchainOutOfDate) => {
                         self.rebuild_presentation("acquire_out_of_date");
-                        return;
+                        return false;
                     }
                     Err(e) => {
                         crate::error!("renderer", "swapchain acquire failed: {e}");
-                        return;
+                        return false;
                     }
                 };
                 let swapchain = &presentation.swapchain;
@@ -484,6 +693,8 @@ impl Renderer {
         // swapchain render into the image about to be presented, instead of
         // always reaching for image 0.
         self.context.swapchain_image_index = acquired_index;
+        // Kept for the present half, which may run in a later call.
+        self.frame_image_index = acquired_index;
         // The present waits on the semaphore of the *image* being presented, so
         // the submit has to know which image it renders into. The frame slot and
         // the image are unrelated — a slot comes round again after
@@ -492,12 +703,8 @@ impl Renderer {
         // VUID-vkQueueSubmit-pSignalSemaphores-00067.
         self.device.set_present_image(acquired_index);
 
-        // Execute render graph
-        //
-        // Recorded after acquire, so a pass targeting the swapchain can bind
-        // the image that is about to be presented (§209, §186).
         // Bug №282: armed so the submit inside `execute` signals the semaphore that
-        // `present` below waits on. The submit has no other way to know that this
+        // `present` waits on. The submit has no other way to know that this
         // particular submission is the one being presented.
         // Bug №282: a single present semaphore is NOT sufficient and was measured not to
         // be. The submit waits on a fence, but `queue_present` only *queues* its
@@ -520,11 +727,34 @@ impl Renderer {
         // whether this frame is bound for the swapchain. An offscreen frame must
         // not signal a semaphore nothing waits on, or it stays signalled forever
         // and the next present consumes it without waiting.
+        //
+        // It lives in the first half so `cancel_frame` can drain exactly the
+        // acquire it armed.
         if self.presentation.is_some() {
             if let Some(backend) = self.device.backend_resource() {
                 backend.arm_presentation_signal();
             }
         }
+        true
+    }
+
+    /// Render a frame
+    pub fn render_frame(&mut self, scene: &mut Scene) {
+        if !self.running {
+            return;
+        }
+        // A caller may have begun the frame already (to upload after the
+        // acquire); otherwise this call begins it. Either way the frame is
+        // recorded and presented exactly once.
+        if !self.frame_begun && !self.begin_frame_inner(scene) {
+            return;
+        }
+        self.frame_begun = false;
+
+        // Execute render graph
+        //
+        // Recorded after acquire, so a pass targeting the swapchain can bind
+        // the image that is about to be presented (§209, §186).
         self.render_graph
             .execute(&self.device, &mut self.context, scene);
 
@@ -634,7 +864,7 @@ impl Renderer {
                 .unwrap_or_else(crate::rhi::ash::vk::Semaphore::null);
             if let Err(e) = presentation
                 .swapchain
-                .present(acquired_index, render_finished)
+                .present(self.frame_image_index, render_finished)
             {
                 // Bug #649: an out-of-date chain has to be rebuilt here too, not
                 // only on the acquire path. The present is where a suboptimal
@@ -675,23 +905,20 @@ impl Renderer {
 
     /// Resize the renderer
     pub fn resize(&mut self, width: u32, height: u32) {
-        let width = width.max(1);
-        let height = height.max(1);
+        // A minimised window reports zero. There is nothing to size and
+        // Vulkan rejects a zero-extent swapchain, so leave the last valid
+        // frame size in place until the window comes back.
+        if width == 0 || height == 0 {
+            return;
+        }
         self.context.resolution = crate::rhi::types::Extent2D::new(width, height);
         if self.presentation.is_none() {
             self.context.presentation_extent = self.context.resolution;
         }
 
-        // The context's own depth texture is deliberately *not* cleared here.
-        //
-        // Bug №289: these two lines read as "drop the stale depth on resize" and
-        // were exactly a leak — assigning `None` drops the Rust handle while the
-        // Vulkan image and view stay in the teardown list, one pair per resize.
-        //
-        // They were also redundant. `resolution` is set above, and
-        // `RenderContext::begin_frame` rebuilds the depth texture whenever its
-        // dimensions no longer match, so the recreation happens on the next frame
-        // either way — and `create_depth_texture` now releases what it replaces.
+        // There is no context-wide depth texture to clear any more: the live
+        // depth is the frame's shared `DepthTarget`, owned by the passes, and
+        // they rebuild it from the size they are told below.
 
         // Passes are told about the new size before the chain is rebuilt. Bug №311:
         // `RenderPassNode::resize` had no call sites, so a pass holding
@@ -713,14 +940,7 @@ impl Renderer {
         // The handover form is required rather than a fresh chain: Vulkan forbids
         // destroying a chain whose images are still in flight, and passing the old
         // one lets the driver retire them in order.
-        // A zero extent is what a minimised window reports, and Vulkan rejects a
-        // swapchain with a zero `imageExtent` outright. Attempting the rebuild
-        // anyway is what produced VUID-VkSwapchainCreateInfoKHR-imageExtent-01689.
-        // There is also nothing to rebuild: the surface has no size yet, so the
-        // chain is rebuilt when the window comes back, which arrives as a resize.
-        if width == 0 || height == 0 {
-            return;
-        }
+        // A zero extent was already refused at the top of this method.
         // A window can deliver several resize events with the same size (DPI
         // changes, fullscreen hand-off, a parent layout pass). Rebuilding on
         // each one bumps the swapchain generation, throws away every cached
@@ -733,9 +953,22 @@ impl Renderer {
             width,
             height,
         ) {
-            self.refresh_presentation_state();
+            // Nothing to rebuild. In particular `refresh_presentation_state`
+            // must NOT run here: it releases and recreates the typed views
+            // over the same swapchain images, so every cached framebuffer and
+            // every in-flight command buffer that names the old views is left
+            // pointing at destroyed `VkImageView`s while the swapchain
+            // generation stays the same. That race surfaced as
+            // `VUID-VkRenderPassBeginInfo-framebuffer-parameter ... is invalid`
+            // on the first (cold and slow) run after a build.
             return;
         }
+        // Bug №1066: the typed views over the old chain's images hold backend
+        // references to those images (a D3D12 COM reference each). DXGI refuses
+        // `ResizeBuffers` while any reference is alive, so they must be retired
+        // BEFORE the old chain is handed to the backend. The refresh after the
+        // rebuild publishes views over the new images.
+        self.release_presentation_views();
         if let Some(presentation) = self.presentation.as_mut() {
             let request = crate::rhi::present::SwapchainRequest {
                 width,
@@ -759,8 +992,7 @@ impl Renderer {
                     // it a resize that leaves the extent unchanged serves a dead
                     // framebuffer and the driver reports an invalid `VkImageView`
                     // at the next `beginRenderPass`.
-                    self.context.swapchain_generation =
-                        self.context.swapchain_generation.wrapping_add(1);
+                    self.advance_swapchain_generation();
                     let new_extent = self
                         .presentation
                         .as_ref()
@@ -785,6 +1017,13 @@ impl Renderer {
                         "renderer",
                         "swapchain rebuild on resize failed: {e} (requested {width}x{height}, old_extent={old_extent:?}, old_format={old_format:?}, gen={old_generation})"
                     );
+                    // The refresh below runs on this path too, and it retires
+                    // the typed views the cached framebuffers were built from.
+                    // Without moving the generation those caches would keep
+                    // serving framebuffers over destroyed views while still
+                    // looking current, so a failed rebuild invalidates them
+                    // exactly like a successful one.
+                    self.advance_swapchain_generation();
                 }
             }
             // Same reason as in `rebuild_presentation`: the new handles have to
@@ -802,6 +1041,11 @@ impl Renderer {
     /// reports nothing keeps a zero extent from producing a 1x1 chain that then
     /// fails again.
     fn rebuild_presentation(&mut self, reason: &str) {
+        // Bug №1066: retire the typed views over the old chain first - they
+        // hold backend references to its images (a D3D12 COM reference each),
+        // and DXGI refuses `ResizeBuffers` while any reference is alive. This
+        // is safe even when there is no chain left to rebuild.
+        self.release_presentation_views();
         if self.presentation.is_none() {
             crate::warn!(
                 "renderer",
@@ -862,15 +1106,14 @@ impl Renderer {
         ) {
             Ok(swapchain) => {
                 presentation.swapchain = swapchain;
-                // Bug №289/resize parity: out-of-date/suboptimal rebuilds also retire
-                // swapchain image views. Bump generation so framebuffer caches keyed by
-                // (extent, generation) invalidate even when extent is unchanged.
-                self.context.swapchain_generation =
-                    self.context.swapchain_generation.wrapping_add(1);
                 let (new_extent, new_format) = (
                     presentation.swapchain.extent(),
                     presentation.swapchain.rhi_format(),
                 );
+                // Bug №289/resize parity: out-of-date/suboptimal rebuilds also retire
+                // swapchain image views. Bump generation so framebuffer caches keyed by
+                // (extent, generation) invalidate even when extent is unchanged.
+                self.advance_swapchain_generation();
                 crate::warn!(
                     "renderer",
                     "presentation rebuilt (reason={reason}): {old_extent:?}/{old_format:?}/gen={old_generation} -> {new_extent:?}/{new_format:?}/gen={}",
@@ -880,11 +1123,52 @@ impl Renderer {
                 // would build a framebuffer from the retired chain.
                 self.refresh_presentation_state();
             }
-            Err(e) => crate::error!(
-                "renderer",
-                "presentation rebuild failed (reason={reason}): {e} (requested {width}x{height}, old_extent={old_extent:?}, old_format={old_format:?}, gen={old_generation})"
-            ),
+            Err(e) => {
+                crate::error!(
+                    "renderer",
+                    "presentation rebuild failed (reason={reason}): {e} (requested {width}x{height}, old_extent={old_extent:?}, old_format={old_format:?}, gen={old_generation})"
+                );
+                // The typed views were retired before the attempt, so the
+                // caches built from them are invalid whatever the outcome -
+                // the same rule the resize path applies. Republish from the
+                // chain that survived; if its images are gone the publish
+                // reports it and leaves the views empty (passes fall back).
+                self.advance_swapchain_generation();
+                self.refresh_presentation_state();
+            }
         }
+    }
+
+    /// Move the swapchain generation, invalidating every cached framebuffer.
+    ///
+    /// Cached framebuffers name the presentation views, so anything that
+    /// retires those views must move this number: a successful rebuild has new
+    /// images, and a failed one still republishes (and therefore recreates)
+    /// the typed views over the old chain. One place for both outcomes is what
+    /// keeps the failure path from forgetting it.
+    fn advance_swapchain_generation(&mut self) {
+        self.context.swapchain_generation = self.context.swapchain_generation.wrapping_add(1);
+    }
+
+    /// Retire the typed views over the current chain's images.
+    ///
+    /// They are created here, not by the swapchain, so nothing else frees
+    /// them. And they hold backend references to the presented images: on
+    /// D3D12 each view keeps a COM reference to its back buffer, and DXGI
+    /// refuses `ResizeBuffers` while any reference is alive (BUG #1066). A
+    /// chain rebuild must therefore call this BEFORE handing the old chain to
+    /// the backend; `refresh_presentation_state` publishes the new views
+    /// afterwards.
+    fn release_presentation_views(&mut self) {
+        let previous = std::mem::take(&mut self.context.presentation_texture_views);
+        if previous.is_empty() {
+            return;
+        }
+        let stale: Vec<crate::rhi::core::device::Releasable<'_>> = previous
+            .iter()
+            .map(crate::rhi::core::device::Releasable::TextureView)
+            .collect();
+        self.device.release_many(&stale);
     }
 
     /// Copy the current chain's format, extent and image handles into the context.
@@ -898,12 +1182,19 @@ impl Renderer {
             return;
         };
         let swapchain = &presentation.swapchain;
-        self.context.set_presentation(
-            swapchain.rhi_format(),
-            swapchain.extent(),
-            swapchain.images(),
-            swapchain.image_views(),
-        );
+        let format = swapchain.rhi_format();
+        let extent = swapchain.extent();
+        self.context
+            .set_presentation(format, extent, swapchain.images(), swapchain.image_views());
+        // Keep the CPU-side description in step with the real chain: the
+        // accessor used to hand out a default stub forever, whatever the window
+        // and surface actually negotiated.
+        self.context.swapchain = SwapChain::new(SwapChainDesc {
+            width: extent.width,
+            height: extent.height,
+            format: format.unwrap_or_default(),
+            ..Default::default()
+        });
         self.publish_typed_presentation_views();
     }
 
@@ -924,8 +1215,15 @@ impl Renderer {
     /// fall back to the raw handles it had before, which is exactly the state this
     /// fixes but which does not crash.
     fn publish_typed_presentation_views(&mut self) {
+        // The views published last time are ours - created here, not by the
+        // swapchain's - so nothing else will free them. Release them before
+        // every path that stops publishing, including "no presentation" and
+        // the error paths below: skipping that leaked three per rebuild, which
+        // the resize self-check showed as 23 -> 26 -> 29 tracked objects. They
+        // are independent objects even though they look at the same images;
+        // the swapchain destroying its own views does not touch ours.
+        self.release_presentation_views();
         let Some(presentation) = self.presentation.as_ref() else {
-            self.context.set_presentation_texture_views(Vec::new());
             return;
         };
         let swapchain = &presentation.swapchain;
@@ -938,26 +1236,10 @@ impl Renderer {
                 "swapchain reports no format, so no typed presentation views can be \
                  built; passes needing one will fall back to the raw handles"
             );
-            self.context.set_presentation_texture_views(Vec::new());
             return;
         };
 
         let mut views = Vec::with_capacity(swapchain.image_count());
-
-        // The views published last time are ours — created by this function, not the
-        // swapchain's — so nothing else will free them. Releasing them here is not an
-        // optimisation: skipping it leaked three per swapchain rebuild, which the
-        // resize self-check showed immediately as 23 → 26 → 29 tracked objects. Note
-        // they are independent objects even though they look at the same images; the
-        // swapchain destroying *its* views does not touch ours.
-        let previous = std::mem::take(&mut self.context.presentation_texture_views);
-        if !previous.is_empty() {
-            let stale: Vec<crate::rhi::core::device::Releasable<'_>> = previous
-                .iter()
-                .map(crate::rhi::core::device::Releasable::TextureView)
-                .collect();
-            self.device.release_many(&stale);
-        }
 
         for &image in swapchain.images().iter() {
             let texture = match self.device.adopt_texture(
@@ -988,7 +1270,13 @@ impl Renderer {
                         "typed adoption for a swapchain image failed: {e}; passes needing a \
                          typed view will fall back to the raw handles"
                     );
-                    self.context.set_presentation_texture_views(Vec::new());
+                    // The views built so far are already native objects;
+                    // dropping the vec would leak them.
+                    let stale: Vec<crate::rhi::core::device::Releasable<'_>> = views
+                        .iter()
+                        .map(crate::rhi::core::device::Releasable::TextureView)
+                        .collect();
+                    self.device.release_many(&stale);
                     return;
                 }
             };
@@ -1012,7 +1300,12 @@ impl Renderer {
                         "typed view for a swapchain image failed: {e}; passes needing a \
                          typed view will fall back to the raw handles"
                     );
-                    self.context.set_presentation_texture_views(Vec::new());
+                    // Same rule: release what was already created.
+                    let stale: Vec<crate::rhi::core::device::Releasable<'_>> = views
+                        .iter()
+                        .map(crate::rhi::core::device::Releasable::TextureView)
+                        .collect();
+                    self.device.release_many(&stale);
                     return;
                 }
             }
@@ -1020,24 +1313,26 @@ impl Renderer {
         self.context.set_presentation_texture_views(views);
     }
 
-    /// Update settings
+    /// Update settings.
+    ///
+    /// The two settings this method owns are merged into the live context
+    /// settings. A shadow-quality change is reported as taking effect at the
+    /// next start: the shadow pass's GPU resources are built for one
+    /// configuration, and rebuilding them mid-session is a separate job.
     pub fn update_settings(&mut self, settings: RendererSettings) {
         // Compare BEFORE overwriting (old code compared the copy to itself).
         let shadow_changed = self.settings.shadow_quality != settings.shadow_quality;
         self.settings = settings;
-        let graphics_settings = GraphicsSettings {
-            advanced: crate::render::core::settings::AdvancedSettings {
-                ray_tracing: self.settings.ray_tracing.enabled,
-                ..Default::default()
-            },
-            shadow_quality: self.settings.shadow_quality,
-            ..Default::default()
-        };
-        self.context.settings = graphics_settings;
+        // Merge, do not replace: rebuilding `GraphicsSettings` from
+        // `Default` silently discarded every field the caller had set.
+        self.context.settings.advanced.ray_tracing = self.settings.ray_tracing.enabled;
+        self.context.settings.shadow_quality = self.settings.shadow_quality;
 
-        // Apply settings that require reconstruction
         if shadow_changed {
-            // Recreate shadow passes
+            crate::warn!(
+                "renderer",
+                "the shadow quality changed; the shadow pass is rebuilt at the next start"
+            );
         }
     }
 
@@ -1241,6 +1536,200 @@ fn swapchain_extent_matches(
     height: u32,
 ) -> bool {
     current.is_some_and(|extent| extent.width == width && extent.height == height)
+}
+
+#[cfg(test)]
+mod frame_cancel_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::rhi::backend::common::BackendResource;
+    use crate::rhi::{Device, GraphicsApi, PhysicalDevice, PhysicalDeviceType, Queue, QueueFlags};
+
+    /// A backend with no GPU: the default RHI implementations already hand out
+    /// CPU-side resources, so only `wait_idle` needs to be observable.
+    struct CountingBackend {
+        idle_waits: Arc<AtomicUsize>,
+    }
+
+    impl BackendResource for CountingBackend {
+        fn as_raw(&self) -> *const () {
+            std::ptr::null()
+        }
+
+        fn backend_type(&self) -> GraphicsApi {
+            GraphicsApi::Vulkan
+        }
+
+        fn wait_idle(&self) -> crate::rhi::error::RhiResult<()> {
+            self.idle_waits.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn test_renderer() -> (Renderer, Arc<AtomicUsize>) {
+        let idle_waits = Arc::new(AtomicUsize::new(0));
+        let queue = Queue {
+            family_index: 0,
+            index: 0,
+            flags: QueueFlags::GRAPHICS,
+        };
+        let device = Arc::new(Device::from_parts(
+            PhysicalDevice {
+                name: "cancel test".into(),
+                vendor_id: 0,
+                device_id: 0,
+                device_type: PhysicalDeviceType::Cpu,
+                features: Default::default(),
+                limits: Default::default(),
+                memory_properties: Default::default(),
+                queue_families: Vec::new(),
+            },
+            vec![queue.clone()],
+            Box::new(CountingBackend {
+                idle_waits: idle_waits.clone(),
+            }),
+        ));
+        let context = RenderContext::headless(device.clone());
+        let renderer = Renderer {
+            device,
+            _graphics_queue: queue.clone(),
+            _present_queue: queue,
+            render_graph: RenderGraph::new(),
+            context,
+            settings: RendererSettings::default(),
+            config: RendererConfig::default(),
+            last_frame_time: Instant::now(),
+            running: true,
+            frame_begun: false,
+            frame_image_index: 0,
+            stats: super::super::RenderStats::new(),
+            last_execution_summary: String::new(),
+            last_execution_health: (Vec::new(), Vec::new(), Vec::new()),
+            presentation: None,
+            dump_scene_color_path: None,
+            dump_presented_path: None,
+            dump_frame: None,
+            render_frame_index: 0,
+        };
+        (renderer, idle_waits)
+    }
+
+    /// The uploads in main run after `begin_frame`; that is only safe when
+    /// every earlier submission has finished, not just the one in this slot.
+    #[test]
+    fn beginning_a_frame_waits_for_all_in_flight_work() {
+        let (mut renderer, idle_waits) = test_renderer();
+        let mut scene = Scene::new("begin");
+        let before = idle_waits.load(Ordering::SeqCst);
+        assert!(renderer.begin_frame(&mut scene));
+        assert_eq!(
+            idle_waits.load(Ordering::SeqCst),
+            before + 1,
+            "shared host-visible buffers need every in-flight frame finished"
+        );
+    }
+
+    /// A minimised window reports zero; Vulkan rejects a zero-extent
+    /// swapchain, so the last valid frame size must stay.
+    #[test]
+    fn a_zero_sized_resize_is_ignored() {
+        let (mut renderer, _idle_waits) = test_renderer();
+        renderer.context.resolution = crate::rhi::types::Extent2D::new(640, 480);
+        renderer.resize(0, 0);
+        assert_eq!(
+            (
+                renderer.context.resolution.width,
+                renderer.context.resolution.height
+            ),
+            (640, 480),
+            "a zero extent must not become a 1x1 frame"
+        );
+    }
+
+    /// Cancelling must give the frame back: a cancelled attempt is not a
+    /// rendered frame, and the frame clock must not advance for it.
+    #[test]
+    fn cancelling_a_begun_frame_restores_the_counters() {
+        let (mut renderer, _idle_waits) = test_renderer();
+        let mut scene = Scene::new("cancel");
+        let stats_before = (renderer.stats.frame_number, renderer.stats.total_frames);
+        let context_before = renderer.context.frame_number;
+
+        assert!(renderer.begin_frame(&mut scene));
+        assert!(renderer.frame_begun);
+        assert_eq!(renderer.context.frame_number, context_before + 1);
+
+        renderer.cancel_frame();
+
+        assert!(!renderer.frame_begun);
+        assert_eq!(
+            (renderer.stats.frame_number, renderer.stats.total_frames),
+            stats_before,
+            "a cancelled frame must not stay counted as rendered"
+        );
+        assert_eq!(
+            renderer.context.frame_number, context_before,
+            "the frame clock must not advance for a frame that was never recorded"
+        );
+
+        // Cancelling twice must not roll the counters back twice.
+        renderer.cancel_frame();
+        assert_eq!(renderer.context.frame_number, context_before);
+    }
+
+    /// Cached framebuffers key on the generation. A rebuild that fails still
+    /// runs `refresh_presentation_state`, which retires and recreates the
+    /// typed views, so the generation has to move on that path too - one
+    /// helper for both outcomes is what keeps them in step.
+    #[test]
+    fn advancing_the_generation_invalidates_previous_presentation_views() {
+        let (mut renderer, _idle_waits) = test_renderer();
+        let before = renderer.context.swapchain_generation;
+        renderer.advance_swapchain_generation();
+        assert_eq!(
+            renderer.context.swapchain_generation,
+            before.wrapping_add(1),
+            "a failed rebuild must invalidate the caches like a successful one"
+        );
+
+        renderer.context.swapchain_generation = u64::MAX;
+        renderer.advance_swapchain_generation();
+        assert_eq!(
+            renderer.context.swapchain_generation, 0,
+            "the generation wraps instead of overflowing"
+        );
+    }
+
+    /// Bug №1066: a chain rebuild must retire the typed views over the old
+    /// images before it hands the chain to the backend. On D3D12 each view
+    /// holds a COM reference to its back buffer and DXGI refuses
+    /// `ResizeBuffers` while one is alive, so the release cannot sit behind
+    /// "there is a chain to rebuild": the first thing a rebuild does is let
+    /// the old views go.
+    #[test]
+    fn a_rebuild_retires_the_typed_presentation_views_first() {
+        let (mut renderer, _idle_waits) = test_renderer();
+        let texture = crate::rhi::Texture::new(crate::rhi::TextureDesc::default());
+        let view = texture.create_view(crate::rhi::TextureViewDesc {
+            texture: texture.clone(),
+            ..Default::default()
+        });
+        renderer.context.set_presentation_texture_views(vec![view]);
+        assert!(
+            !renderer.context.presentation_texture_views.is_empty(),
+            "the fixture must start with a published view"
+        );
+
+        renderer.rebuild_presentation("test");
+
+        assert!(
+            renderer.context.presentation_texture_views.is_empty(),
+            "the old chain's typed views outlived the rebuild attempt"
+        );
+    }
 }
 
 #[cfg(test)]

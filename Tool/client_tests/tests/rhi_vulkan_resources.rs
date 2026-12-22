@@ -10,10 +10,10 @@ use rhi::core::device::{Device, DeviceDesc};
 use rhi::resource::texture::{TextureDesc, TextureLayout};
 use rhi::resource::{Sampler, SamplerDesc, Texture, TextureViewDesc, TextureViewType};
 use rhi::shader::module::{ShaderFormat, ShaderModuleDesc};
-use rhi::sync::barrier::TextureBarrier;
+use rhi::sync::barrier::{BufferTextureCopy, TextureBarrier, TextureSubresourceLayers};
 use rhi::types::{
-    AccessFlags, ClearValue, Features, Format, PipelineStage, SampleCount, SharingMode,
-    TextureDimensions, TextureUsage,
+    AccessFlags, ClearValue, Extent3D, Features, Format, Offset3D, PipelineStage, SampleCount,
+    SharingMode, TextureDimensions, TextureUsage,
 };
 use rhi::{
     AddressMode, AttachmentDescription, AttachmentReference, Backend, BufferUsage, CompareOp,
@@ -443,6 +443,98 @@ fn vulkan_texture_churn_does_not_grow_the_teardown_list() {
              resize is leaking a texture"
         );
     }
+}
+
+/// The suballocator's runtime contract (№720): repeated buffer and texture
+/// create-and-release must return the tracked object count to its baseline and
+/// raise no validation error. The unit tests prove the page arithmetic without
+/// a device; bind offsets and flush/invalidate ranges are only answerable on a
+/// real driver.
+#[test]
+fn vulkan_memory_churn_reuses_suballocations_without_validation_errors() {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+
+    // Settle one-off device allocations before the baseline is taken.
+    {
+        let warmup = device
+            .create_buffer_from_desc(&rhi::BufferDesc {
+                size: 4096,
+                usage: rhi::BufferUsage::UNIFORM,
+                sharing_mode: rhi::SharingMode::Exclusive,
+                memory_flags: rhi::MemoryPropertyFlags::HOST_VISIBLE
+                    | rhi::MemoryPropertyFlags::HOST_COHERENT,
+                ..Default::default()
+            })
+            .expect("the warmup buffer must be created");
+        device.release_buffer(&warmup);
+    }
+    let baseline = device.tracked_object_count();
+    let errors_before = rhi::validation_error_count();
+
+    for step in 0..64u64 {
+        let buffer = device
+            .create_buffer_from_desc(&rhi::BufferDesc {
+                size: 4096 + step * 256,
+                usage: rhi::BufferUsage::UNIFORM,
+                sharing_mode: rhi::SharingMode::Exclusive,
+                memory_flags: rhi::MemoryPropertyFlags::HOST_VISIBLE
+                    | rhi::MemoryPropertyFlags::HOST_COHERENT,
+                ..Default::default()
+            })
+            .expect("the churn buffer must be created");
+        let texture = device
+            .create_texture(
+                64,
+                64,
+                1,
+                Format::RGBA8_UNORM,
+                TextureUsage::COLOR_ATTACHMENT,
+                1,
+            )
+            .expect("the churn texture must be created");
+        device.release_buffer(&buffer);
+        device.release_texture(&texture);
+        assert_eq!(
+            device.tracked_object_count(),
+            baseline,
+            "step {step}: create-and-release changed the tracked count, so the \
+             suballocator is not returning its pages"
+        );
+    }
+    // Many LIVE buffers at once: the original defect was one vkAllocateMemory
+    // per object, so this is the shape that would exhaust
+    // maxMemoryAllocationCount if suballocation regressed.
+    let burst: Vec<_> = (0..256)
+        .map(|_| {
+            device
+                .create_buffer_from_desc(&rhi::BufferDesc {
+                    size: 8192,
+                    usage: rhi::BufferUsage::UNIFORM,
+                    sharing_mode: rhi::SharingMode::Exclusive,
+                    memory_flags: rhi::MemoryPropertyFlags::HOST_VISIBLE
+                        | rhi::MemoryPropertyFlags::HOST_COHERENT,
+                    ..Default::default()
+                })
+                .expect("a live burst buffer must be created")
+        })
+        .collect();
+    for buffer in &burst {
+        device.release_buffer(buffer);
+    }
+    assert_eq!(
+        device.tracked_object_count(),
+        baseline,
+        "the live burst did not return to baseline"
+    );
+
+    assert_eq!(
+        rhi::validation_error_count(),
+        errors_before,
+        "the suballocator produced Vulkan validation errors under churn"
+    );
 }
 
 /// Releasing twice must be a no-op, not a double free.
@@ -1281,8 +1373,8 @@ fn vulkan_a_sampler_asking_for_anisotropy_is_legal_with_the_feature() {
 /// evidence of anything: a GLSL source file whose length happens to be a
 /// multiple of four passed it and was handed to the driver, which rejected it
 /// much later and with a message about the shader rather than about the bytes.
-/// The repository even has a compiler that returns GLSL text as "SPIR-V"
-/// (`StubShaderCompiler::compile_to_spirv`), so the input is not hypothetical.
+/// Callers can hand arbitrary bytes in (the stub compiler used to pass GLSL
+/// text through as "SPIR-V"), so the input is not hypothetical.
 #[test]
 fn vulkan_bytes_that_are_not_spirv_are_refused() {
     // Bug №187: graceful skip instead of a panic — a machine without a Vulkan
@@ -1514,5 +1606,146 @@ fn vulkan_texture_barrier_remaining_subresource_range_is_validation_clean() {
         rhi::validation_error_count(),
         before_errors,
         "validation reported errors for remaining-sentinel TextureSubresourceRange barrier"
+    );
+}
+
+/// A debug label is a diagnostic, not a draw command: recording it must not
+/// fail the frame that asked for it. It used to return `NotSupported`, so a
+/// debug flag turned the whole UI frame into an error.
+#[test]
+fn vulkan_debug_labels_do_not_fail_the_submit() {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+    let commands = [
+        Command::BeginDebugLabel {
+            label: "rfs debug label".into(),
+            color: [0.1, 0.2, 0.3, 1.0],
+        },
+        Command::EndDebugLabel,
+    ];
+    device
+        .submit_recorded(&commands)
+        .expect("a debug label must never fail the submit");
+}
+
+/// Bug №291: a buffer-to-texture copy names its subresource, image offset,
+/// extent and buffer row pitch. The Vulkan translation used to drop all of
+/// them but the buffer offset, so a copy into mip 1 wrote mip 0 with a tight
+/// layout. The validator sees the barrier pair; the readback sees the bytes.
+#[test]
+fn vulkan_buffer_to_texture_copy_honours_the_region_fields() {
+    let Some(device) = open_vulkan_device_with_validation(Features::default(), true) else {
+        eprintln!("skipped: no Vulkan backend/device on this machine");
+        return;
+    };
+    assert!(
+        rhi::validation_layer_active(),
+        "the validation layer must be active for the barrier half of this test to mean anything"
+    );
+    const MIP: u32 = 1;
+    const MIP_SIDE: u32 = 8;
+    // Rows in the source buffer are padded to this many texels: with a tight
+    // row the test could not tell whether the pitch was read at all.
+    const ROW_TEXELS: u32 = 16;
+    let desc = TextureDesc {
+        width: 16,
+        height: 16,
+        depth: 1,
+        mip_levels: 2,
+        array_layers: 1,
+        format: Format::RGBA8_UNORM,
+        usage: TextureUsage::TRANSFER_SRC | TextureUsage::TRANSFER_DST,
+        sample_count: SampleCount::X1,
+        dimensions: TextureDimensions::D2,
+        sharing_mode: SharingMode::Exclusive,
+        queue_family_indices: Vec::new(),
+    };
+    let texture = device
+        .create_texture_from_desc(&desc)
+        .expect("the mipmapped texture must be created");
+    // A defined background: allocator memory is not zeroed, so "nothing was
+    // written outside the region" is only checkable after clearing the chain.
+    let cleared = vec![0u8; (16 * 16 * 4 + MIP_SIDE * MIP_SIDE * 4) as usize];
+    device
+        .upload_texture(&texture, &cleared)
+        .expect("the zero upload must succeed");
+
+    let mut data = vec![0u8; (MIP_SIDE * ROW_TEXELS * 4) as usize];
+    for y in 0..MIP_SIDE {
+        for x in 0..MIP_SIDE {
+            let i = ((y * ROW_TEXELS + x) * 4) as usize;
+            data[i] = (x * 10 + 1) as u8;
+            data[i + 1] = (y * 10 + 2) as u8;
+            data[i + 2] = 0x7f;
+            data[i + 3] = 0xff;
+        }
+    }
+    let buffer = device
+        .create_buffer(data.len() as u64, BufferUsage::TRANSFER_SRC, true)
+        .expect("the upload buffer must be created");
+    device
+        .upload_buffer::<u8>(&buffer, &data)
+        .expect("the buffer upload must succeed");
+
+    let before = rhi::validation_error_count();
+    device
+        .submit_recorded(&[Command::CopyBufferToTexture {
+            src: buffer,
+            dst: texture.clone(),
+            regions: vec![BufferTextureCopy {
+                buffer_offset: 0,
+                buffer_row_length: ROW_TEXELS,
+                buffer_image_height: 0,
+                image_subresource: TextureSubresourceLayers {
+                    aspects: TextureAspectFlags::COLOR,
+                    mip_level: MIP,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: Offset3D { x: 2, y: 2, z: 0 },
+                image_extent: Extent3D {
+                    width: 4,
+                    height: 4,
+                    depth: 1,
+                },
+                size: 0,
+            }],
+        }])
+        .expect("the region copy must be accepted");
+    assert_eq!(
+        rhi::validation_error_count(),
+        before,
+        "the validator reported the region copy as invalid"
+    );
+
+    let back = device
+        .download_texture(&texture, MIP, 0)
+        .expect("the mip readback must succeed");
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * MIP_SIDE + x) * 4) as usize;
+        [back[i], back[i + 1], back[i + 2], back[i + 3]]
+    };
+    assert_eq!(
+        pixel(2, 2),
+        [1, 2, 0x7f, 0xff],
+        "the image offset was ignored: the first source texel must land at (2,2)"
+    );
+    assert_eq!(
+        pixel(5, 5),
+        [31, 32, 0x7f, 0xff],
+        "the buffer row pitch was ignored: row 3 of the source is 16 texels wide"
+    );
+    assert_eq!(
+        pixel(0, 0),
+        [0, 0, 0, 0],
+        "nothing may land outside the region"
+    );
+    assert_eq!(pixel(6, 2), [0, 0, 0, 0], "the extent must bound the copy");
+    assert_eq!(
+        pixel(2, 1),
+        [0, 0, 0, 0],
+        "the image offset must move the copy, not only its extent"
     );
 }

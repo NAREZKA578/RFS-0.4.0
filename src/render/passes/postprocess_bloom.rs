@@ -1,18 +1,17 @@
 //! Bloom post-process pass.
 //!
-//! Bug #852: graph-wired `postprocess_bloom` pass/resource. This is a minimal
-//! real bloom slice, not a complete bloom system.
+//! Bug #852: graph-wired `postprocess_bloom` pass/resource.
 //!
-//! Current GPU path (single fullscreen pass):
-//! - samples composed `scene_color` (fallback `swapchain`/`final`)
-//! - extracts bright pixels with threshold + soft knee
-//! - applies a small fixed 13-tap kernel blur (integer textureLoad taps)
-//! - additively composites bloom over scene into `postprocess_bloom`
+//! GPU path (separable, two passes):
+//! - pass 1 (half resolution): samples composed `scene_color` (fallback
+//!   `swapchain`/`final`), extracts bright pixels with threshold + soft knee
+//!   and blurs them horizontally with a 9-tap Gaussian;
+//! - pass 2 (full resolution): blurs the intermediate vertically with the same
+//!   kernel and adds the result over the scene into `postprocess_bloom`.
 //!
-//! Honest residual (#852 still Не сделано): no separable multi-pass blur chain,
-//! no mip chain/downsample-upsample bloom pyramid, no HDR exposure/bloom tuning
-//! beyond threshold+intensity, no dedicated GPU pixel-validation test for bloom,
-//! and no adaptive quality/perf controls.
+//! Residual: no mip chain/downsample-upsample pyramid, no HDR
+//! exposure-aware tuning beyond threshold+intensity, no dedicated GPU
+//! pixel-validation test for bloom, and no adaptive quality/perf controls.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -27,8 +26,8 @@ use crate::rhi::descriptor::layout::{DescriptorBinding, DescriptorSetLayoutDesc}
 use crate::rhi::{
     Buffer, BufferUsage, ClearValue, Command, CommandEncoder, DescriptorInfo, DescriptorSet,
     DescriptorSetLayout, DescriptorType, DescriptorWrite, Extent2D, Framebuffer,
-    FramebufferAttachment, FramebufferDesc, GraphicsPipeline, Offset2D, Rect2D, TextureLayout,
-    TextureView, Viewport,
+    FramebufferAttachment, FramebufferDesc, GraphicsPipeline, Offset2D, Rect2D, ShaderStage,
+    TextureLayout, TextureView, Viewport,
 };
 
 /// Configuration for the minimal bloom slice.
@@ -51,17 +50,74 @@ impl Default for PostProcessBloomConfig {
     }
 }
 
-/// GPU state for the minimal single-pass bloom slice.
+/// The descriptor bindings `bloom.wgsl` declares, in layout order.
+///
+/// One list serves both passes: the horizontal pass binds the scene at 0 and
+/// 2, the vertical pass binds the intermediate at 0 and the scene at 2, so
+/// every binding is always valid without a second layout.
+///
+/// Bug #372: the layout and the shader once drifted apart (the shader read
+/// set 0 binding 2 that the layout did not declare). Both sides are pinned
+/// by `the_descriptor_layout_matches_the_bloom_shader_bindings`.
+fn bloom_descriptor_bindings() -> Vec<DescriptorBinding> {
+    let binding = |binding: u32, ty: DescriptorType| DescriptorBinding {
+        binding,
+        ty,
+        count: 1,
+        stages: ShaderStage::FRAGMENT,
+        immutable_samplers: None,
+    };
+    vec![
+        binding(0, DescriptorType::SampledTexture),
+        binding(1, DescriptorType::UniformBuffer),
+        // The vertical pass composites over the scene, so it samples a second
+        // image. The horizontal pass binds the same scene view here even
+        // though it does not read it - one layout for the pair.
+        binding(2, DescriptorType::SampledTexture),
+    ]
+}
+
+/// Pack the two vec4s the bloom shader reads: `params` and `stage`.
+fn bloom_uniform_bytes(params: [f32; 4], stage: [f32; 4]) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    for (index, value) in params.iter().chain(stage.iter()).enumerate() {
+        bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+/// GPU state for the separable bloom chain.
+///
+/// Bug #852: one pipeline and one render-pass format serve both passes; what
+/// differs is the descriptor set (source image + its uniform) and the
+/// framebuffer. The horizontal pass renders into the half-resolution
+/// intermediate, the vertical pass blurs that and composites over the scene
+/// into the graph's output.
 pub struct PostProcessBloomGpuState {
     pub pipeline: GraphicsPipeline,
     pub render_pass: crate::rhi::RenderPass,
     pub descriptor_layout: DescriptorSetLayout,
+    /// Horizontal pass set: scene source at binding 0, its uniform, scene at 2.
     pub descriptor_set: Option<DescriptorSet>,
+    /// Vertical pass set: intermediate at binding 0, its uniform, scene at 2.
+    pub composite_descriptor_set: Option<DescriptorSet>,
+    /// The intermediate view the composite set was written from, so a resize
+    /// that recreates the intermediate cannot leave the set pointing at a
+    /// released view.
+    pub composite_view: Option<TextureView>,
     pub source_view: Option<TextureView>,
     pub framebuffer: Option<Framebuffer>,
     pub framebuffer_view: Option<TextureView>,
     pub framebuffer_extent: Option<(u32, u32)>,
     pub uniform_buffer: Buffer,
+    /// Second uniform: the vertical stage's parameters.
+    pub composite_uniform_buffer: Buffer,
+    /// The half-resolution image the horizontal pass writes and the vertical
+    /// pass reads. Owned by the pass and released with it.
+    pub intermediate_texture: Option<crate::rhi::Texture>,
+    pub intermediate_view: Option<TextureView>,
+    pub intermediate_framebuffer: Option<Framebuffer>,
+    pub intermediate_extent: Option<(u32, u32)>,
 }
 
 /// Shared state for the bloom scaffold/pass-through.
@@ -125,7 +181,7 @@ impl PostProcessBloomPass {
     pub fn create(
         device: &crate::rhi::Device,
         color_format: crate::rhi::Format,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         use crate::rhi::error::RhiError;
         use crate::rhi::{LoadOp, StoreOp};
@@ -151,7 +207,7 @@ impl PostProcessBloomPass {
                     depth_stencil_attachment: None,
                     ..Default::default()
                 }],
-                dependencies: vec![],
+                dependencies: bloom_dependencies(),
             })
             .map_err(|e| RhiError::BackendError(format!("postprocess_bloom render pass: {e}")))?;
 
@@ -161,45 +217,31 @@ impl PostProcessBloomPass {
     pub fn create_with_render_pass(
         device: &crate::rhi::Device,
         render_pass: crate::rhi::RenderPass,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         use crate::rhi::pipeline::graphics::{BlendFactor, BlendOp, PrimitiveTopology};
+        let stages = spirv.into();
         use crate::rhi::{
             ColorBlendAttachment, ColorBlendState, ColorComponentFlags, GraphicsPipelineDesc,
             InputAssemblyState, MultisampleState, PipelineShaderStage, RasterizerState,
-            ShaderFormat, ShaderModuleDesc, ShaderStage,
+            ShaderFormat, ShaderModuleDesc,
         };
 
         let vert = device.create_shader_module(&ShaderModuleDesc {
-            code: spirv.to_vec(),
+            code: stages.vertex,
             format: ShaderFormat::SpirV,
             entry_point: Some("vs_main".to_string()),
             name: Some("postprocess_bloom_vert".to_string()),
         })?;
         let frag = device.create_shader_module(&ShaderModuleDesc {
-            code: spirv.to_vec(),
+            code: stages.fragment,
             format: ShaderFormat::SpirV,
             entry_point: Some("fs_main".to_string()),
             name: Some("postprocess_bloom_frag".to_string()),
         })?;
 
         let descriptor_layout = device.create_descriptor_set_layout(&DescriptorSetLayoutDesc {
-            bindings: vec![
-                DescriptorBinding {
-                    binding: 0,
-                    ty: DescriptorType::SampledTexture,
-                    count: 1,
-                    stages: ShaderStage::FRAGMENT,
-                    immutable_samplers: None,
-                },
-                DescriptorBinding {
-                    binding: 1,
-                    ty: DescriptorType::UniformBuffer,
-                    count: 1,
-                    stages: ShaderStage::FRAGMENT,
-                    immutable_samplers: None,
-                },
-            ],
+            bindings: bloom_descriptor_bindings(),
         })?;
 
         let pipeline_desc = GraphicsPipelineDesc {
@@ -247,17 +289,26 @@ impl PostProcessBloomPass {
         let pipeline =
             device.create_graphics_pipeline(&pipeline_desc, &render_pass, &[&descriptor_layout])?;
 
-        const BLOOM_UNIFORM_SIZE: usize = 16; // vec4<f32>: threshold, intensity, step_x, step_y
+        const BLOOM_UNIFORM_SIZE: usize = 32; // vec4 params + vec4 stage
         let uniform_buffer =
             device.create_buffer(BLOOM_UNIFORM_SIZE as u64, BufferUsage::UNIFORM, true)?;
+        let composite_uniform_buffer =
+            device.create_buffer(BLOOM_UNIFORM_SIZE as u64, BufferUsage::UNIFORM, true)?;
         let default_config = PostProcessBloomConfig::default();
-        let initial_uniform: [f32; 4] =
-            [default_config.threshold, default_config.intensity, 1.0, 1.0];
-        let mut uniform_bytes = [0u8; BLOOM_UNIFORM_SIZE];
-        for (i, f) in initial_uniform.iter().enumerate() {
-            uniform_bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
-        }
-        device.upload_buffer(&uniform_buffer, &uniform_bytes)?;
+        device.upload_buffer(
+            &uniform_buffer,
+            &bloom_uniform_bytes(
+                [default_config.threshold, default_config.intensity, 1.0, 1.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ),
+        )?;
+        device.upload_buffer(
+            &composite_uniform_buffer,
+            &bloom_uniform_bytes(
+                [default_config.threshold, default_config.intensity, 1.0, 1.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ),
+        )?;
 
         let mut pass = Self::new();
         let state = Arc::new(Mutex::new(PostProcessBloomPassState {
@@ -271,11 +322,18 @@ impl PostProcessBloomPass {
                 render_pass,
                 descriptor_layout,
                 descriptor_set: None,
+                composite_descriptor_set: None,
+                composite_view: None,
                 source_view: None,
                 framebuffer: None,
                 framebuffer_view: None,
                 framebuffer_extent: None,
                 uniform_buffer,
+                composite_uniform_buffer,
+                intermediate_texture: None,
+                intermediate_view: None,
+                intermediate_framebuffer: None,
+                intermediate_extent: None,
             }),
         }));
         pass.state = Some(state.clone());
@@ -362,12 +420,135 @@ impl PostProcessBloomPass {
         gpu.framebuffer_extent = Some(extent);
         Some(fb)
     }
+
+    /// The half-resolution image the horizontal bloom pass writes into.
+    ///
+    /// Owned by the pass, rebuilt when the output extent changes, and released
+    /// through the device (not merely dropped) for the same reason as the
+    /// output framebuffer: a dropped handle waits in the backend's teardown
+    /// list (bug class №289).
+    fn resolve_intermediate(
+        state: &mut PostProcessBloomPassState,
+        device: &crate::rhi::Device,
+    ) -> Option<(TextureView, Framebuffer)> {
+        let (width, height) = (state.width, state.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let extent = ((width / 2).max(1), (height / 2).max(1));
+        let gpu = state.gpu.as_mut()?;
+        if gpu.intermediate_extent == Some(extent)
+            && gpu.intermediate_view.is_some()
+            && gpu.intermediate_framebuffer.is_some()
+        {
+            return Some((
+                gpu.intermediate_view.clone()?,
+                gpu.intermediate_framebuffer.clone()?,
+            ));
+        }
+        if let Some(old) = gpu.intermediate_framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
+        if let Some(old) = gpu.intermediate_view.take() {
+            device.release_texture_view(&old);
+        }
+        if let Some(old) = gpu.intermediate_texture.take() {
+            device.release_texture(&old);
+        }
+        gpu.intermediate_extent = None;
+
+        // The pipeline was built against the render pass's attachment format,
+        // which is the format of the output view.
+        let format = gpu
+            .framebuffer_view
+            .as_ref()
+            .map(|view| view.format())
+            .unwrap_or(crate::rhi::Format::RGBA8_UNORM);
+        let texture = match device.create_texture(
+            extent.0,
+            extent.1,
+            1,
+            format,
+            crate::rhi::TextureUsage::COLOR_ATTACHMENT | crate::rhi::TextureUsage::SAMPLED,
+            1,
+        ) {
+            Ok(texture) => texture,
+            Err(e) => {
+                crate::error!("postprocess_bloom", "intermediate texture failed: {e}");
+                return None;
+            }
+        };
+        let view = match device.create_texture_view(
+            &texture,
+            &crate::rhi::TextureViewDesc {
+                texture: texture.clone(),
+                format: None,
+                view_type: crate::rhi::TextureViewType::D2,
+                aspects: crate::rhi::TextureAspectFlags::COLOR,
+                base_mip_level: 0,
+                mip_level_count: 1,
+                base_array_layer: 0,
+                array_layer_count: 1,
+            },
+        ) {
+            Ok(view) => view,
+            Err(e) => {
+                crate::error!("postprocess_bloom", "intermediate view failed: {e}");
+                device.release_texture(&texture);
+                return None;
+            }
+        };
+        let framebuffer = match device.create_gpu_framebuffer(&FramebufferDesc {
+            render_pass: gpu.render_pass.clone(),
+            attachments: vec![FramebufferAttachment {
+                texture_view: view.clone(),
+                layer: 0,
+                mip_level: 0,
+            }],
+            width: extent.0,
+            height: extent.1,
+            layers: 1,
+        }) {
+            Ok(framebuffer) => framebuffer,
+            Err(e) => {
+                crate::error!("postprocess_bloom", "intermediate framebuffer failed: {e}");
+                device.release_texture_view(&view);
+                device.release_texture(&texture);
+                return None;
+            }
+        };
+        gpu.intermediate_texture = Some(texture);
+        gpu.intermediate_view = Some(view.clone());
+        gpu.intermediate_framebuffer = Some(framebuffer.clone());
+        gpu.intermediate_extent = Some(extent);
+        Some((view, framebuffer))
+    }
 }
 
 impl Default for PostProcessBloomPass {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The subpass dependency that makes the bloom write visible to the next
+/// pass that samples it.
+///
+/// The present pass reads `postprocess_bloom` right after this one in the same
+/// command buffer. Execution order alone is not a memory dependency, and this
+/// render pass has no external dependency of its own, so without this the
+/// sample could read the previous frame's bloom. Bug №933 fixed the identical
+/// shape for the geometry → present edge; this is the bloom half.
+fn bloom_dependencies() -> Vec<crate::rhi::SubpassDependency> {
+    vec![crate::rhi::SubpassDependency {
+        src_subpass: 0,
+        dst_subpass: crate::rhi::SubpassDependency::EXTERNAL,
+        src_stage_mask: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT,
+        dst_stage_mask: crate::rhi::PipelineStage::FRAGMENT_SHADER,
+        src_access_mask: crate::rhi::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        dst_access_mask: crate::rhi::AccessFlags::SHADER_READ,
+        dependency_flags: crate::rhi::DependencyFlags::empty(),
+    }]
 }
 
 impl RenderPass for PostProcessBloomPass {
@@ -396,7 +577,9 @@ impl RenderPass for PostProcessBloomPass {
             return;
         };
         state.output_dirty = true;
-        let _ = Self::sync_output_from_resources(&mut state, resources);
+        if !Self::sync_output_from_resources(&mut state, resources) {
+            crate::warn!("postprocess_bloom", "the output view is not available yet");
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -406,11 +589,14 @@ impl RenderPass for PostProcessBloomPass {
                     state.width = width;
                     state.height = height;
                     state.output_dirty = true;
-                    if let Some(gpu) = state.gpu.as_mut() {
-                        gpu.framebuffer = None;
-                        gpu.framebuffer_view = None;
-                        gpu.framebuffer_extent = None;
-                    }
+                    // The stale framebuffer is deliberately KEPT here: this
+                    // method has no device, and dropping the handle instead
+                    // of releasing it left one framebuffer per resize in the
+                    // backend's teardown list for the whole session (bug
+                    // class №289, caught by RFS_RESIZE_SELFCHECK).
+                    // `resolve_output_framebuffer` sees the extent mismatch
+                    // on the next execute and releases it there, where the
+                    // device is.
                 }
             }
         }
@@ -434,8 +620,13 @@ impl RenderPass for PostProcessBloomPass {
             return PassOutcome::skipped("postprocess bloom state lock poisoned");
         };
 
-        if state.output_dirty || state.output_view.is_none() {
-            let _ = Self::sync_output_from_resources(&mut state, resources);
+        if (state.output_dirty || state.output_view.is_none())
+            && !Self::sync_output_from_resources(&mut state, resources)
+        {
+            crate::warn!(
+                "postprocess_bloom",
+                "the output view is still unavailable; the pass will skip"
+            );
         }
 
         let Some(output_view) = state.output_view.clone() else {
@@ -456,6 +647,9 @@ impl RenderPass for PostProcessBloomPass {
             );
         }
 
+        // Kept before `source_view` moves into the cached GPU state: the
+        // barrier below needs the texture, not just the view.
+        let source_texture = source_view.texture().clone();
         let device = context.device().clone();
         let Some(framebuffer) = Self::resolve_output_framebuffer(&mut state, &output_view, &device)
         else {
@@ -469,15 +663,42 @@ impl RenderPass for PostProcessBloomPass {
 
         let config = state.config;
         let effective_intensity = if pass_enabled { config.intensity } else { 0.0 };
+        // Bug #852: the horizontal pass needs its own target. Half the output's
+        // size: the blur is low-frequency by nature, and a quarter of the
+        // pixels is the standard trade. It is created and released here, with
+        // the same lifecycle as the output framebuffer.
+        let Some((intermediate_view, intermediate_framebuffer)) =
+            Self::resolve_intermediate(&mut state, &device)
+        else {
+            return PassOutcome::skipped(
+                "postprocess bloom intermediate target unavailable (#852)",
+            );
+        };
+        let intermediate_extent = state
+            .gpu
+            .as_ref()
+            .and_then(|gpu| gpu.intermediate_extent)
+            .unwrap_or(((width / 2).max(1), (height / 2).max(1)));
+
         let Some(gpu) = state.gpu.as_mut() else {
             return PassOutcome::skipped("postprocess bloom GPU state unavailable (#852)");
         };
-        if gpu.source_view.as_ref() != Some(&source_view) || gpu.descriptor_set.is_none() {
-            if let Some(old) = gpu.descriptor_set.take() {
+        let sets_stale = gpu.source_view.as_ref() != Some(&source_view)
+            || gpu.composite_view.as_ref() != Some(&intermediate_view)
+            || gpu.descriptor_set.is_none()
+            || gpu.composite_descriptor_set.is_none();
+        if sets_stale {
+            for old in [
+                gpu.descriptor_set.take(),
+                gpu.composite_descriptor_set.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 device.release_descriptor_set(&old);
             }
-            let set = match device.create_descriptor_set(&gpu.descriptor_layout) {
-                Ok(s) => s,
+            let horizontal = match device.create_descriptor_set(&gpu.descriptor_layout) {
+                Ok(set) => set,
                 Err(e) => {
                     crate::error!("postprocess_bloom", "descriptor alloc failed: {e}");
                     return PassOutcome::skipped(
@@ -485,92 +706,192 @@ impl RenderPass for PostProcessBloomPass {
                     );
                 }
             };
-            if let Err(e) = device.write_descriptors(
-                &set,
-                &[
+            let composite = match device.create_descriptor_set(&gpu.descriptor_layout) {
+                Ok(set) => set,
+                Err(e) => {
+                    crate::error!("postprocess_bloom", "descriptor alloc failed: {e}");
+                    device.release_descriptor_set(&horizontal);
+                    return PassOutcome::skipped(
+                        "postprocess bloom descriptor alloc failed (#852)",
+                    );
+                }
+            };
+            let writes = |set: &DescriptorSet,
+                          source: &TextureView,
+                          uniform: &Buffer|
+             -> Vec<DescriptorWrite> {
+                vec![
                     DescriptorWrite {
                         dst_set: set.clone(),
                         dst_binding: 0,
                         dst_array_element: 0,
-                        descriptors: vec![DescriptorInfo::Texture(source_view.clone(), None)],
+                        descriptors: vec![DescriptorInfo::Texture(source.clone(), None)],
                     },
                     DescriptorWrite {
                         dst_set: set.clone(),
                         dst_binding: 1,
                         dst_array_element: 0,
-                        descriptors: vec![DescriptorInfo::Buffer(
-                            gpu.uniform_buffer.clone(),
-                            0,
-                            16,
-                        )],
+                        descriptors: vec![DescriptorInfo::Buffer(uniform.clone(), 0, 32)],
                     },
-                ],
-            ) {
-                crate::error!("postprocess_bloom", "descriptor write failed: {e}");
-                device.release_descriptor_set(&set);
+                    // The horizontal pass never reads the scene here, but the
+                    // binding must hold a valid view: the source is the honest
+                    // stand-in.
+                    DescriptorWrite {
+                        dst_set: set.clone(),
+                        dst_binding: 2,
+                        dst_array_element: 0,
+                        descriptors: vec![DescriptorInfo::Texture(source_view.clone(), None)],
+                    },
+                ]
+            };
+            let horizontal_writes = writes(&horizontal, &source_view, &gpu.uniform_buffer);
+            let composite_writes = writes(
+                &composite,
+                &intermediate_view,
+                &gpu.composite_uniform_buffer,
+            );
+            let mut failed = false;
+            for (set, write_list) in [
+                (&horizontal, horizontal_writes),
+                (&composite, composite_writes),
+            ] {
+                if let Err(e) = device.write_descriptors(set, &write_list) {
+                    crate::error!("postprocess_bloom", "descriptor write failed: {e}");
+                    failed = true;
+                    break;
+                }
+            }
+            if failed {
+                device.release_descriptor_set(&horizontal);
+                device.release_descriptor_set(&composite);
                 return PassOutcome::skipped("postprocess bloom descriptor write failed (#852)");
             }
-            gpu.descriptor_set = Some(set);
-            gpu.source_view = Some(source_view);
+            gpu.descriptor_set = Some(horizontal);
+            gpu.composite_descriptor_set = Some(composite);
+            gpu.source_view = Some(source_view.clone());
+            gpu.composite_view = Some(intermediate_view.clone());
         }
 
         // Update bloom params every frame (threshold/intensity may change).
-        let uniform: [f32; 4] = [config.threshold, effective_intensity, 1.0, 1.0];
-        let mut uniform_bytes = [0u8; 16];
-        for (i, f) in uniform.iter().enumerate() {
-            uniform_bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_le_bytes());
-        }
+        let params = [
+            config.threshold,
+            effective_intensity,
+            1.0 / width.max(1) as f32,
+            1.0 / height.max(1) as f32,
+        ];
         if device
-            .upload_buffer(&gpu.uniform_buffer, &uniform_bytes)
+            .upload_buffer(&gpu.uniform_buffer, &bloom_uniform_bytes(params, [0.0; 4]))
             .is_err()
+            || device
+                .upload_buffer(
+                    &gpu.composite_uniform_buffer,
+                    &bloom_uniform_bytes(params, [1.0, 0.0, 0.0, 0.0]),
+                )
+                .is_err()
         {
             return PassOutcome::skipped("postprocess bloom uniform upload failed (#852)");
         }
 
-        let Some(ds) = gpu.descriptor_set.clone() else {
+        let (Some(horizontal_set), Some(composite_set)) = (
+            gpu.descriptor_set.clone(),
+            gpu.composite_descriptor_set.clone(),
+        ) else {
             return PassOutcome::skipped("postprocess bloom descriptor set unavailable (#852)");
         };
         let pipeline = gpu.pipeline.clone();
         let render_pass = gpu.render_pass.clone();
 
         self.command_scratch.clear();
-        self.command_scratch.push(Command::BeginRenderPass(
-            crate::rhi::command::pass::render::RenderPassBeginInfo {
-                render_pass,
-                framebuffer,
-                render_area: Rect2D {
-                    offset: Offset2D { x: 0, y: 0 },
-                    extent: Extent2D { width, height },
+        // The source is sampled: it must be in ShaderReadOnlyOptimal before
+        // the draw. Every other sampling pass (fxaa, the bloom/dof/motion-blur
+        // postprocess effects) states this; this pass trusted the producer.
+        if let Some((old_layout, src_stage, src_access)) =
+            crate::render::passes::fxaa::sample_transition_barrier(
+                device.texture_layout(&source_texture),
+            )
+        {
+            self.command_scratch.push(Command::PipelineBarrier(
+                crate::rhi::sync::barrier::PipelineBarrier {
+                    src_stage,
+                    dst_stage: crate::rhi::PipelineStage::FRAGMENT_SHADER,
+                    memory_barriers: vec![],
+                    buffer_barriers: vec![],
+                    texture_barriers: vec![crate::rhi::sync::barrier::TextureBarrier {
+                        texture: source_texture,
+                        src_access,
+                        dst_access: crate::rhi::AccessFlags::SHADER_READ,
+                        old_layout,
+                        new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                        // The tracker is the authority on the real old layout.
+                        auto_layout: true,
+                        ..Default::default()
+                    }],
                 },
-                clear_values: vec![ClearValue::color(0.0, 0.0, 0.0, 1.0)],
-            },
-        ));
-        self.command_scratch
-            .push(Command::BindGraphicsPipeline(pipeline.clone()));
-        self.command_scratch.push(Command::BindDescriptorSets {
-            pipeline,
-            first_set: 0,
-            sets: vec![ds],
-        });
-        self.command_scratch.push(Command::SetViewport(Viewport {
-            x: 0.0,
-            y: 0.0,
-            width: width as f32,
-            height: height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        }));
-        self.command_scratch.push(Command::SetScissor(Rect2D {
-            offset: Offset2D { x: 0, y: 0 },
-            extent: Extent2D { width, height },
-        }));
-        self.command_scratch.push(Command::Draw {
-            vertex_count: 3,
-            instance_count: 1,
-            first_vertex: 0,
-            first_instance: 0,
-        });
-        self.command_scratch.push(Command::EndRenderPass);
+            ));
+        }
+        // One render-pass recording, used twice: the horizontal pass into the
+        // half-resolution intermediate and the vertical composite into the
+        // graph's output. They differ only in target, extent and descriptor.
+        let record_pass = |commands: &mut Vec<Command>,
+                           framebuffer: Framebuffer,
+                           extent: (u32, u32),
+                           set: DescriptorSet| {
+            let (pass_width, pass_height) = extent;
+            commands.push(Command::BeginRenderPass(
+                crate::rhi::command::pass::render::RenderPassBeginInfo {
+                    render_pass: render_pass.clone(),
+                    framebuffer,
+                    render_area: Rect2D {
+                        offset: Offset2D { x: 0, y: 0 },
+                        extent: Extent2D {
+                            width: pass_width,
+                            height: pass_height,
+                        },
+                    },
+                    clear_values: vec![ClearValue::color(0.0, 0.0, 0.0, 1.0)],
+                },
+            ));
+            commands.push(Command::BindGraphicsPipeline(pipeline.clone()));
+            commands.push(Command::BindDescriptorSets {
+                pipeline: pipeline.clone(),
+                first_set: 0,
+                sets: vec![set],
+            });
+            commands.push(Command::SetViewport(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: pass_width as f32,
+                height: pass_height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }));
+            commands.push(Command::SetScissor(Rect2D {
+                offset: Offset2D { x: 0, y: 0 },
+                extent: Extent2D {
+                    width: pass_width,
+                    height: pass_height,
+                },
+            }));
+            commands.push(Command::Draw {
+                vertex_count: 3,
+                instance_count: 1,
+                first_vertex: 0,
+                first_instance: 0,
+            });
+            commands.push(Command::EndRenderPass);
+        };
+        record_pass(
+            &mut self.command_scratch,
+            intermediate_framebuffer,
+            intermediate_extent,
+            horizontal_set,
+        );
+        record_pass(
+            &mut self.command_scratch,
+            framebuffer,
+            (width, height),
+            composite_set,
+        );
 
         for cmd in self.command_scratch.drain(..) {
             if !encoder.record(cmd) {
@@ -587,4 +908,65 @@ impl RenderPass for PostProcessBloomPass {
     fn set_enabled(&mut self, enabled: bool) {
         self.base.set_enabled(enabled);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The uniform bytes are the two vec4s in declaration order: a packing
+    /// mistake (stage written over params or reversed) would be caught here
+    /// rather than by a bloom that silently does nothing.
+    #[test]
+    fn the_uniform_bytes_are_the_two_vec4s_in_order() {
+        let bytes = bloom_uniform_bytes([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]);
+        let read = |i: usize| f32::from_le_bytes(bytes[i * 4..(i + 1) * 4].try_into().unwrap());
+        let values: Vec<f32> = (0..8).map(read).collect();
+        assert_eq!(values, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    /// Bug #372: the descriptor layout and the shader drifted apart once (the
+    /// shader read set 0 binding 2 that the layout did not declare). The WGSL
+    /// is what the committed SPIR-V is compiled from, so pin the Rust layout
+    /// to the bindings the shader declares.
+    #[test]
+    fn the_descriptor_layout_matches_the_bloom_shader_bindings() {
+        let source = include_str!("../../../assets/shaders/bloom.wgsl");
+        let mut declared: Vec<(u32, DescriptorType)> = Vec::new();
+        for line in source.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("@group(0) @binding(") else {
+                continue;
+            };
+            let Some((number, tail)) = rest.split_once(')') else {
+                continue;
+            };
+            let number: u32 = number.parse().expect("the binding number");
+            let ty = if tail.contains("texture_2d") {
+                DescriptorType::SampledTexture
+            } else if tail.contains("var<uniform>") {
+                DescriptorType::UniformBuffer
+            } else if tail.contains("sampler") {
+                DescriptorType::Sampler
+            } else {
+                panic!("unrecognised descriptor kind: {line}");
+            };
+            declared.push((number, ty));
+        }
+        declared.sort_by_key(|(number, _)| *number);
+        let layout: Vec<(u32, DescriptorType)> = bloom_descriptor_bindings()
+            .into_iter()
+            .map(|binding| (binding.binding, binding.ty))
+            .collect();
+        assert_eq!(
+            declared, layout,
+            "bloom.wgsl and the Rust descriptor layout must declare the same bindings"
+        );
+    }
+
+    // The old `the_bloom_pass_makes_its_write_visible_to_the_present` only
+    // re-asserted the constants of `bloom_dependencies()` against themselves;
+    // it could not catch a wrong dependency. The behavioural proof is the GPU
+    // pixel test (Tool/client_tests/tests/postprocess_bloom_pixels.rs), which
+    // reads back what the two recorded passes actually produced.
 }

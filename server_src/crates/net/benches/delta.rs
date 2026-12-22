@@ -32,6 +32,11 @@ fn entities(count: usize, tick: Tick) -> Vec<EntitySnapshot> {
                     Quatf::IDENTITY,
                     Vec3f::ONE,
                 ),
+                position_exact: rfs_core::world_position::WorldPosition::new(
+                    f64::from(i as f32 * 10.0 + drift),
+                    0.0,
+                    0.0,
+                ),
                 velocity: Vec3f::new(1.0, 0.0, 0.0),
                 angular_velocity: Vec3f::ZERO,
                 health: 1000.0,

@@ -21,6 +21,7 @@ fn ship_with_hit(hit: Option<HitMark>) -> ShipEntity {
         entity_id: EntityId::new(10),
         ship_class_id: 1,
         transform: Transform::IDENTITY,
+        position_exact: rfs_core::world_position::WorldPosition::ZERO,
         velocity: Vec3f::ZERO,
         angular_velocity: Vec3f::ZERO,
         health: 9000.0,

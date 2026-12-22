@@ -62,12 +62,19 @@ impl Fence {
             Some(ms) => std::time::Duration::from_millis(ms),
             None => FENCE_DEFAULT_WAIT,
         };
-        let deadline = std::time::Instant::now() + budget;
+        // `Instant + Duration` panics on overflow, and a practically infinite
+        // wait is a documented sentinel elsewhere. No deadline means "wait
+        // until signaled".
+        let deadline = std::time::Instant::now().checked_add(budget);
         loop {
             if self.signaled.load(Ordering::Acquire) {
                 return Ok(true);
             }
             let now = std::time::Instant::now();
+            let Some(deadline) = deadline else {
+                std::thread::sleep(FENCE_POLL);
+                continue;
+            };
             if now >= deadline {
                 return Ok(false);
             }

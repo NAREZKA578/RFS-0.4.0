@@ -69,10 +69,32 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
+// helloRequest builds the token hello line. The token is arbitrary text from
+// the token file (it may contain quotes, backslashes or newlines), so it is
+// encoded with json.Marshal instead of being pasted into a format string.
+func helloRequest(token string, proto uint32) ([]byte, error) {
+	req := struct {
+		Hello struct {
+			Token string `json:"token"`
+			Proto uint32 `json:"proto"`
+		} `json:"hello"`
+	}{}
+	req.Hello.Token = token
+	req.Hello.Proto = proto
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
 // hello sends the token hello and reads the ack.
 func (c *Client) hello() error {
-	req := fmt.Sprintf(`{"hello":{"token":"%s","proto":%d}}`+"\n", c.token, c.proto)
-	if _, err := c.conn.Write([]byte(req)); err != nil {
+	req, err := helloRequest(c.token, c.proto)
+	if err != nil {
+		return err
+	}
+	if _, err := c.conn.Write(req); err != nil {
 		return err
 	}
 	c.armRead()
@@ -312,8 +334,11 @@ func HealthCheck(addr, token string, proto uint32, timeout time.Duration) bool {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	br := bufio.NewReader(conn)
-	hello := fmt.Sprintf(`{"hello":{"token":"%s","proto":%d}}`+"\n", token, proto)
-	if _, err := conn.Write([]byte(hello)); err != nil {
+	hello, err := helloRequest(token, proto)
+	if err != nil {
+		return false
+	}
+	if _, err := conn.Write(hello); err != nil {
 		return false
 	}
 	if _, err := br.ReadString('\n'); err != nil {

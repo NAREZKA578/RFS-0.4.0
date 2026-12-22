@@ -85,7 +85,7 @@ fn d3d11_buffer_host_upload_roundtrip() {
 }
 
 #[test]
-fn d3d11_the_upload_refuses_a_device_only_buffer_instead_of_writing_nothing() {
+fn d3d11_the_upload_reaches_a_device_only_buffer_through_staging() {
     let Some(device) = open_d3d11_device() else {
         eprintln!("skip: D3D11 device unavailable");
         return;
@@ -96,15 +96,24 @@ fn d3d11_the_upload_refuses_a_device_only_buffer_instead_of_writing_nothing() {
     assert!(buffer.has_gpu_backing());
     assert!(!buffer.is_host_visible());
 
-    let error = device.upload_buffer(&buffer, &[0u8; 16]).expect_err(
-        "a device-only buffer has no upload path; the refusal has \
-                     to reach the caller rather than disappear into a \
-                     success-shaped no-op",
+    let data: Vec<u8> = (0..16).collect();
+    device.upload_buffer(&buffer, &data).expect(
+        "a device-only buffer is filled through a staging copy; refusing \
+         left every GPU-local buffer unuploadable",
     );
-    let text = format!("{error}");
+    // The staging copy must have LANDED, not merely returned Ok: the
+    // download goes through its own staging buffer, so this reads the real
+    // contents of the default-usage resource.
+    let bytes = device.download_buffer(&buffer, 0, 16).expect("readback");
+    assert_eq!(bytes, data, "the uploaded bytes must be in the buffer");
+    // WRITE_DISCARD semantics: the upload replaces the whole contents, so
+    // the tail beyond the written window reads as zero, not as leftovers.
+    let tail = device
+        .download_buffer(&buffer, 16, 48)
+        .expect("tail readback");
     assert!(
-        text.contains("no upload path"),
-        "the refusal should say why the upload is impossible, got: {text}"
+        tail.iter().all(|byte| *byte == 0),
+        "the unwritten tail must be zero after a full-content upload"
     );
 }
 
@@ -114,10 +123,8 @@ fn d3d11_device_only_buffer_contents_survive_a_download() {
         eprintln!("skip: D3D11 device unavailable");
         return;
     };
-    // A vertex buffer that a vertex stage pulled from cannot be fed by
-    // `upload_buffer` (no upload path), but its backing store is still
-    // readable through the staging download; zero fill is the content until
-    // something draws into it.
+    // A fresh device-only buffer is readable through the staging download;
+    // zero fill is its content until something writes into it.
     let buffer = device
         .create_buffer(256, BufferUsage::VERTEX, false)
         .expect("the download-test vertex buffer must be created");
@@ -185,25 +192,21 @@ fn d3d11_texture_creation_roundtrip() {
     let view = device.create_texture_view(&texture2, &view_desc).unwrap();
     assert!(view.has_gpu_backing());
 
-    // Sharing the texture's handle also means the view adds no tracked entry
-    // of its own: registering one under a second handle is exactly the defect
-    // shape the audit fixed.
+    // A view is its own COM object, tracked on top of its texture. The old
+    // contract shared the texture's handle and is gone: per-layer/per-mip
+    // views need distinct objects.
     assert_eq!(
         device.tracked_object_count(),
-        before + 1,
-        "the view must not add a tracked entry - a view and its texture share \
-         one handle in D3D11"
+        before + 2,
+        "the texture and its view are two tracked objects"
     );
 
-    // Releasing the view must not touch the texture: in D3D11 the view owns no
-    // object of its own, so freeing it cannot shorten the texture's life.
+    // Releasing the view frees the view, never the texture the caller owns.
     device.release_texture_view(&view);
     assert_eq!(
         device.tracked_object_count(),
         before + 1,
-        "release_texture_view must be a no-op: removing the shared entry would \
-         kill a texture the caller still owns, and the wrong pixel would show up \
-         much later"
+        "release_texture_view removes the view only"
     );
     device.release_texture(&texture2);
     assert_eq!(device.tracked_object_count(), before);
@@ -244,6 +247,61 @@ fn d3d11_texture_upload_download_roundtrip() {
         read_back, data,
         "the bytes that were uploaded must come back; a readback of zeros is a \
          successful-looking wrong answer"
+    );
+}
+
+#[test]
+fn d3d11_block_compressed_texture_upload_download_roundtrip() {
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
+    // D6: a row of a block-compressed image is one BLOCK tall. Counting texel
+    // rows read past the staging texture; the byte-exact round trip pins the
+    // block-row geometry.
+    let texture = device
+        .create_texture(
+            16,
+            16,
+            1,
+            Format::BC1_RGB_UNORM,
+            TextureUsage::SAMPLED | TextureUsage::TRANSFER_SRC,
+            1,
+        )
+        .expect("the compressed upload texture must be created");
+    let data: Vec<u8> = (0..128u32).map(|i| (i * 37 % 251) as u8).collect();
+    device
+        .upload_texture(&texture, &data)
+        .expect("the compressed upload must succeed");
+    let read_back = device
+        .download_texture(&texture, 0, 0)
+        .expect("compressed readback");
+    assert_eq!(read_back, data, "D6: block rows, not texel rows");
+}
+
+#[test]
+fn d3d11_upload_refuses_data_longer_than_the_mip_chain() {
+    let Some(device) = open_d3d11_device() else {
+        eprintln!("skip: D3D11 device unavailable");
+        return;
+    };
+    let texture = device
+        .create_texture(
+            8,
+            8,
+            1,
+            Format::RGBA8_UNORM,
+            TextureUsage::SAMPLED | TextureUsage::TRANSFER_SRC,
+            1,
+        )
+        .expect("the upload texture must be created");
+    let exact = vec![0u8; 8 * 8 * 4];
+    device.upload_texture(&texture, &exact).unwrap();
+    let mut longer = exact;
+    longer.extend_from_slice(&[0u8; 4]);
+    assert!(
+        device.upload_texture(&texture, &longer).is_err(),
+        "D9: the upload contract is exact; extra bytes hide a layout mistake"
     );
 }
 

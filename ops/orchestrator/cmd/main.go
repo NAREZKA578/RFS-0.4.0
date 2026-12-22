@@ -12,12 +12,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	supervisor "rfs-orchestrator"
@@ -41,9 +46,9 @@ func main() {
 	flag.StringVar(&opts.serverBin, "server", "", "default path to the RFS server binary")
 	flag.StringVar(&opts.configFile, "config", "", "default path to a server config file")
 	flag.BoolVar(&opts.verbose, "v", false, "verbose logging")
-	flag.BoolVar(&opts.autoRestart, "auto-restart", false, "auto-restart servers on unexpected exit")
-	flag.DurationVar(&opts.restartDelay, "restart-delay", 5*time.Second, "delay between auto-restart attempts")
-	flag.IntVar(&opts.maxRestarts, "max-restarts", 3, "maximum auto-restart attempts (0 = unlimited)")
+	flag.BoolVar(&opts.autoRestart, "auto-restart", false, "auto-restart servers on unexpected exit (supervised dashboard only; a detached start is not watched)")
+	flag.DurationVar(&opts.restartDelay, "restart-delay", 5*time.Second, "delay between auto-restart attempts (supervised dashboard only)")
+	flag.IntVar(&opts.maxRestarts, "max-restarts", 3, "maximum auto-restart attempts (0 = unlimited; supervised dashboard only)")
 	flag.BoolVar(&opts.ui, "ui", false, "launch the interactive terminal dashboard")
 	flag.Parse()
 
@@ -115,16 +120,10 @@ func main() {
 		fmt.Printf("stopped profile %q\n", name)
 
 	case "stop-all":
-		names, err := store.List()
-		if err != nil {
-			fatal(fmt.Errorf("listing profiles: %w", err))
+		if err := stopAllProfiles(sup, store); err != nil {
+			fatal(err)
 		}
-		for _, name := range names {
-			if err := stopProfile(sup, store, name); err != nil {
-				fmt.Fprintf(os.Stderr, "  %s: %v\n", name, err)
-			}
-		}
-		fmt.Println("stopped all profiles")
+		fmt.Println("stopped all running profiles")
 
 	case "kill":
 		name := "default"
@@ -137,16 +136,10 @@ func main() {
 		fmt.Printf("killed profile %q\n", name)
 
 	case "kill-all":
-		names, err := store.List()
-		if err != nil {
-			fatal(fmt.Errorf("listing profiles: %w", err))
+		if err := killAllProfiles(sup, store); err != nil {
+			fatal(err)
 		}
-		for _, name := range names {
-			if err := killProfile(sup, name); err != nil {
-				fmt.Fprintf(os.Stderr, "  %s: %v\n", name, err)
-			}
-		}
-		fmt.Println("killed all profiles")
+		fmt.Println("killed all running profiles")
 
 	case "restart":
 		name := "default"
@@ -163,55 +156,14 @@ func main() {
 		fmt.Printf("restarted profile %q (pid %d)\n", name, info.PID)
 
 	case "restart-all":
-		profiles, err := store.List()
-		if err != nil {
-			fatal(fmt.Errorf("listing profiles: %w", err))
-		}
-		for _, name := range profiles {
-			if err := stopProfile(sup, store, name); err != nil {
-				fmt.Fprintf(os.Stderr, "warning stopping %q: %v\n", name, err)
-			}
-			info, err := startDetached(sup, store, name, opts)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "error restarting %q: %v\n", name, err)
-				continue
-			}
-			fmt.Printf("restarted profile %q (pid %d)\n", name, info.PID)
+		if err := restartAllProfiles(sup, store, opts); err != nil {
+			fatal(err)
 		}
 
 	case "list":
-		profiles, err := store.List()
-		if err != nil {
-			fatal(fmt.Errorf("listing profiles: %w", err))
+		if err := listProfiles(sup, store, os.Stdout, os.Stderr); err != nil {
+			fatal(err)
 		}
-		if len(profiles) == 0 {
-			fmt.Println("no profiles")
-			return
-		}
-		sort.Strings(profiles)
-		rows := make([]supervisor.ProfileRow, 0, len(profiles))
-		for _, pname := range profiles {
-			p, err := store.Load(pname)
-			if err != nil {
-				continue
-			}
-			info := sup.ProfileStatus(&p)
-			rows = append(rows, supervisor.ProfileRow{
-				Name:        pname,
-				State:       info.State,
-				PID:         info.PID,
-				Addr:        orDash(info.Addr),
-				Uptime:      uptimeOrDash(info.Uptime),
-				MemMB:       info.MemMB,
-				CPU:         info.CPUPercent,
-				BinPath:     p.BinPath,
-				Config:      p.Config,
-				WorkDir:     p.WorkDir,
-				ControlPort: p.ControlPort,
-				Tags:        p.Tags,
-			})
-		}
-		supervisor.PrintProfiles(os.Stdout, rows)
 
 	case "status":
 		name := "default"
@@ -228,37 +180,9 @@ func main() {
 			info.RestartCount, info.HealthFails, info.HealthOK, info.ControlPort, info.MatchState, info.Players)
 
 	case "status-all":
-		profiles, err := store.List()
-		if err != nil {
-			fatal(fmt.Errorf("listing profiles: %w", err))
+		if err := statusAllProfiles(sup, store, os.Stdout, os.Stderr); err != nil {
+			fatal(err)
 		}
-		rows := make([]supervisor.ProfileRow, 0, len(profiles))
-		for _, name := range profiles {
-			p, err := store.Load(name)
-			if err != nil {
-				continue
-			}
-			info := sup.ProfileStatus(&p)
-			if info.State == "stopped" {
-				continue
-			}
-			rows = append(rows, supervisor.ProfileRow{
-				Name:        name,
-				State:       info.State,
-				PID:         info.PID,
-				Addr:        orDash(info.Addr),
-				Uptime:      uptimeOrDash(info.Uptime),
-				MemMB:       info.MemMB,
-				CPU:         info.CPUPercent,
-				ControlPort: info.ControlPort,
-			})
-		}
-		if len(rows) == 0 {
-			fmt.Println("no running profiles")
-			return
-		}
-		sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
-		supervisor.PrintProfiles(os.Stdout, rows)
 
 	case "health":
 		name := "default"
@@ -345,22 +269,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: say-all <text>\n")
 			os.Exit(2)
 		}
-		text := strings.Join(args[1:], " ")
-		names, err := store.List()
-		if err != nil {
-			fatal(fmt.Errorf("listing profiles: %w", err))
-		}
-		sort.Strings(names)
-		any := false
-		for _, name := range names {
-			if _, err := sup.ExecCommand(name, "say", []string{text}); err != nil {
-				continue
-			}
-			fmt.Printf("  %s: queued\n", name)
-			any = true
-		}
-		if !any {
-			fmt.Println("  no running profiles")
+		if err := sayAllProfiles(sup, store, strings.Join(args[1:], " ")); err != nil {
+			fatal(err)
 		}
 
 	case "profile-create":
@@ -404,19 +314,15 @@ func main() {
 			os.Exit(2)
 		}
 		name := args[1]
-		if sup.IsRunning(name) {
+		if profileRunning(sup, name) {
 			fmt.Fprintf(os.Stderr, "error: profile %q is running; stop it first\n", name)
 			os.Exit(2)
 		}
-		if _, err := sup.ReadPID(name); err == nil {
-			fmt.Fprintf(os.Stderr, "error: profile %q is running; stop it first\n", name)
-			os.Exit(2)
-		}
-		if err := store.Delete(name); err != nil {
-			fmt.Fprintf(os.Stderr, "error: deleting profile: %v\n", err)
+		if err := deleteProfile(sup, store, name); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-		_ = os.Remove(sup.PIDFile(name))
+		sup.RemoveStalePID(name)
 		_ = os.Remove(sup.LogFile(name))
 		fmt.Printf("deleted profile %q\n", name)
 
@@ -450,8 +356,8 @@ func main() {
 		case "config":
 			p.Config = value
 		case "control_port":
-			var port uint16
-			if _, err := fmt.Sscanf(value, "%d", &port); err != nil {
+			port, err := parseControlPort(value)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "error: invalid control_port %q: %v\n", value, err)
 				os.Exit(2)
 			}
@@ -461,8 +367,8 @@ func main() {
 		case "auto_restart":
 			p.AutoRestart = value == "true" || value == "1"
 		case "max_restarts":
-			var n int
-			if _, err := fmt.Sscanf(value, "%d", &n); err != nil {
+			n, err := parseMaxRestarts(value)
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "error: invalid max_restarts %q: %v\n", value, err)
 				os.Exit(2)
 			}
@@ -505,6 +411,9 @@ func main() {
 		}
 		fmt.Printf("set %s=%s on profile %q\n", key, value, name)
 
+	case "version":
+		fmt.Println(versionReport())
+
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command %q\n", args[0])
 		supervisor.PrintUsage(os.Stderr)
@@ -517,7 +426,7 @@ var knownCommands = map[string]bool{
 	"status": true, "perf": true, "net": true, "players": true,
 	"config": true, "log": true, "watch": true, "audit": true,
 	"say": true, "kick": true, "stop": true, "reload": true,
-	"ban": true, "unban": true, "banlist": true,
+	"ban": true, "unban": true, "banlist": true, "rotate_token": true,
 	"end_match": true, "start_match": true, "restart_match": true,
 }
 
@@ -575,25 +484,44 @@ func prepareProfile(p *supervisor.Profile) error {
 	return nil
 }
 
+// loadProfileForStart loads a stored profile, creating it from the global
+// flags on first use. Only a missing file means "first use": any other load
+// error (corrupt JSON, name mismatch) is returned, so a broken profile is not
+// silently overwritten by the defaults.
+func loadProfileForStart(store *supervisor.Store, name string, opts options) (supervisor.Profile, error) {
+	p, err := store.Load(name)
+	if err == nil {
+		return p, nil
+	}
+	if !os.IsNotExist(err) {
+		return supervisor.Profile{}, fmt.Errorf("loading profile %q: %w", name, err)
+	}
+	if opts.serverBin == "" {
+		return supervisor.Profile{}, fmt.Errorf("profile %q not found and no server binary configured (--server)", name)
+	}
+	p = supervisor.DefaultProfile(name, opts.serverBin)
+	p.Config = opts.configFile
+	p.AutoRestart = opts.autoRestart
+	p.MaxRestarts = opts.maxRestarts
+	if opts.restartDelay > 0 {
+		p.RestartDelay = opts.restartDelay
+	}
+	return p, nil
+}
+
 // startProfile starts a stored profile, creating it from the global flags on
 // first use.
 func startProfile(sup *supervisor.Supervisor, store *supervisor.Store, name string, opts options) error {
-	if sup.IsRunning(name) {
+	// Fast pre-check for the common case. Start repeats it authoritatively
+	// under the start lock against the PID record, so a detached server
+	// started by a previous CLI run is covered there too.
+	if profileRunning(sup, name) {
 		return fmt.Errorf("profile %q is already running", name)
 	}
 
-	p, err := store.Load(name)
+	p, err := loadProfileForStart(store, name, opts)
 	if err != nil {
-		if opts.serverBin == "" {
-			return fmt.Errorf("profile %q not found and no server binary configured (--server)", name)
-		}
-		p = supervisor.DefaultProfile(name, opts.serverBin)
-		p.Config = opts.configFile
-		p.AutoRestart = opts.autoRestart
-		p.MaxRestarts = opts.maxRestarts
-		if opts.restartDelay > 0 {
-			p.RestartDelay = opts.restartDelay
-		}
+		return err
 	}
 
 	if err := prepareProfile(&p); err != nil {
@@ -613,18 +541,9 @@ func startDetached(sup *supervisor.Supervisor, store *supervisor.Store, name str
 		return info, fmt.Errorf("profile %q is already running (pid %d)", name, info.PID)
 	}
 
-	p, err := store.Load(name)
+	p, err := loadProfileForStart(store, name, opts)
 	if err != nil {
-		if opts.serverBin == "" {
-			return supervisor.PIDInfo{}, fmt.Errorf("profile %q not found and no server binary configured (--server)", name)
-		}
-		p = supervisor.DefaultProfile(name, opts.serverBin)
-		p.Config = opts.configFile
-		p.AutoRestart = opts.autoRestart
-		p.MaxRestarts = opts.maxRestarts
-		if opts.restartDelay > 0 {
-			p.RestartDelay = opts.restartDelay
-		}
+		return supervisor.PIDInfo{}, err
 	}
 
 	if err := prepareProfile(&p); err != nil {
@@ -633,31 +552,203 @@ func startDetached(sup *supervisor.Supervisor, store *supervisor.Store, name str
 	if err := store.Save(p); err != nil {
 		return supervisor.PIDInfo{}, fmt.Errorf("saving profile: %w", err)
 	}
+	warnDetachedRestartFlags(os.Stderr, &p)
 	return sup.StartDetached(name, &p, "")
 }
 
+// warnDetachedRestartFlags says plainly that auto-restart settings cannot
+// work for a detached start: the process outlives this CLI and nobody watches
+// it, so --auto-restart/--max-restarts/--restart-delay only take effect under
+// the supervised dashboard. The values are still stored in the profile for a
+// later dashboard run, which is why this is a warning and not a refusal.
+func warnDetachedRestartFlags(w io.Writer, p *supervisor.Profile) {
+	if !p.AutoRestart {
+		return
+	}
+	fmt.Fprintf(w,
+		"warning: profile %q has auto-restart enabled, but a detached start is not supervised: "+
+			"nothing observes the process after this command exits. "+
+			"--auto-restart/--max-restarts/--restart-delay take effect only in the dashboard (--ui).\n",
+		p.Name)
+}
+
 // stopProfile stops a profile whether this process manages it or it was
-// started detached by a previous run.
+// started detached by a previous run. The managed Stop goes first because it
+// also cancels a pending auto-restart; the detached-server path applies only
+// when there is nothing to stop.
 func stopProfile(sup *supervisor.Supervisor, store *supervisor.Store, name string) error {
-	if sup.IsRunning(name) {
-		return sup.Stop(name)
+	err := sup.Stop(name)
+	if err == nil {
+		return nil
 	}
-	if _, err := sup.ReadPID(name); err != nil {
-		return fmt.Errorf("profile %q is not running", name)
+	if !errors.Is(err, supervisor.ErrNotRunning) {
+		return err
 	}
-	p, err := store.Load(name)
-	if err != nil {
-		return fmt.Errorf("profile %q not found: %w", name, err)
+	if _, pidErr := sup.ReadPID(name); pidErr != nil {
+		return err
+	}
+	p, loadErr := store.Load(name)
+	if loadErr != nil {
+		return fmt.Errorf("profile %q not found: %w", name, loadErr)
 	}
 	return sup.StopDetached(&p, 30*time.Second)
 }
 
 // killProfile kills the profile's process whether managed or detached.
 func killProfile(sup *supervisor.Supervisor, name string) error {
-	if sup.IsRunning(name) {
-		return sup.Kill(name)
+	err := sup.Kill(name)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, supervisor.ErrNotRunning) {
+		return err
 	}
 	return sup.KillDetached(name)
+}
+
+// deleteProfile removes a stopped profile. A pending auto-restart is
+// cancelled first: deleting the file would not stop the scheduled start, and
+// the profile would come back as soon as the delay expired.
+func deleteProfile(sup *supervisor.Supervisor, store *supervisor.Store, name string) error {
+	if profileRunning(sup, name) {
+		return fmt.Errorf("profile %q is running; stop it first", name)
+	}
+	if err := sup.Stop(name); err != nil && !errors.Is(err, supervisor.ErrNotRunning) {
+		return err
+	}
+	// Stop can win over a restart that had already claimed the profile and
+	// left a new instance behind; deleting under it would orphan the server.
+	if profileRunning(sup, name) {
+		return fmt.Errorf("profile %q is running; stop it first", name)
+	}
+	return store.Delete(name)
+}
+
+// profileRunning reports whether a profile has a live server: managed by this
+// process or recorded as a detached PID.
+func profileRunning(sup *supervisor.Supervisor, name string) bool {
+	if sup.IsRunning(name) {
+		return true
+	}
+	_, err := sup.ReadPID(name)
+	return err == nil
+}
+
+// stopAllProfiles stops every running profile and reports all failures
+// instead of printing them and exiting 0. Stopped profiles are skipped, not
+// treated as errors.
+func stopAllProfiles(sup *supervisor.Supervisor, store *supervisor.Store) error {
+	names, err := store.List()
+	if err != nil {
+		return fmt.Errorf("listing profiles: %w", err)
+	}
+	var errs []error
+	for _, name := range names {
+		if !profileRunning(sup, name) {
+			continue
+		}
+		if err := stopProfile(sup, store, name); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// killAllProfiles kills every running profile and reports all failures.
+func killAllProfiles(sup *supervisor.Supervisor, store *supervisor.Store) error {
+	names, err := store.List()
+	if err != nil {
+		return fmt.Errorf("listing profiles: %w", err)
+	}
+	var errs []error
+	for _, name := range names {
+		if !profileRunning(sup, name) {
+			continue
+		}
+		if err := killProfile(sup, name); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// restartAllProfiles restarts only profiles that are running. A stopped
+// profile stays stopped: restart-all is not start-all.
+func restartAllProfiles(sup *supervisor.Supervisor, store *supervisor.Store, opts options) error {
+	names, err := store.List()
+	if err != nil {
+		return fmt.Errorf("listing profiles: %w", err)
+	}
+	var errs []error
+	for _, name := range names {
+		if !profileRunning(sup, name) {
+			continue
+		}
+		if err := stopProfile(sup, store, name); err != nil {
+			errs = append(errs, fmt.Errorf("stopping %s: %w", name, err))
+			continue
+		}
+		info, err := startDetached(sup, store, name, opts)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("starting %s: %w", name, err))
+			continue
+		}
+		fmt.Printf("restarted profile %q (pid %d)\n", name, info.PID)
+	}
+	return errors.Join(errs...)
+}
+
+// sayAllProfiles announces text to every running profile and reports the
+// per-profile failures. It used to `continue` silently, so a failed
+// announcement looked like one that was never attempted.
+func sayAllProfiles(sup *supervisor.Supervisor, store *supervisor.Store, text string) error {
+	names, err := store.List()
+	if err != nil {
+		return fmt.Errorf("listing profiles: %w", err)
+	}
+	sort.Strings(names)
+	any := false
+	var errs []error
+	for _, name := range names {
+		if !profileRunning(sup, name) {
+			continue
+		}
+		any = true
+		if _, err := sup.ExecCommand(name, "say", []string{text}); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			continue
+		}
+		fmt.Printf("  %s: queued\n", name)
+	}
+	if !any {
+		fmt.Println("  no running profiles")
+	}
+	return errors.Join(errs...)
+}
+
+// parseControlPort accepts exactly a decimal port in 1..65535. Sscanf used to
+// accept "7778мусор" by stopping after the digits.
+func parseControlPort(value string) (uint16, error) {
+	n, err := strconv.ParseUint(value, 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("must be a decimal number 1..65535")
+	}
+	if n == 0 {
+		return 0, fmt.Errorf("must be 1..65535")
+	}
+	return uint16(n), nil
+}
+
+// parseMaxRestarts accepts exactly a decimal number >= 0.
+func parseMaxRestarts(value string) (int, error) {
+	n, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("must be a decimal number >= 0")
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("must be >= 0")
+	}
+	return n, nil
 }
 
 // fatal prints an error and exits nonzero.
@@ -672,6 +763,83 @@ func uptimeOrDash(d time.Duration) string {
 		return "-"
 	}
 	return d.Round(time.Second).String()
+}
+
+// listProfiles prints every stored profile. A profile that cannot be loaded is
+// named in a warning instead of being silently dropped from the table.
+func listProfiles(sup *supervisor.Supervisor, store *supervisor.Store, out, warn io.Writer) error {
+	profiles, err := store.List()
+	if err != nil {
+		return fmt.Errorf("listing profiles: %w", err)
+	}
+	if len(profiles) == 0 {
+		fmt.Fprintln(out, "no profiles")
+		return nil
+	}
+	sort.Strings(profiles)
+	rows := make([]supervisor.ProfileRow, 0, len(profiles))
+	for _, pname := range profiles {
+		p, err := store.Load(pname)
+		if err != nil {
+			fmt.Fprintf(warn, "warning: skipping profile %q: %v\n", pname, err)
+			continue
+		}
+		info := sup.ProfileStatus(&p)
+		rows = append(rows, supervisor.ProfileRow{
+			Name:        pname,
+			State:       info.State,
+			PID:         info.PID,
+			Addr:        orDash(info.Addr),
+			Uptime:      uptimeOrDash(info.Uptime),
+			MemMB:       info.MemMB,
+			CPU:         info.CPUPercent,
+			BinPath:     p.BinPath,
+			Config:      p.Config,
+			WorkDir:     p.WorkDir,
+			ControlPort: p.ControlPort,
+			Tags:        p.Tags,
+		})
+	}
+	supervisor.PrintProfiles(out, rows)
+	return nil
+}
+
+// statusAllProfiles prints one row per running profile. Like listProfiles, it
+// warns about unreadable profile files instead of skipping them silently.
+func statusAllProfiles(sup *supervisor.Supervisor, store *supervisor.Store, out, warn io.Writer) error {
+	profiles, err := store.List()
+	if err != nil {
+		return fmt.Errorf("listing profiles: %w", err)
+	}
+	rows := make([]supervisor.ProfileRow, 0, len(profiles))
+	for _, name := range profiles {
+		p, err := store.Load(name)
+		if err != nil {
+			fmt.Fprintf(warn, "warning: skipping profile %q: %v\n", name, err)
+			continue
+		}
+		info := sup.ProfileStatus(&p)
+		if info.State == "stopped" {
+			continue
+		}
+		rows = append(rows, supervisor.ProfileRow{
+			Name:        name,
+			State:       info.State,
+			PID:         info.PID,
+			Addr:        orDash(info.Addr),
+			Uptime:      uptimeOrDash(info.Uptime),
+			MemMB:       info.MemMB,
+			CPU:         info.CPUPercent,
+			ControlPort: info.ControlPort,
+		})
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(out, "no running profiles")
+		return nil
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
+	supervisor.PrintProfiles(out, rows)
+	return nil
 }
 
 // runDashboard wires the supervisor to the interactive dashboard.
@@ -709,12 +877,12 @@ func runDashboard(sup *supervisor.Supervisor, store *supervisor.Store, opts opti
 			}
 			return fmt.Sprintf("started profile %q", name), nil
 		case "stop":
-			if err := sup.Stop(name); err != nil {
+			if err := stopProfile(sup, store, name); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("stopped profile %q", name), nil
 		case "kill":
-			if err := sup.Kill(name); err != nil {
+			if err := killProfile(sup, name); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("killed profile %q", name), nil
@@ -745,27 +913,57 @@ func runDashboard(sup *supervisor.Supervisor, store *supervisor.Store, opts opti
 	})
 
 	ui.SetDeleteProfileCallback(func(name string) error {
-		if sup.IsRunning(name) {
-			return fmt.Errorf("profile %q is running; stop it first", name)
-		}
-		return store.Delete(name)
+		return deleteProfile(sup, store, name)
 	})
 
 	ui.SetCommandCallback(func(line string) (string, error) {
 		return runUICommand(ui, sup, store, opts, line)
 	})
 
+	refresher := &dashboardRefresher{}
 	ui.SetRefreshCallback(func() {
-		refreshDashboard(sup, store, ui)
+		// A new refresher per dashboard replaces the old plain call: the
+		// ticker, F5 and post-command refreshes may overlap.
+		refresher.refresh(sup, store, ui)
 	})
 
 	// Give the tview loop a moment to start, then draw the first snapshot.
 	go func() {
 		time.Sleep(300 * time.Millisecond)
-		refreshDashboard(sup, store, ui)
+		refresher.refresh(sup, store, ui)
 	}()
 
 	return ui.Run()
+}
+
+// dashboardRefresher serializes dashboard refreshes. The 2 s ticker, F5 and
+// the refresh after every command all request one, possibly from different
+// goroutines; without serialization an older snapshot could be drawn after a
+// newer one. Each request bumps a generation, and a run that finds a newer
+// request while it was collecting drops its snapshot instead of overwriting.
+type dashboardRefresher struct {
+	mu  sync.Mutex
+	gen uint64
+}
+
+func (r *dashboardRefresher) refresh(sup *supervisor.Supervisor, store *supervisor.Store, ui *supervisor.UI) {
+	r.mu.Lock()
+	r.gen++
+	gen := r.gen
+	r.mu.Unlock()
+
+	rows, statuses, err := collectDashboard(sup, store)
+	if err != nil {
+		ui.SetError(fmt.Sprintf("list profiles: %v", err))
+		return
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if gen != r.gen {
+		return // overtaken by a newer request
+	}
+	ui.UpdateProfiles(rows, statuses)
 }
 
 // runUICommand handles one line typed into the dashboard command bar.
@@ -816,14 +1014,14 @@ func runUICommand(ui *supervisor.UI, sup *supervisor.Supervisor, store *supervis
 
 	case "stop":
 		name := profileOrSelected(ui, args)
-		if err := sup.Stop(name); err != nil {
+		if err := stopProfile(sup, store, name); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("stopped profile %q", name), nil
 
 	case "kill":
 		name := profileOrSelected(ui, args)
-		if err := sup.Kill(name); err != nil {
+		if err := killProfile(sup, name); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("killed profile %q", name), nil
@@ -844,10 +1042,7 @@ func runUICommand(ui *supervisor.UI, sup *supervisor.Supervisor, store *supervis
 
 	case "delete":
 		name := profileOrSelected(ui, args)
-		if sup.IsRunning(name) {
-			return "", fmt.Errorf("profile %q is running; stop it first", name)
-		}
-		if err := store.Delete(name); err != nil {
+		if err := deleteProfile(sup, store, name); err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("deleted profile %q", name), nil
@@ -926,12 +1121,15 @@ func runControlCommand(sup *supervisor.Supervisor, name, command string, args []
 	return string(out), nil
 }
 
-// refreshDashboard reloads profiles and their live status into the UI.
-func refreshDashboard(sup *supervisor.Supervisor, store *supervisor.Store, ui *supervisor.UI) {
+// collectDashboard builds the profile table and the detail snapshots. A
+// profile managed by this process reports through Status (it knows health and
+// restart counters); a detached server reports through ProfileStatus, which
+// reads the PID record and the control port - the same sources the CLI uses.
+// The old dashboard only asked Status, so a detached server looked stopped.
+func collectDashboard(sup *supervisor.Supervisor, store *supervisor.Store) ([]supervisor.ProfileRow, map[string]*supervisor.StatusInfo, error) {
 	names, err := store.List()
 	if err != nil {
-		ui.SetError(fmt.Sprintf("list profiles: %v", err))
-		return
+		return nil, nil, err
 	}
 	sort.Strings(names)
 
@@ -954,7 +1152,11 @@ func refreshDashboard(sup *supervisor.Supervisor, store *supervisor.Store, ui *s
 			ControlPort: p.ControlPort,
 			Tags:        p.Tags,
 		}
-		if info, err := sup.Status(name); err == nil {
+		info, err := sup.Status(name)
+		if err != nil {
+			info = sup.ProfileStatus(&p)
+		}
+		if info.State != "stopped" {
 			row.State = info.State
 			row.PID = info.PID
 			row.Addr = orDash(info.Addr)
@@ -963,13 +1165,10 @@ func refreshDashboard(sup *supervisor.Supervisor, store *supervisor.Store, ui *s
 			row.CPU = info.CPUPercent
 			st := info
 			statuses[name] = &st
-		} else if sup.IsRunning(name) {
-			row.State = "starting"
 		}
 		rows = append(rows, row)
 	}
-
-	ui.UpdateProfiles(rows, statuses)
+	return rows, statuses, nil
 }
 
 func orDash(s string) string {
@@ -985,4 +1184,22 @@ func mustJSON(v interface{}) []byte {
 		return []byte("{}")
 	}
 	return data
+}
+
+// versionReport names the running build: the module version plus the VCS
+// revision when the build had one. Operators hunting a stale binary need it.
+func versionReport() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "rfs-orchestrator (build info unavailable)"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "rfs-orchestrator %s", info.Main.Version)
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision", "vcs.time", "vcs.modified":
+			fmt.Fprintf(&b, "\n  %s=%s", s.Key, s.Value)
+		}
+	}
+	return b.String()
 }

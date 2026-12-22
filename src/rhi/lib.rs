@@ -5,10 +5,16 @@
 //! A hardware abstraction for 3D rendering. Windows-only.
 //!
 //! ## Supported APIs (the honest list, bug №796)
-//! - **Vulkan 1.3** — the only backend that renders: instance, device,
-//!   memory, present, command recording, pipeline cache.
-//! - **Direct3D 12 / Direct3D 11** — skeletons; creation returns
-//!   `NotSupported`.
+//! - **Vulkan 1.3** — instance, device, memory, present, command recording,
+//!   pipeline cache.
+//! - **Direct3D 12** and **Direct3D 11** (Windows) — both create a real device
+//!   and present to a window; resources, descriptors and command recording are
+//!   implemented per backend. An operation a backend does not implement
+//!   returns [`RhiError::NotSupported`], never a silent success.
+//!
+//! Backends are compiled behind the `vulkan`, `d3d12` and `d3d11` cargo
+//! features (all on by default). A disabled backend is absent from the build,
+//! and [`backend::create_backend`] reports `NoBackendForApi` for it.
 //!
 //! ## Features
 //! - Memory management (GPU allocators, mapped buffers)
@@ -66,12 +72,14 @@ pub use backend::Backend;
 
 /// Re-exported from the Vulkan backend so tests and the debug overlay can read the
 /// validation error count without depending on which backend is active. Bug №292.
+#[cfg(feature = "vulkan")]
 pub use backend::vulkan::validation_error_count;
 
 /// Whether the validation layer is genuinely loaded. Bug №297.
 ///
 /// Pairs with [`validation_error_count`]: a zero error count is only meaningful
 /// when this is `true`.
+#[cfg(feature = "vulkan")]
 pub use backend::vulkan::validation_layer_active;
 #[allow(ambiguous_glob_reexports)]
 pub use command::*;

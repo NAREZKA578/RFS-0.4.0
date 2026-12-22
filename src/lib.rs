@@ -15,10 +15,13 @@
 //! - Direct3D 12 / Direct3D 11 — skeletons returning NotSupported.
 //!
 //! ## Architecture
-//! The render graph declares many passes; the live frame today is drawn
-//! by the geometry pass with the water and sky draws on top of it. The
-//! other passes listed in `src/render/mod.rs` are declared scaffolding
-//! the live configuration does not execute yet.
+//! The render graph declares many passes; the live frame draws the sky and
+//! the water surface first, then the lit opaque scene through the forward+
+//! pass (clustered lights, cascaded shadows), then the transparent pass and
+//! the post chain. `RFS_GEOMETRY_PATH=1` restores the older frame where the
+//! geometry pass owned the whole picture. The other passes listed in
+//! `src/render/mod.rs` are declared scaffolding the live configuration does
+//! not execute yet.
 
 // The render scaffolding predates the CI lint gate. These style lints are
 // recorded here (not silenced case-by-case) so `clippy -D warnings` catches
@@ -44,6 +47,12 @@ pub mod render;
 // The server link: a bridge between the game loop and `rfs_net`'s client.
 // The render thread never awaits; the net thread owns the reactor.
 pub mod net;
+
+// The sound engine: buses with per-group volume, spatialisation and a
+// bounded voice pool. It renders through an `AudioOutput`; on Windows the
+// real WASAPI endpoint is opened (with its own device thread and a bounded
+// ring), and the null device is the honest fallback when no device opens.
+pub mod audio;
 
 // The server's world as the render loop sees it: the snapshot -> scene
 // mapping that makes connecting actually change what is on the screen.

@@ -55,59 +55,13 @@ pub const SHADOW_MAP_RESOURCE: &str = "shadow_map";
 
 /// Shadow map configuration.
 ///
-/// Bug #129: this is the shadow-pass config consumed by [`ShadowPass`]. A
-/// separate `ShadowConfig` exists in [`crate::render::lighting::shadows`] for the
-/// lighting module with different fields; the two are not interchangeable.
-#[derive(Debug, Clone)]
-pub struct ShadowConfig {
-    /// The size of the shadow map, in pixels.
-    ///
-    /// The square, because a shadow map is a projection of the light's view
-    /// and a square one keeps the projection's aspect at 1 — the same texture
-    /// sampled by pixels that are not square would need the aspect corrected
-    /// twice, once in the projection and once in the lookup.
-    pub resolution: u32,
-    /// How many maps the light gets.
-    ///
-    /// One for a point light: its shadow is a perspective frustum, and the
-    /// whole thing fits in one map.
-    ///
-    /// Several for a **directional** light: the shadow of a distant sun is
-    /// parallel, and one map covering everything would spend its resolution
-    /// on the far plane, where the shadow is a few pixels wide. So the
-    /// camera's frustum is cut into slices by distance, and each slice gets
-    /// its own map, its own orthographic projection and its own resolution.
-    /// That is what a cascade is.
-    pub cascade_count: usize,
-    /// The distances at which the frustum is cut.
-    ///
-    /// `cascade_distances[i]` is where the slice ends, so the slice `i` runs
-    /// from `cascade_distances[i - 1]` to `cascade_distances[i]`, and the
-    /// first slice runs from the near plane. The distances must increase.
-    pub cascade_distances: Vec<f32>,
-    /// The depth bias, in the shadow map's depth units.
-    ///
-    /// The shadow of a surface is compared with the depth of the surface
-    /// itself, and the two are the same number for a surface that shadows
-    /// itself. Without a bias the surface shadows itself, and the whole
-    /// scene is black.
-    pub bias: f32,
-    /// The normal bias: how far the lookup is pushed along the surface
-    /// normal, in the same units as the depth.
-    pub normal_bias: f32,
-}
-
-impl Default for ShadowConfig {
-    fn default() -> Self {
-        Self {
-            resolution: 1024,
-            cascade_count: 1,
-            cascade_distances: vec![10.0, 50.0, 100.0, 200.0],
-            bias: 0.001,
-            normal_bias: 0.01,
-        }
-    }
-}
+/// Bug #129: this is the lighting module's [`crate::render::lighting::shadows::ShadowConfig`],
+/// re-exported under the path the pass has always used. There is one type, so
+/// a caller can hand the pass the config it built for the lighting module and
+/// the two cannot disagree. The pass reads `resolution`, `cascade_count`,
+/// `cascade_distances`, `bias` and `normal_bias`; `enabled`/`quality` are the
+/// lighting module's fields and are ignored here.
+pub use crate::render::lighting::shadows::ShadowConfig;
 
 /// The light's view-projection for a point light at `light_position`.
 ///
@@ -122,8 +76,22 @@ impl Default for ShadowConfig {
 /// frustum narrower than a cube would waste the map's corners, and wider
 /// would push the resolution where it is needed least.
 pub fn light_view_projection(light_position: Vec3, target: Vec3, distance: f32) -> Mat4 {
-    let view = Mat4::look_at_rh(light_position, target, Vec3::Y);
     let projection = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.1, distance.max(1.0));
+    // A light directly above (or below) its target makes the Y up vector
+    // parallel to the view direction, and glam then normalises a zero cross
+    // into a NaN matrix. A degenerate eye/target pair has no direction at all;
+    // the projection alone is the honest answer there.
+    let to_target = target - light_position;
+    if to_target.length_squared() < 1e-8 {
+        return projection;
+    }
+    let direction = to_target.normalize();
+    let up = if direction.cross(Vec3::Y).length_squared() < 1e-6 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let view = Mat4::look_at_rh(light_position, target, up);
     projection * view
 }
 
@@ -141,6 +109,10 @@ pub fn light_view_projection(light_position: Vec3, target: Vec3, distance: f32) 
 ///
 /// The function is pure and does no GPU work, so the geometry of the slices
 /// can be checked without a device.
+///
+/// Scaffold: the live frame in `main.rs` still hands the pass one manual
+/// orthographic matrix. The pass and its per-cascade buffers support more,
+/// but nothing calls this yet.
 pub fn cascade_matrices(
     view: Mat4,
     projection: Mat4,
@@ -167,8 +139,11 @@ pub fn cascade_matrices(
     // found in the clip space and not in the view space. Getting this wrong
     // puts the slice's far end in the wrong place, and the shadows in the
     // slice do not line up with the geometry.
-    let depth_in_clip =
-        |d: f32| (far + near) / (far - near) - (2.0 * far * near) / ((far - near) * d);
+    // Vulkan clip space is 0 <= z <= 1, not OpenGL's -1..1: the shaders invert
+    // depth with the Vulkan form, so the slice ends have to be found with it.
+    // The OpenGL form put a slice's far end in the wrong place, the slices
+    // stopped nesting, and shadows in a slice did not line up with geometry.
+    let depth_in_clip = |d: f32| far * (d - near) / ((far - near) * d);
 
     let mut matrices = Vec::new();
     let mut slice_near = near;
@@ -215,9 +190,11 @@ pub fn cascade_matrices(
 pub struct ShadowPassState {
     pub pipeline: GraphicsPipeline,
     pub descriptor_layout: DescriptorSetLayout,
-    /// One descriptor set per item, in the same order as `items`.
+    /// One descriptor set per (cascade, item), indexed
+    /// `cascade * items.len() + item`.
     pub descriptor_sets: Vec<DescriptorSet>,
-    /// One uniform buffer per item, in the same order as `items`.
+    /// One uniform buffer per (cascade, item), indexed
+    /// `cascade * items.len() + item`.
     pub uniform_buffers: Vec<crate::rhi::Buffer>,
     pub items: Vec<GeometryItem>,
     pub render_pass: crate::rhi::RenderPass,
@@ -280,8 +257,9 @@ impl ShadowPass {
         device: &crate::rhi::Device,
         items: Vec<GeometryItem>,
         config: ShadowConfig,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
+        let stages = spirv.into();
         use crate::rhi::error::RhiError;
         use crate::rhi::pipeline::graphics::PrimitiveTopology;
         use crate::rhi::{
@@ -403,9 +381,18 @@ impl ShadowPass {
                 },
             )
             .map_err(|e| RhiError::BackendError(format!("the shadow descriptor layout: {e}")))?;
-        let mut uniform_buffers = Vec::with_capacity(items.len());
-        let mut descriptor_sets = Vec::with_capacity(items.len());
-        for _ in 0..items.len() {
+        // One uniform buffer and one descriptor set per (cascade, item).
+        //
+        // Per cascade is load-bearing, not an optimisation: commands are
+        // recorded now and executed later, so rewriting one shared buffer
+        // between cascades makes EVERY cascade draw with the last cascade's
+        // matrix. The old per-item layout did exactly that, and it stayed
+        // invisible while the (wrong, OpenGL-style) slice maths made the box
+        // large enough to contain the scene by accident.
+        let per_cascade = items.len();
+        let mut uniform_buffers = Vec::with_capacity(per_cascade * cascade_count);
+        let mut descriptor_sets = Vec::with_capacity(per_cascade * cascade_count);
+        for _ in 0..(per_cascade * cascade_count) {
             let uniform = device
                 .create_buffer(UNIFORM_SIZE, crate::rhi::BufferUsage::UNIFORM, true)
                 .map_err(|e| RhiError::BackendError(format!("the shadow uniform buffer: {e}")))?;
@@ -423,14 +410,23 @@ impl ShadowPass {
             descriptor_sets.push(set);
         }
 
+        // One module per stage: SPIR-V carries both entry points, DXIL not.
         let module = device
             .create_shader_module(&ShaderModuleDesc {
-                code: spirv.to_vec(),
+                code: stages.vertex.clone(),
                 format: ShaderFormat::SpirV,
                 entry_point: Some("vs_main".into()),
                 name: Some("shadow".into()),
             })
             .map_err(|e| RhiError::BackendError(format!("the shadow shader module: {e}")))?;
+        let fragment_module = device
+            .create_shader_module(&ShaderModuleDesc {
+                code: stages.fragment.clone(),
+                format: ShaderFormat::SpirV,
+                entry_point: Some("fs_main".into()),
+                name: Some("shadow fragment".into()),
+            })
+            .map_err(|e| RhiError::BackendError(format!("the shadow fragment module: {e}")))?;
 
         let mut desc = GraphicsPipelineDesc {
             shader_stages: vec![
@@ -441,7 +437,7 @@ impl ShadowPass {
                 },
                 PipelineShaderStage {
                     stage: crate::rhi::ShaderStage::FRAGMENT,
-                    module,
+                    module: fragment_module,
                     entry_point: "fs_main".into(),
                 },
             ],
@@ -611,15 +607,18 @@ impl ShadowPass {
         }
         state.light_view_projections = view_projections.to_vec();
         let mut ok = true;
-        for (index, item) in state.items.iter().enumerate() {
-            let Some(buffer) = state.uniform_buffers.get(index) else {
-                continue;
-            };
-            let mut data = [0f32; 32];
-            data[..16].copy_from_slice(&view_projections[0].to_cols_array());
-            data[16..].copy_from_slice(&item.model.to_cols_array());
-            if device.upload_buffer(buffer, &data).is_err() {
-                ok = false;
+        let per_cascade = state.items.len();
+        for (cascade, matrix) in view_projections.iter().enumerate() {
+            for (index, item) in state.items.iter().enumerate() {
+                let Some(buffer) = state.uniform_buffers.get(cascade * per_cascade + index) else {
+                    continue;
+                };
+                let mut data = [0f32; 32];
+                data[..16].copy_from_slice(&matrix.to_cols_array());
+                data[16..].copy_from_slice(&item.model.to_cols_array());
+                if device.upload_buffer(buffer, &data).is_err() {
+                    ok = false;
+                }
             }
         }
         ok
@@ -639,8 +638,9 @@ impl ShadowPass {
             return false;
         };
         let mut ok = true;
+        let per_cascade = state.items.len();
         for (index, item) in state.items.iter().enumerate() {
-            let Some(buffer) = state.uniform_buffers.get(index) else {
+            let Some(buffer) = state.uniform_buffers.get(cascade * per_cascade + index) else {
                 continue;
             };
             let mut data = [0f32; 32];
@@ -675,19 +675,20 @@ impl ShadowPass {
             item.model = transform.matrix();
             updated += 1;
         }
-        let view_projection = state
-            .light_view_projections
-            .first()
-            .copied()
-            .unwrap_or(Mat4::IDENTITY);
-        for (index, item) in state.items.iter().enumerate() {
-            let Some(buffer) = state.uniform_buffers.get(index) else {
-                continue;
-            };
-            let mut data = [0f32; 32];
-            data[..16].copy_from_slice(&view_projection.to_cols_array());
-            data[16..].copy_from_slice(&item.model.to_cols_array());
-            let _ = device.upload_buffer(buffer, &data);
+        let per_cascade = state.items.len();
+        for cascade in 0..state.light_view_projections.len() {
+            let view_projection = state.light_view_projections[cascade];
+            for (index, item) in state.items.iter().enumerate() {
+                let Some(buffer) = state.uniform_buffers.get(cascade * per_cascade + index) else {
+                    continue;
+                };
+                let mut data = [0f32; 32];
+                data[..16].copy_from_slice(&view_projection.to_cols_array());
+                data[16..].copy_from_slice(&item.model.to_cols_array());
+                if let Err(e) = device.upload_buffer(buffer, &data) {
+                    crate::error!("shadow", "the cascade uniform upload failed: {e}");
+                }
+            }
         }
         updated
     }
@@ -805,7 +806,10 @@ impl RenderPass for ShadowPass {
                 commands.push(Command::BindGraphicsPipeline(state.pipeline.clone()));
 
                 for (index, item) in state.items.iter().enumerate() {
-                    let Some(descriptor_set) = state.descriptor_sets.get(index) else {
+                    let Some(descriptor_set) = state
+                        .descriptor_sets
+                        .get(cascade * state.items.len() + index)
+                    else {
                         crate::error!(
                             "shadow",
                             "no descriptor set for item {:?}: the pass has {} sets for {} items",

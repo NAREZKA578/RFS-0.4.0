@@ -49,11 +49,11 @@ func TestSupervisorStartStop(t *testing.T) {
 	// to test IsRunning and Status.
 	inst := &Instance{
 		Profile: Profile{
-			Name:         "mock",
-			BinPath:      "mock-binary",
-			ControlPort:  19876,
-			TokenFile:    tokenPath,
-			CreatedAt:    time.Now(),
+			Name:        "mock",
+			BinPath:     "mock-binary",
+			ControlPort: 19876,
+			TokenFile:   tokenPath,
+			CreatedAt:   time.Now(),
 		},
 		PID:       12345,
 		StartTime: time.Now(),
@@ -98,11 +98,11 @@ func TestSupervisorStatus(t *testing.T) {
 	// Register an instance without a real process to test Status logic.
 	inst := &Instance{
 		Profile: Profile{
-			Name:         "mock",
-			BinPath:      "mock-binary",
-			ControlPort:  0, // no port — status should not query control
-			TokenFile:    tokenPath,
-			CreatedAt:    time.Now(),
+			Name:        "mock",
+			BinPath:     "mock-binary",
+			ControlPort: 0, // no port — status should not query control
+			TokenFile:   tokenPath,
+			CreatedAt:   time.Now(),
 		},
 		PID:       12345,
 		StartTime: time.Now(),

@@ -283,18 +283,19 @@ fn manager_with_every_effect_disabled(device: Arc<rhi::Device>) -> PostProcessMa
 }
 
 #[test]
-fn fxaa_refuses_to_initialize_instead_of_faking_a_target() {
+fn fxaa_initializes_a_real_pipeline() {
     let device = open_device();
     let context = RenderContext::headless(device.clone());
     let mut effect = FXAAEffect::new();
 
-    let err = effect
+    // The FXAA stage is built now: it prepares its pipeline for the format.
+    effect
         .initialize(&device, &context, Format::RGBA8_UNORM)
-        .expect_err("the unbuilt FXAA stage must refuse to prepare its target");
-    assert!(
-        matches!(err, RhiError::NotSupported(_)),
-        "the refusal must be NotSupported, got {err:?}"
-    );
+        .expect("the real FXAA stage must prepare its pipeline");
+    // A second initialize is a no-op, not a second set of GPU objects.
+    effect
+        .initialize(&device, &context, Format::RGBA8_UNORM)
+        .expect("re-initializing must stay fine");
 }
 
 #[test]

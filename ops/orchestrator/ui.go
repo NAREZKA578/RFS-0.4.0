@@ -79,6 +79,13 @@ type UI struct {
 	updatingList bool
 	running      bool
 
+	// drawMu guards the pending widget updates. queueDraw never blocks the
+	// caller: a single dispatcher goroutine hands batches to tview's event
+	// loop through QueueUpdateDraw.
+	drawMu   sync.Mutex
+	drawFns  []func()
+	drawBusy bool
+
 	onProfileSelect func(name string)
 	onAction        func(action, name string) (string, error)
 	onCommand       func(line string) (string, error)
@@ -398,7 +405,7 @@ func (ui *UI) globalKeys(event *tcell.EventKey) *tcell.EventKey {
 		ui.runAction("stop")
 		return nil
 	case tcell.KeyF5:
-		ui.triggerRefresh()
+		ui.refreshAsync()
 		return nil
 	case tcell.KeyF6:
 		ui.app.SetFocus(ui.cmdInput)
@@ -473,7 +480,8 @@ func (ui *UI) showCreatePage() {
 func (ui *UI) confirmDelete() {
 	name := ui.SelectedProfile()
 	if name == "" {
-		ui.SetError("no profile selected")
+		// UI-thread handler: queueing would deadlock the event loop.
+		ui.setStatusDirect("no profile selected", 2)
 		return
 	}
 	ui.confirmModal.SetText(fmt.Sprintf("Delete profile %q?\n\nThe profile file is removed. A running server keeps running.", name))
@@ -482,17 +490,21 @@ func (ui *UI) confirmDelete() {
 
 // ---- commands --------------------------------------------------------------
 
+// runAction handles a process action. It always runs off the tview event
+// loop: AddLog and SetError enqueue updates, and QueueUpdate blocks until the
+// loop executes them, so calling them from a key handler deadlocked the
+// dashboard.
 func (ui *UI) runAction(action string) {
-	name := ui.SelectedProfile()
-	if name == "" {
-		ui.SetError("no profile selected")
-		return
-	}
-	if ui.onAction == nil {
-		return
-	}
-	ui.AddLog(fmt.Sprintf("[supervisor] %s %s", action, name))
 	go func() {
+		name := ui.SelectedProfile()
+		if name == "" {
+			ui.SetError("no profile selected")
+			return
+		}
+		if ui.onAction == nil {
+			return
+		}
+		ui.AddLog(fmt.Sprintf("[supervisor] %s %s", action, name))
 		msg, err := ui.onAction(action, name)
 		if err != nil {
 			ui.SetError(fmt.Sprintf("%s %s: %v", action, name, err))
@@ -516,8 +528,10 @@ func (ui *UI) submitCommand(line string) {
 	ui.historyPos = len(ui.history)
 	ui.mu.Unlock()
 
-	ui.AddLog("[cyan]>[white] " + line)
 	go func() {
+		// AddLog queues an update; doing it here (not in the key handler)
+		// keeps the event loop free to execute it.
+		ui.AddLog("[cyan]>[white] " + line)
 		out, err := ui.onCommand(line)
 		if err != nil {
 			ui.SetError(err.Error())
@@ -535,6 +549,14 @@ func (ui *UI) triggerRefresh() {
 	if ui.onRefresh != nil {
 		ui.onRefresh()
 	}
+}
+
+// refreshAsync runs the refresh callback off the UI event loop. The callback
+// queries every server's control port (each query can wait for its timeout),
+// so running it synchronously from the F5 key handler froze the dashboard
+// until the slowest server answered.
+func (ui *UI) refreshAsync() {
+	go ui.triggerRefresh()
 }
 
 func (ui *UI) submitCreateProfile() {
@@ -571,12 +593,14 @@ func (ui *UI) submitCreateProfile() {
 	p.AutoRestart = ui.formAutoStart.IsChecked()
 
 	ui.hidePage("create")
-	ui.AddLog(fmt.Sprintf("[supervisor] creating profile %q", name))
 
 	if ui.onCreateProfile == nil {
 		return
 	}
 	go func() {
+		// AddLog queues an update; it must not run on the event loop that
+		// is executing this form button handler.
+		ui.AddLog(fmt.Sprintf("[supervisor] creating profile %q", name))
 		if err := ui.onCreateProfile(p); err != nil {
 			ui.SetError(fmt.Sprintf("create %s: %v", name, err))
 			return
@@ -840,6 +864,12 @@ func (ui *UI) renderStatus() {
 	ui.statusBar.SetText(fmt.Sprintf("[%s]%s %s[white]", color, mark, tview.Escape(msg)))
 }
 
+// queueDraw schedules a widget update on the tview event loop without ever
+// blocking the caller. QueueUpdateDraw waits until the loop executes the
+// update, so calling it from an event handler (key, button, form, input)
+// deadlocked the dashboard. Requests are batched by one dispatcher goroutine;
+// if the application is stopping, the dispatcher may linger in tview once, but
+// callers are never blocked.
 func (ui *UI) queueDraw(f func()) {
 	ui.mu.RLock()
 	app := ui.app
@@ -848,7 +878,38 @@ func (ui *UI) queueDraw(f func()) {
 	if app == nil || !started {
 		return
 	}
-	app.QueueUpdateDraw(f)
+
+	ui.drawMu.Lock()
+	ui.drawFns = append(ui.drawFns, f)
+	if ui.drawBusy {
+		ui.drawMu.Unlock()
+		return
+	}
+	ui.drawBusy = true
+	ui.drawMu.Unlock()
+	go ui.drawPending(app)
+}
+
+// drawPending hands queued updates to the event loop in batches until the
+// queue is empty. Only this goroutine calls QueueUpdateDraw.
+func (ui *UI) drawPending(app *tview.Application) {
+	for {
+		ui.drawMu.Lock()
+		if len(ui.drawFns) == 0 {
+			ui.drawBusy = false
+			ui.drawMu.Unlock()
+			return
+		}
+		fns := ui.drawFns
+		ui.drawFns = nil
+		ui.drawMu.Unlock()
+
+		app.QueueUpdateDraw(func() {
+			for _, f := range fns {
+				f()
+			}
+		})
+	}
 }
 
 // ---- callbacks -------------------------------------------------------------

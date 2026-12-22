@@ -102,10 +102,15 @@ fn main() {
     }
 
     let items = collect_items(&files, &texts);
+    // Test-only mentions are not wiring: a reference from a #[cfg(test)]
+    // module (or an integration test) must not make a dead item look used.
+    // Strip those regions once per file, then look for references in what
+    // remains.
+    let production: Vec<String> = texts.iter().map(|text| production_text(text)).collect();
     let item_count = items.len();
     let mut results: BTreeMap<&'static str, Vec<Item>> = BTreeMap::new();
     for item in items {
-        let referenced = referenced_outside(&item, &files, &texts);
+        let referenced = referenced_outside(&item, &files, &production);
         if referenced {
             continue;
         }
@@ -168,9 +173,10 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if path.is_dir() {
-            // `target` and `assets` hold no sources; skipping them keeps the run
-            // fast enough to be worth doing before every change.
-            if name == "target" || name == "assets" || name == ".git" {
+            // `target` and `assets` hold no sources; `tests` holds only test
+            // code, whose mentions must not count as production wiring
+            // (skipping it keeps the run fast too).
+            if name == "target" || name == "assets" || name == ".git" || name == "tests" {
                 continue;
             }
             collect_rs(&path, out);
@@ -302,4 +308,85 @@ fn file_mentions(text: &str, name: &str) -> bool {
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Strips items gated by `#[cfg(test)]` from a file's text, so a mention that
+/// only exists in test code does not count as wiring.
+///
+/// Textual, not a parser: it recognises the attribute on its own line and
+/// skips the following item by brace matching (or to the `;` of a brace-less
+/// item such as `#[cfg(test)] use ...;`). A gated block this misses only costs
+/// a false negative in the report, which the module doc already accepts.
+fn production_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() != "#[cfg(test)]" {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut opened = false;
+        for inner in lines.by_ref() {
+            for ch in inner.chars() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        opened = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if !opened && inner.contains(';') {
+                break;
+            }
+            if opened && depth <= 0 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfg_test_modules_are_not_references() {
+        let text = "pub fn real() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { real(); }\n}\nfn after() {}\n";
+        let production = production_text(text);
+        assert!(
+            !production.contains("mod tests"),
+            "test module leaked:\n{production}"
+        );
+        assert!(
+            !production.contains("fn t()"),
+            "test body leaked:\n{production}"
+        );
+        assert!(production.contains("pub fn real"));
+        assert!(
+            production.contains("fn after"),
+            "code after the module was eaten"
+        );
+    }
+
+    #[test]
+    fn brace_less_cfg_test_items_are_stripped_too() {
+        let text = "use a::B;\n#[cfg(test)]\nuse crate::test_only::Helper;\nfn keep() {}\n";
+        let production = production_text(text);
+        assert!(
+            !production.contains("Helper"),
+            "gated use leaked:\n{production}"
+        );
+        assert!(production.contains("fn keep"));
+    }
+
+    #[test]
+    fn mentions_are_whole_words() {
+        assert!(file_mentions("call step() here", "step"));
+        assert!(!file_mentions("stepwise()", "step"));
+    }
 }

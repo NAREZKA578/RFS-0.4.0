@@ -32,18 +32,14 @@ use crate::render::scene::Scene;
 use crate::render::ui::{UiBatch, UiGates, UiModel};
 use crate::rhi::command::encoder::CommandEncoder;
 use crate::rhi::ui::{UiCommand, UiRenderStats, UiRenderer, UiRendererConfig};
+use crate::rhi::ShaderStages;
 use glam::Vec2;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Compiled from the canonical UI shader source in `assets/shaders/`. The RHI takes SPIR-V as bytes
-/// rather than reading a path, so it does not need to know where assets live.
-///
-/// The path reaches into `Tool/client_tests`, which is the convention
-/// `examples/cube.rs` already uses and the only place the compiled `.spv`
-/// currently exist. It couples the render crate to another workspace and will
-/// break if the layout moves, so it is worth moving the compiled output next to
-/// the source rather than spreading a third path convention.
+/// Compiled from the canonical UI shader source in `assets/shaders/`. The RHI
+/// takes SPIR-V as bytes rather than reading a path, so it does not need to
+/// know where assets live.
 const UI_GEOM_SPV: &[u8] = include_bytes!("../../../assets/shaders/ui_geom.spv");
 
 /// The textured pipeline, used for glyphs and images. Optional: if it is missing
@@ -60,13 +56,39 @@ const UI_TEX_SPV: &[u8] = include_bytes!("../../../assets/shaders/ui_tex.spv");
 /// failure is reported once and never stops the frame.
 const UI_IMAGE_SPV: &[u8] = include_bytes!("../../../assets/shaders/ui.spv");
 
+// The D3D12 half (A1): the same shaders as per-stage DXIL.
+const UI_GEOM_VERT_DXIL: &[u8] = include_bytes!("../../../assets/shaders/ui_geom.vert.dxil");
+const UI_GEOM_FRAG_DXIL: &[u8] = include_bytes!("../../../assets/shaders/ui_geom.frag.dxil");
+const UI_TEX_VERT_DXIL: &[u8] = include_bytes!("../../../assets/shaders/ui_tex.vert.dxil");
+const UI_TEX_FRAG_DXIL: &[u8] = include_bytes!("../../../assets/shaders/ui_tex.frag.dxil");
+const UI_IMAGE_VERT_DXIL: &[u8] = include_bytes!("../../../assets/shaders/ui.vert.dxil");
+const UI_IMAGE_FRAG_DXIL: &[u8] = include_bytes!("../../../assets/shaders/ui.frag.dxil");
+
+/// The per-stage bytes for one UI pipeline: DXIL on D3D12, the SPIR-V module
+/// everywhere else (it carries both entry points).
+fn ui_stages(
+    use_dxil: bool,
+    spirv: &'static [u8],
+    vertex: &'static [u8],
+    fragment: &'static [u8],
+) -> ShaderStages {
+    if use_dxil {
+        ShaderStages {
+            vertex: vertex.to_vec(),
+            fragment: fragment.to_vec(),
+            compute: Vec::new(),
+        }
+    } else {
+        spirv.into()
+    }
+}
+
 /// UI configuration.
 #[derive(Debug, Clone)]
 pub struct UIConfig {
     pub resolution_scale: f32,
     pub enable_hud: bool,
     pub enable_menu: bool,
-    pub enable_minimap: bool,
     /// Draw a single green rectangle in the corner. Deliberately crude: the
     /// point of it is to answer "does any UI pixel reach the screen at all",
     /// which nothing else in the stack can answer.
@@ -79,7 +101,6 @@ impl Default for UIConfig {
             resolution_scale: 1.0,
             enable_hud: true,
             enable_menu: true,
-            enable_minimap: true,
             debug_marker: true,
         }
     }
@@ -101,7 +122,7 @@ pub struct UIPass {
     reported_init: bool,
     reported_resize: bool,
     /// The UI's data model, compiled into commands every frame. Shared, not
-    /// owned: the game side publishes HUD/menu/minimap state from its own
+    /// owned: the game side publishes HUD/menu state from its own
     /// thread, and the pass snapshots it at its own cadence. `None` is a valid
     /// state — the pass then draws only its debug marker, exactly as it did
     /// before a model existed.
@@ -111,6 +132,8 @@ pub struct UIPass {
     reported_image_shader: bool,
     /// Frames that actually recorded a draw. Drives the heartbeat log.
     frames: u64,
+    /// Feed the UI renderer per-stage DXIL (D3D12) instead of the SPIR-V module.
+    use_dxil: bool,
 }
 
 impl UIPass {
@@ -134,7 +157,15 @@ impl UIPass {
             model: None,
             reported_image_shader: false,
             frames: 0,
+            use_dxil: false,
         }
+    }
+
+    /// Feed the UI renderer per-stage DXIL instead of the SPIR-V module: the
+    /// D3D12 main path sets this from its backend choice.
+    pub fn with_dxil(mut self, use_dxil: bool) -> Self {
+        self.use_dxil = use_dxil;
+        self
     }
 
     pub fn config(&self) -> &UIConfig {
@@ -164,7 +195,7 @@ impl UIPass {
     /// anything it refused to draw through `stats().skipped` rather than by
     /// failing — silence would otherwise look like success.
     pub fn stats(&self) -> UiRenderStats {
-        self.ui.as_ref().map_or_default(UiRenderer::stats)
+        self.ui.as_ref().map(UiRenderer::stats).unwrap_or_default()
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -202,7 +233,19 @@ impl UIPass {
             },
         );
 
-        match ui.initialize(format, width, height, UI_GEOM_SPV, Some(UI_TEX_SPV)) {
+        let geometry_stages = ui_stages(
+            self.use_dxil,
+            UI_GEOM_SPV,
+            UI_GEOM_VERT_DXIL,
+            UI_GEOM_FRAG_DXIL,
+        );
+        let text_stages = ui_stages(
+            self.use_dxil,
+            UI_TEX_SPV,
+            UI_TEX_VERT_DXIL,
+            UI_TEX_FRAG_DXIL,
+        );
+        match ui.initialize(format, width, height, geometry_stages, Some(text_stages)) {
             Ok(()) => {
                 // Fonts: the placeholder plus the client's real faces (see
                 // `render::ui::fonts`) — both are one atlas fact, and
@@ -220,7 +263,13 @@ impl UIPass {
                 // as drawn and then rasterises it through the coverage-sampled
                 // glyph stage — is invisible from the command list, so the
                 // failure mention is the only signal.
-                if let Err(e) = ui.load_image_shader(UI_IMAGE_SPV) {
+                let image_stages = ui_stages(
+                    self.use_dxil,
+                    UI_IMAGE_SPV,
+                    UI_IMAGE_VERT_DXIL,
+                    UI_IMAGE_FRAG_DXIL,
+                );
+                if let Err(e) = ui.load_image_shader(image_stages) {
                     if !self.reported_image_shader {
                         eprintln!(
                             "[ui] image pipeline failed to load, images will be skipped: {e}"
@@ -353,7 +402,6 @@ impl RenderPass for UIPass {
                     UiGates {
                         hud: self.config.enable_hud,
                         menu: self.config.enable_menu,
-                        minimap: self.config.enable_minimap,
                     },
                 );
             }
@@ -399,7 +447,7 @@ impl RenderPass for UIPass {
         // pImageIndices-01430` pair this pass used to emit. `record_into_view`
         // builds (and caches, per image view) the framebuffer and records
         // Begin/Draw/End.
-        match ui.record_into_view(encoder, view, width, height) {
+        match ui.record_into_view(encoder, view, width, height, context.swapchain_generation) {
             // `false` means there was nothing to draw, which is normal on a frame
             // where every UI element was culled.
             Ok(true) => {

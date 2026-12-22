@@ -11,6 +11,31 @@ pub enum QueryResult {
     CompactionSize(u64),
 }
 
+impl QueryResult {
+    /// Whether this result is of the kind `ty` queries produce.
+    ///
+    /// A pool stores untyped results, so without this a timestamp could be
+    /// written into an occlusion query and read back as a boolean.
+    pub fn matches_type(&self, ty: super::pool::QueryType) -> bool {
+        use super::pool::QueryType;
+        matches!(
+            (ty, self),
+            (
+                QueryType::Occlusion | QueryType::BinaryOcclusion,
+                QueryResult::Occlusion(_)
+            ) | (QueryType::Timestamp, QueryResult::Timestamp(_))
+                | (
+                    QueryType::PipelineStatistics,
+                    QueryResult::PipelineStatistics(_)
+                )
+                | (
+                    QueryType::AccelerationStructureCompactionSize,
+                    QueryResult::CompactionSize(_)
+                )
+        )
+    }
+}
+
 /// Pipeline statistics
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PipelineStatistics {

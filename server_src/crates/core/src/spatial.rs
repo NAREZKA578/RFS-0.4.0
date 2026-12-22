@@ -18,10 +18,22 @@ pub struct CellCoord {
 
 impl CellCoord {
     pub fn from_position(pos: Vec3f) -> Self {
+        Self::from_position_f64(pos.x as f64, pos.y as f64, pos.z as f64)
+    }
+
+    /// The cell a position falls in, in f64.
+    ///
+    /// A world position that arrives as f64 must not be rounded to f32 just
+    /// to be binned: at 50 km an f32 ulp is ~4 mm, and a point half a
+    /// millimetre below a cell boundary rounds up into the next cell (see the
+    /// boundary test). The f32 form delegates here, so both agree everywhere
+    /// f32 is exact.
+    pub fn from_position_f64(x: f64, y: f64, z: f64) -> Self {
+        let size = SPATIAL_CELL_SIZE as f64;
         Self {
-            x: (pos.x / SPATIAL_CELL_SIZE).floor() as i32,
-            y: (pos.y / SPATIAL_CELL_SIZE).floor() as i32,
-            z: (pos.z / SPATIAL_CELL_SIZE).floor() as i32,
+            x: (x / size).floor() as i32,
+            y: (y / size).floor() as i32,
+            z: (z / size).floor() as i32,
         }
     }
 
@@ -259,14 +271,27 @@ impl<T: SpatialEntity + Clone> SpatialGrid<T> {
     }
 
     pub fn query_radius(&self, center: Vec3f, radius: f32) -> SmallVec<[&T; 32]> {
+        self.query_radius_f64(
+            [center.x as f64, center.y as f64, center.z as f64],
+            radius as f64,
+        )
+    }
+
+    /// The f64 form of [`Self::query_radius`].
+    ///
+    /// The cell range and the distance test are computed in f64: a caller that
+    /// owns a world position in f64 must not round it to f32 just to ask what
+    /// is near it, and at 50 km an f32 ulp is already ~4 mm. The comparison is
+    /// on squared distances, so no square root is taken per entity.
+    pub fn query_radius_f64(&self, center: [f64; 3], radius: f64) -> SmallVec<[&T; 32]> {
         let mut result = SmallVec::new();
         // Bug №62: a non-finite center used to collapse into cell (0,0,0)
         // and walk nonsense ranges.
         if !radius.is_finite()
             || radius < 0.0
-            || !center.x.is_finite()
-            || !center.y.is_finite()
-            || !center.z.is_finite()
+            || !center[0].is_finite()
+            || !center[1].is_finite()
+            || !center[2].is_finite()
         {
             return result;
         }
@@ -274,8 +299,24 @@ impl<T: SpatialEntity + Clone> SpatialGrid<T> {
         {
             self.walked_query_cells.set(0);
         }
-        let min_cell = CellCoord::from_position(center - Vec3f::new(radius, radius, radius));
-        let max_cell = CellCoord::from_position(center + Vec3f::new(radius, radius, radius));
+        let min_cell = CellCoord::from_position_f64(
+            center[0] - radius,
+            center[1] - radius,
+            center[2] - radius,
+        );
+        let max_cell = CellCoord::from_position_f64(
+            center[0] + radius,
+            center[1] + radius,
+            center[2] + radius,
+        );
+
+        // One distance test, in f64, for every path below.
+        let within = |position: Vec3f| -> bool {
+            let dx = position.x as f64 - center[0];
+            let dy = position.y as f64 - center[1];
+            let dz = position.z as f64 - center[2];
+            dx * dx + dy * dy + dz * dz <= radius * radius
+        };
 
         // Sparse grid shortcut: visiting mostly-empty cells costs a hash lookup
         // each, while a linear scan costs one distance check per entity.
@@ -290,12 +331,12 @@ impl<T: SpatialEntity + Clone> SpatialGrid<T> {
         if cell_visits > linear_threshold {
             for entities in self.cells.values() {
                 for entity in entities {
-                    if entity.position().distance(center) <= radius {
+                    if within(entity.position()) {
                         result.push(entity);
                     }
                 }
             }
-            self.spilled_matching(&mut result, |e| e.position().distance(center) <= radius);
+            self.spilled_matching(&mut result, |e| within(e.position()));
             return result;
         }
 
@@ -310,7 +351,7 @@ impl<T: SpatialEntity + Clone> SpatialGrid<T> {
                     }
                     if let Some(entities) = self.cells.get(&cell) {
                         for entity in entities {
-                            if entity.position().distance(center) <= radius {
+                            if within(entity.position()) {
                                 result.push(entity);
                             }
                         }
@@ -320,7 +361,7 @@ impl<T: SpatialEntity + Clone> SpatialGrid<T> {
         }
         // Bug №201: same as in `query_bounds` — the entity that overflowed a
         // full cell is not in any cell, so the walk above cannot reach it.
-        self.spilled_matching(&mut result, |e| e.position().distance(center) <= radius);
+        self.spilled_matching(&mut result, |e| within(e.position()));
         result
     }
 
@@ -999,7 +1040,7 @@ mod spill_tests {
 
 #[cfg(test)]
 mod bounds_scan_tests {
-    use super::{Bounds, SpatialEntity, SpatialGrid};
+    use super::{Bounds, CellCoord, SpatialEntity, SpatialGrid};
     use crate::math::Vec3f;
     use crate::spatial::EntityId;
 
@@ -1064,6 +1105,62 @@ mod bounds_scan_tests {
             0,
             "the huge request must scan, not walk the 1331 covered cells"
         );
+    }
+
+    /// The grid's whole contract for unusable queries: a non-finite centre,
+    /// radius or bounds matches nothing. It must not collapse to cell 0 and
+    /// scan the world.
+    ///
+    /// The name is the one `Bounds::new`'s docs already point at.
+    /// A12 stage 3: at 50 km an f32 ulp is ~4 mm, so a point half a
+    /// millimetre below a cell boundary rounds UP into the next cell through
+    /// f32. The f64 form bins it where it is.
+    #[test]
+    fn the_f64_cell_assignment_does_not_round_across_a_boundary() {
+        let x = 49999.9995_f64;
+        assert_eq!(
+            CellCoord::from_position(Vec3f::new(x as f32, 0.0, 0.0)).x,
+            50,
+            "the f32 path is expected to round up here"
+        );
+        assert_eq!(CellCoord::from_position_f64(x, 0.0, 0.0).x, 49);
+        // And the f32 form is exactly the f64 form wherever f32 is exact.
+        let exact = Vec3f::new(1234.5, -2.0, 0.0);
+        assert_eq!(
+            CellCoord::from_position(exact),
+            CellCoord::from_position_f64(exact.x as f64, exact.y as f64, exact.z as f64)
+        );
+    }
+
+    #[test]
+    fn query_bounds_nan_returns_empty() {
+        let mut grid: SpatialGrid<TestEntity> = SpatialGrid::new();
+        grid.insert(entity(1, 10.0, 10.0, 10.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bounds = Bounds::new(Vec3f::new(bad, 0.0, 0.0), Vec3f::new(1.0, 1.0, 1.0));
+            assert!(
+                grid.query_bounds(&bounds).is_empty(),
+                "a non-finite bounds query matched an entity ({bad})"
+            );
+        }
+    }
+
+    #[test]
+    fn query_radius_nan_returns_empty() {
+        let mut grid: SpatialGrid<TestEntity> = SpatialGrid::new();
+        grid.insert(entity(1, 10.0, 10.0, 10.0));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                grid.query_radius(Vec3f::new(bad, 0.0, 0.0), 100.0)
+                    .is_empty(),
+                "a non-finite centre matched an entity ({bad})"
+            );
+            assert!(
+                grid.query_radius(Vec3f::new(10.0, 10.0, 10.0), bad)
+                    .is_empty(),
+                "a non-finite radius matched an entity ({bad})"
+            );
+        }
     }
 
     /// The walking branch is still the live path for small requests — the

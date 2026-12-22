@@ -267,6 +267,26 @@ impl From<&SamplerDesc> for crate::rhi::resource::sampler::SamplerDesc {
     }
 }
 
+/// Refuse the formats the RHI cannot express honestly.
+///
+/// `RGB8`/`RGB16` used to be mapped to `RGBA8_UNORM`/`RGBA16_UNORM`: a texture
+/// that says three channels while the GPU image has four, so the caller's
+/// tightly packed RGB data failed the upload's size contract and the texture
+/// sampled as whatever was never written. There is no 3-channel 8/16-bit
+/// format in the RHI's vocabulary, so the honest answer is a refusal that
+/// names the alternatives. `RGB32` is real (`R32G32B32_SFLOAT`) and passes.
+fn validate_format(name: &str, format: TextureFormat) -> crate::rhi::RhiResult<()> {
+    match format {
+        TextureFormat::RGB8 | TextureFormat::RGB16 => {
+            Err(crate::rhi::RhiError::NotSupported(format!(
+                "texture '{name}': {format:?} has no RHI equivalent (no 3-channel \
+                 8/16-bit unorm format); use RGBA8/RGBA16 or RGB32"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Texture struct (wraps RHI texture)
 #[derive(Debug, Clone)]
 pub struct Texture {
@@ -306,6 +326,7 @@ impl Texture {
         usage: TextureUsage,
         device: &Arc<crate::rhi::Device>,
     ) -> crate::rhi::RhiResult<Self> {
+        validate_format(name, format)?;
         let rhi_format = Format::from(format);
         let rhi_usage = RhiTextureUsage::from(usage);
         let dimensions = match texture_type {
@@ -629,6 +650,17 @@ mod bug_116 {
         let usage = RhiTextureUsage::from(TextureUsage::Storage);
         assert!(usage.contains(RhiTextureUsage::STORAGE));
         assert!(usage.contains(RhiTextureUsage::SAMPLED));
+    }
+
+    // The 3-channel 8/16-bit formats have no RHI format; creation refuses
+    // them instead of silently widening to four channels.
+    #[test]
+    fn three_channel_formats_without_an_rhi_equivalent_are_refused() {
+        assert!(validate_format("rgb", TextureFormat::RGB8).is_err());
+        assert!(validate_format("rgb", TextureFormat::RGB16).is_err());
+        // The 32-bit one is a real RHI format and must pass.
+        assert!(validate_format("rgb", TextureFormat::RGB32).is_ok());
+        assert!(validate_format("rgba", TextureFormat::RGBA8).is_ok());
     }
 
     #[test]

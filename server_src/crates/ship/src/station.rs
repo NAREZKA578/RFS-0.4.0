@@ -1,5 +1,6 @@
 use rfs_core::entity::{Bounds, EntityId, StationTemplate, StationType, Transform};
 use rfs_core::math::Vec3f;
+use rfs_damage::finite::safe_clamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +59,20 @@ pub struct StationState {
     /// damaged ship with a live damage-control seat tougher than any normal
     /// damage intake. Decays in `update`, starts in `repair`.
     pub repair_cooldown: f32,
+    /// Whether the crew's default behavior keeps this station enabled.
+    ///
+    /// Scan finding: `set_default_behavior` used to move `is_operational`
+    /// itself, and `update` re-derived that flag from the compartment every
+    /// tick — so a Disabled post was back up one tick later. The behavior is
+    /// now its own latch, and `is_operational` is the AND of the latch and the
+    /// compartment's verdict. Serialized with a default of `true` so an old
+    /// state reads as "no one disabled it".
+    #[serde(default = "enabled_by_default")]
+    pub behavior_active: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 impl Default for StationState {
@@ -79,6 +94,7 @@ impl Default for StationState {
             cooldown: 0.0,
             last_fire_time: 0.0,
             repair_cooldown: 0.0,
+            behavior_active: true,
         }
     }
 }
@@ -96,12 +112,22 @@ pub struct Station {
 
 impl Station {
     pub fn new(entity_id: EntityId, ship_id: EntityId, template: StationTemplate) -> Self {
+        // The template comes from ship JSON. An out-of-range default ammo type
+        // used to be copied into the live state as-is, where the fire path
+        // mapped it with the `_ => Cannonball` arm while the station kept
+        // reporting the unknown number. Validate once, at the door: an unset
+        // default has always meant the plain cannonball.
+        let default_ammo_type = if Self::is_valid_ammo_type(template.default_ammo_type) {
+            template.default_ammo_type
+        } else {
+            0
+        };
         let config = StationConfig {
             station_type: template.station_type,
             compartment_name: template.compartment_name,
             local_transform: template.local_transform,
             max_ammo: template.max_ammo,
-            default_ammo_type: template.default_ammo_type,
+            default_ammo_type,
             // Bug №56: honor the declared ranges verbatim — the old code
             // mirrored them off the upper bound, throwing away an asymmetric
             // sector's lower edge (yaw_range.0 was ignored).
@@ -147,6 +173,13 @@ impl Station {
         state: &mut StationState,
         compartment_state: Option<&crate::compartment::CompartmentState>,
     ) {
+        // Scan finding: dt reaches this public path unvalidated (the flooding
+        // half guards its own). A negative step makes `max_step` negative and
+        // `clamp(-max_step, max_step)` panics on min > max; NaN poisons yaw
+        // and pitch through the clamp. An invalid step moves nothing.
+        if !dt.is_finite() || dt < 0.0 {
+            return;
+        }
         // Bug №633: the repair cooldown decays even for a dead/offline station —
         // if it decayed behind the early-returns below, a station destroyed
         // mid-cooldown would freeze its clock and never be repairable again.
@@ -159,9 +192,14 @@ impl Station {
         // Bug №56: operational-ness is re-derived from the compartment every
         // tick — no latch. Pump the water out / quench the fire and the
         // station comes back by itself.
+        //
+        // Scan finding: the re-derivation used to overwrite the flag the crew's
+        // behavior command had just set, so Disabled/Passive lived less than a
+        // tick. The compartment answers for damage; `behavior_active` answers
+        // for the crew; the published flag is both.
         let compartment_dead =
             compartment_state.is_some_and(|c| c.is_flooded() || c.fire_intensity > 0.5);
-        state.is_operational = !compartment_dead;
+        state.is_operational = state.behavior_active && !compartment_dead;
         if !state.is_operational {
             return;
         }
@@ -178,16 +216,8 @@ impl Station {
         state.pitch += pitch_diff.clamp(-max_step, max_step);
 
         // Safe clamp: inverted (min>max) or non-finite ranges from JSON must
-        // not panic (f32::clamp panics on min>max). Fall back to current value.
-        fn safe_clamp(v: f32, lo: f32, hi: f32) -> f32 {
-            if !v.is_finite() {
-                return 0.0;
-            }
-            if !lo.is_finite() || !hi.is_finite() || lo > hi {
-                return v;
-            }
-            v.clamp(lo, hi)
-        }
+        // not panic (f32::clamp panics on min>max). The one implementation is
+        // `rfs_damage::finite::safe_clamp`, shared with the damage model.
         state.yaw = safe_clamp(state.yaw, self.config.yaw_range.0, self.config.yaw_range.1);
         state.pitch = safe_clamp(
             state.pitch,
@@ -221,15 +251,6 @@ impl Station {
     }
 
     pub fn set_target_angles(&self, state: &mut StationState, yaw: f32, pitch: f32) {
-        fn safe_clamp(v: f32, lo: f32, hi: f32) -> f32 {
-            if !v.is_finite() {
-                return 0.0;
-            }
-            if !lo.is_finite() || !hi.is_finite() || lo > hi {
-                return v;
-            }
-            v.clamp(lo, hi)
-        }
         state.target_yaw = safe_clamp(yaw, self.config.yaw_range.0, self.config.yaw_range.1);
         state.target_pitch =
             safe_clamp(pitch, self.config.pitch_range.0, self.config.pitch_range.1);
@@ -282,6 +303,16 @@ impl Station {
                 return None;
             }
             state.ammo_type = at;
+        }
+
+        // Every writer validates (`reload`, the argument above, and the
+        // template default at construction), but a state can arrive
+        // deserialized from an old or corrupted source. The mapping's `_` arm
+        // would fire a cannonball while the station reports the unknown
+        // number, so refuse the shot instead of letting report and shot
+        // diverge.
+        if !Self::is_valid_ammo_type(state.ammo_type) {
+            return None;
         }
 
         state.ammo_count = state.ammo_count.saturating_sub(1);
@@ -372,12 +403,19 @@ impl Station {
         }
     }
 
-    /// Loads one round of `ammo_type`.
+    /// Loads one round of `ammo_type`, or selects that type for the round the
+    /// running cycle will load.
     ///
-    /// Returns whether the shell was actually loaded. `false` means the request
-    /// was rejected and the station was left untouched — either the type is not
-    /// a real shell (Bug №192), or the magazine is full or the reload cycle has
-    /// not completed yet.
+    /// Returns whether the request was accepted. `false` means the station was
+    /// left untouched: the type is not a real shell (Bug №192), the magazine is
+    /// full, or the station is down.
+    ///
+    /// Scan finding: the old contract ("only when a cycle completed") made the
+    /// call unreachable in the live loop, because the automatic reload consumed
+    /// every completed cycle and reset the progress in the same tick. A type
+    /// choice is meaningful during the cycle too — the round that loads next
+    /// takes it — so a mid-cycle request now succeeds as a selection, while a
+    /// completed cycle additionally seats the round immediately.
     pub fn reload(&self, state: &mut StationState, ammo_type: u8) -> bool {
         // Bug №192: reject the write, not just the fire. Storing an unknown type
         // is the actual defect; refusing here also means the `_ => Cannonball`
@@ -385,17 +423,22 @@ impl Station {
         if !Self::is_valid_ammo_type(ammo_type) {
             return false;
         }
+        if !state.is_operational || state.health <= 0.0 {
+            return false;
+        }
+        if state.ammo_count >= state.max_ammo {
+            return false;
+        }
         // Bug №84: finishing one reload cycle actually loads a shell. The old
         // code reset the progress and swapped ammo_type but never touched
         // ammo_count, so a fired gun stayed empty forever (progress reset
         // endlessly with ammo_count < max_ammo never becoming false).
-        if state.ammo_count < state.max_ammo && state.reload_progress >= 1.0 {
+        state.ammo_type = ammo_type;
+        if state.reload_progress >= 1.0 {
             state.ammo_count += 1;
-            state.ammo_type = ammo_type;
             state.reload_progress = 0.0;
-            return true;
         }
-        false
+        true
     }
 
     /// Apply a repair action with a per-post rate limit (Bug №633).
@@ -420,8 +463,22 @@ impl Station {
         }
         state.repair_cooldown = Self::REPAIR_COOLDOWN;
         // Negative repairs must not damage the station.
-        state.health = (state.health + amount.max(0.0)).min(state.max_health);
-        if state.health > 0.0 {
+        //
+        // Scan finding: `max_health` comes from JSON and was trusted here, so
+        // a negative ceiling drove `health` negative, and NaN/infinite ones
+        // let one action hand out an unbounded repair. Same sanitizing as
+        // `apply_damage`, so repair can never leave a worse state than it
+        // found.
+        let max = if state.max_health.is_finite() && state.max_health > 0.0 {
+            state.max_health
+        } else {
+            1.0
+        };
+        state.health = (state.health + amount.max(0.0)).min(max);
+        // Repair cannot resurrect a station the crew disabled: the flag is the
+        // AND of the behavior latch and the compartment, and this only knows
+        // the health half.
+        if state.health > 0.0 && state.behavior_active {
             state.is_operational = true;
         }
         true
@@ -478,8 +535,13 @@ impl Station {
     /// as behavior yet — the first consumer that needs a real passive
     /// split gets the state field it asks for). The command rule is that
     /// the occupant of the station decides; see `Ship::set_station_behavior`.
+    ///
+    /// The behavior is a latch (`behavior_active`), not a direct write to
+    /// `is_operational`: the per-tick compartment pass recomputes the flag and
+    /// would otherwise undo this one tick later.
     pub fn set_default_behavior(&self, state: &mut StationState, behavior: DefaultBehavior) {
-        state.is_operational = matches!(behavior, DefaultBehavior::Active);
+        state.behavior_active = matches!(behavior, DefaultBehavior::Active);
+        state.is_operational = state.behavior_active;
     }
 }
 
@@ -522,23 +584,23 @@ mod tests {
     use super::*;
     use rfs_core::entity::ProjectileType;
 
+    fn station_template() -> StationTemplate {
+        StationTemplate {
+            name: "main gun".into(),
+            station_type: StationType::Gun,
+            compartment_name: "bridge".into(),
+            local_transform: Transform::from_position(Vec3f::ZERO),
+            max_health: 50.0,
+            max_ammo: 10,
+            default_ammo_type: 0,
+            cooldown: 1.0,
+            yaw_range: (-90.0, 90.0),
+            pitch_range: (-30.0, 30.0),
+        }
+    }
+
     fn station() -> Station {
-        Station::new(
-            EntityId::new(2001),
-            EntityId::new(1),
-            StationTemplate {
-                name: "main gun".into(),
-                station_type: StationType::Gun,
-                compartment_name: "bridge".into(),
-                local_transform: Transform::from_position(Vec3f::ZERO),
-                max_health: 50.0,
-                max_ammo: 10,
-                default_ammo_type: 0,
-                cooldown: 1.0,
-                yaw_range: (-90.0, 90.0),
-                pitch_range: (-30.0, 30.0),
-            },
-        )
+        Station::new(EntityId::new(2001), EntityId::new(1), station_template())
     }
 
     /// Bug №669: `from_code` is the whole wire contract for the behavior
@@ -586,6 +648,85 @@ mod tests {
         assert!(state.is_operational, "Active must put the station back up");
     }
 
+    fn compartment_state(water: f32, fire: f32) -> crate::compartment::CompartmentState {
+        crate::compartment::CompartmentState {
+            water_level: water,
+            max_water_level: 100.0,
+            is_sealed: false,
+            is_breached: true,
+            fire_intensity: fire,
+            pump_active: false,
+            pump_capacity: 10.0,
+            bulkhead_states: Vec::new(),
+            connected_compartments: Vec::new(),
+        }
+    }
+
+    /// Scan finding: `update` re-derived `is_operational` from the compartment
+    /// every tick, so the crew's Disabled lived less than one tick. The
+    /// behavior is a latch now; the compartment still owns the damage half
+    /// (Bug №56's auto-recovery must keep working).
+    #[test]
+    fn a_disabled_station_stays_down_across_ticks_and_a_flooded_one_recovers() {
+        let healthy = compartment_state(0.0, 0.0);
+        let mut state = StationState::default();
+
+        station().set_default_behavior(&mut state, DefaultBehavior::Disabled);
+        station().update(1.0, &mut state, Some(&healthy));
+        assert!(
+            !state.is_operational,
+            "the compartment pass resurrected a Disabled station"
+        );
+
+        station().set_default_behavior(&mut state, DefaultBehavior::Active);
+        station().update(1.0, &mut state, Some(&healthy));
+        assert!(
+            state.is_operational,
+            "an Active station with a healthy compartment must run"
+        );
+
+        let flooded = compartment_state(100.0, 0.0);
+        station().update(1.0, &mut state, Some(&flooded));
+        assert!(
+            !state.is_operational,
+            "flooding did not take the station down"
+        );
+        station().update(1.0, &mut state, Some(&healthy));
+        assert!(
+            state.is_operational,
+            "an Active station did not come back after the water was pumped out"
+        );
+    }
+
+    /// Scan finding: the auto-reload consumed every completed cycle and reset
+    /// the progress in the same tick, so `reload` (which required a completed
+    /// cycle and room) was unreachable in the live loop. A mid-cycle request
+    /// now selects the type for the next round instead of being refused.
+    #[test]
+    fn a_manual_reload_stays_reachable_while_the_auto_reload_runs() {
+        let mut state = StationState {
+            ammo_count: 3,
+            max_ammo: 100,
+            reload_progress: 0.0,
+            ..Default::default()
+        };
+        // reload_time for `station()` is 1 s; 120 half-second ticks run the
+        // automatic cycle many times, each one ending with progress back at 0.
+        for _ in 0..120 {
+            station().update(0.5, &mut state, None);
+        }
+        assert!(
+            state.ammo_count > 3,
+            "the automatic reload did not feed the magazine: {}",
+            state.ammo_count
+        );
+        assert!(
+            station().reload(&mut state, 4),
+            "the manual reload was unreachable in the live loop"
+        );
+        assert_eq!(state.ammo_type, 4, "the selected shell was not stored");
+    }
+
     /// Bug №193: the old mapping had no arm for ammo 5 and 6, and its `_` arm
     /// turned both into a cannonball. A loaded torpedo was fired as a 100
     /// damage cannonball, losing its 5000 damage, its guidance and its fuse.
@@ -628,15 +769,22 @@ mod tests {
         }
     }
 
-    /// The old mapping could not represent this at all, so nothing tested it.
+    /// The blast radius itself is the sim's ballistic config and is checked
+    /// there (`blast_radius_comes_from_the_type`). What this crate can prove is
+    /// the mapping it owns: every accepted shell number names a DIFFERENT
+    /// projectile, so the type the station reports is never a lie.
     #[test]
-    fn an_explosive_shell_keeps_a_blast_radius() {
-        // ExplosiveShell is 1; its config declares a 10.0 blast. If the type is
-        // right, `for_type` will hand back a non-zero radius.
-        assert_eq!(
-            station().ammo_type_to_projectile(1),
-            ProjectileType::ExplosiveShell
-        );
+    fn the_ammo_mapping_is_injective() {
+        let mut seen = Vec::new();
+        for ammo in Station::VALID_AMMO_TYPES {
+            let projectile = Station::projectile_type_for(ammo)
+                .unwrap_or_else(|| panic!("ammo {ammo} is accepted but maps to nothing"));
+            assert!(
+                !seen.contains(&projectile),
+                "ammo {ammo} maps to {projectile:?}, which another type already uses"
+            );
+            seen.push(projectile);
+        }
     }
 
     /// Bug №192. The defect was not that a bad type fired the wrong shell — it
@@ -707,6 +855,57 @@ mod tests {
                 "the refused shot set a cooldown"
             );
         }
+    }
+
+    /// The template's default ammo type comes from ship JSON unvalidated. An
+    /// unknown number used to be copied into the station as-is, so the station
+    /// reported it while the fire path launched the `_ => Cannonball`
+    /// fallback. It is validated once, at construction.
+    #[test]
+    fn an_unknown_default_ammo_type_is_not_copied_into_the_station() {
+        let unknown = StationTemplate {
+            default_ammo_type: 200,
+            ..station_template()
+        };
+        let s = Station::new(EntityId::new(2001), EntityId::new(1), unknown);
+        assert_eq!(
+            s.config().default_ammo_type,
+            0,
+            "an unknown default survived into the station"
+        );
+
+        // Every real shell survives the door unchanged.
+        for valid in Station::VALID_AMMO_TYPES {
+            let template = StationTemplate {
+                default_ammo_type: valid,
+                ..station_template()
+            };
+            let s = Station::new(EntityId::new(2001), EntityId::new(1), template);
+            assert_eq!(s.config().default_ammo_type, valid);
+        }
+    }
+
+    /// A station state deserialized from an old or corrupted source can carry
+    /// an unknown loaded type. The shot must be refused instead of firing a
+    /// cannonball while the station reports the unknown number.
+    #[test]
+    fn an_unknown_loaded_ammo_type_fires_nothing() {
+        let mut state = StationState {
+            is_operational: true,
+            health: 50.0,
+            reload_progress: 1.0,
+            cooldown: 0.0,
+            ammo_count: 3,
+            ammo_type: 200,
+            ..Default::default()
+        };
+        let before = state.clone();
+        assert!(
+            station().fire(&mut state, None).is_none(),
+            "an unknown loaded type still fired the fallback shell"
+        );
+        assert_eq!(state.ammo_type, before.ammo_type);
+        assert_eq!(state.ammo_count, before.ammo_count);
     }
 
     /// Every type the mapping knows must survive the validator, or a real
@@ -796,9 +995,11 @@ mod tests {
         station().repair(&mut state, 100.0);
         assert_eq!(state.health, 350.0, "a finite repair stopped working");
 
-        // Bug №633: the actions are rate-limited now, so the next two
-        // amounts step through real ticks — the same decay the ship tick
-        // runs — instead of hammering in one instant.
+        // Bug №633: the actions are rate-limited, so the next amounts step
+        // through real ticks — the same decay the ship tick runs. The first
+        // tick must pass before the negative amount is tested, or the refusal
+        // comes from the cooldown and the sign check is never exercised.
+        station().update(1.0, &mut state, None);
         station().repair(&mut state, -10_000.0);
         assert_eq!(state.health, 350.0, "a negative repair damaged the station");
         station().update(1.0, &mut state, None);
@@ -879,5 +1080,50 @@ mod tests {
             "a destroyed station with a freed window must heal again"
         );
         assert_eq!(state.health, 25.0);
+    }
+
+    /// Scan finding: `update` is public and did not validate `dt`. A negative
+    /// step made `max_step` negative, so `clamp(-max_step, max_step)` panicked
+    /// on min > max; NaN slipped through the clamp into yaw/pitch.
+    #[test]
+    fn a_non_finite_or_negative_step_does_not_panic_or_move_the_turret() {
+        let healthy = compartment_state(0.0, 0.0);
+        let mut state = StationState {
+            target_yaw: 45.0,
+            target_pitch: 20.0,
+            ..Default::default()
+        };
+        let before = (state.yaw, state.pitch, state.repair_cooldown);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            station().update(bad, &mut state, Some(&healthy));
+            assert_eq!(
+                (state.yaw, state.pitch, state.repair_cooldown),
+                before,
+                "dt={bad} moved the station"
+            );
+        }
+        // A sane step still slews toward the target.
+        station().update(1.0, &mut state, Some(&healthy));
+        assert!(state.yaw > before.0, "the turret stopped slewing");
+    }
+
+    /// Scan finding: `repair` trusted `max_health` (it comes from JSON), so a
+    /// negative ceiling drove `health` negative and NaN silently became the
+    /// finite value. `apply_damage` already sanitized it; repair must too.
+    #[test]
+    fn a_repair_with_a_broken_max_health_stays_bounded() {
+        for broken in [-10.0f32, f32::NAN, f32::INFINITY] {
+            let mut state = StationState {
+                health: 5.0,
+                max_health: broken,
+                ..Default::default()
+            };
+            assert!(station().repair(&mut state, 100.0));
+            assert!(
+                state.health.is_finite() && state.health > 0.0 && state.health <= 1.0,
+                "max_health={broken} left health {}",
+                state.health
+            );
+        }
     }
 }

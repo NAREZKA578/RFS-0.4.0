@@ -10,6 +10,13 @@ members = [
     "crates/stress",
 ]
 
+# The root workspace optimizes dev builds at level 1; this nested workspace
+# used to run at the default 0, and the measured cost was ~23 ms per tick for
+# ten players. That makes every debug stress run a measurement of the build
+# profile rather than of the server.
+[profile.dev]
+opt-level = 1
+
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -27,8 +34,11 @@ rayon = "1.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2"
 # SEC-02: the control token is a security primitive and must come from the
 # operating system's CSPRNG, not from a hash of clocks and process ids.
 getrandom = "0.2"
+# Bug №1057 (item 1.2): ephemeral X25519 key agreement on the connect
+# handshake. The PSK authenticates the transcript; the shared secret keys it.
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 criterion = "0.5"

@@ -1,12 +1,11 @@
 //! Integration tests for the render::ui module.
 //!
 //! Covers: Menu, MenuItem, MenuItemType, MenuType, HUD, HUDElement,
-//! HUDAlignment, Minimap, MinimapElement.
+//! HUDAlignment.
 
-use glam::{Vec2, Vec3, Vec4};
-use rfs_client::render::ui::hud::{HUDAlignment, HUDElement, HUD};
+use glam::{Vec2, Vec4};
+use rfs_client::render::ui::hud::{HUDAlignment, HUDDamageIndicator, HUDElement, HUD};
 use rfs_client::render::ui::menu::{Menu, MenuItem, MenuItemType, MenuType};
-use rfs_client::render::ui::minimap::{Minimap, MinimapElement, MinimapElementType};
 use std::time::Duration;
 
 const EPSILON: f32 = 1e-3;
@@ -146,86 +145,20 @@ fn hud_update_does_not_panic() {
 
 #[test]
 fn hud_damage_indicators_expire() {
+    // The indicator's own clock is the contract HUD::update relies on to drop
+    // it: alive inside its lifetime, expired at the end.
+    let mut indicator = HUDDamageIndicator::new(Vec2::new(100.0, 100.0), Vec2::new(1.0, 0.0), 1.0);
+    assert!(!indicator.expired(), "a fresh indicator is alive");
+    indicator.update(Duration::from_secs_f32(0.5));
+    assert!(!indicator.expired(), "half a lifetime is not expired");
+    assert!((indicator.lifetime - 0.5).abs() < EPSILON);
+    indicator.update(Duration::from_secs_f32(0.6));
+    assert!(indicator.expired(), "past max_lifetime it must expire");
+
+    // The HUD accepts the same cycle: add, tick (the expired indicator is
+    // dropped), tick again on the now-empty list.
     let mut hud = HUD::new(1920, 1080);
-    hud.add_damage_indicator(rfs_client::render::ui::hud::HUDDamageIndicator::new(
-        Vec2::new(100.0, 100.0),
-        Vec2::new(1.0, 0.0),
-        1.0,
-    ));
-    hud.update(Duration::from_secs_f32(2.0));
-}
-
-#[test]
-fn minimap_world_minimap_roundtrip() {
-    let mut minimap = Minimap::new();
-    minimap.set_position(Vec2::new(10.0, 20.0));
-    minimap.set_size(Vec2::new(200.0, 200.0));
-    minimap.set_world_size(Vec2::new(100.0, 100.0));
-    minimap.set_world_center(Vec3::ZERO);
-    assert!(minimap.visible);
-
-    let world = Vec3::new(12.0, 0.0, -7.0);
-    let mapped = minimap.world_to_minimap(world);
-    let restored = minimap.minimap_to_world(mapped);
-    assert!(
-        (restored.x - world.x).abs() < 0.5 && (restored.z - world.z).abs() < 0.5,
-        "roundtrip mismatch: {} -> {}",
-        world,
-        restored
-    );
-}
-
-#[test]
-fn minimap_world_origin_maps_to_the_rect_centre_and_scales() {
-    let mut minimap = Minimap::new();
-    minimap.set_position(Vec2::new(10.0, 20.0));
-    minimap.set_size(Vec2::new(200.0, 200.0));
-    minimap.set_world_size(Vec2::new(100.0, 100.0));
-    minimap.set_world_center(Vec3::ZERO);
-    assert!(minimap.visible);
-
-    // Bug №188: the world centre maps to the CENTRE of the minimap rect, not
-    // the top-left anchor. The anchor convention is what made the roundtrip
-    // non-invertible, because `minimap_to_world` used the anchor while the
-    // forward mapping used the centre. The forward function documents the
-    // centre as the deliberate choice, so the test follows it.
-    let centre = Vec2::new(10.0 + 100.0, 20.0 + 100.0);
-    assert_eq!(minimap.world_to_minimap(Vec3::ZERO), centre);
-
-    // +Z world moves +y on screen, scaled by size / world_size (200/100 = 2):
-    // z = 50 is half the world extent, so half the rect.
-    let north = minimap.world_to_minimap(Vec3::new(0.0, 0.0, 50.0));
-    assert!((north.x - centre.x).abs() < 0.5, "north.x = {}", north.x);
-    assert!(
-        (north.y - (centre.y + 100.0)).abs() < 0.5,
-        "north.y = {}",
-        north.y
-    );
-
-    // +X world moves +x on screen.
-    let east = minimap.world_to_minimap(Vec3::new(25.0, 0.0, 0.0));
-    assert!(
-        (east.x - (centre.x + 50.0)).abs() < 0.5,
-        "east.x = {}",
-        east.x
-    );
-    assert!((east.y - centre.y).abs() < 0.5, "east.y = {}", east.y);
-}
-
-#[test]
-fn minimap_elements_can_be_added() {
-    let mut minimap = Minimap::new();
-    minimap.add_element(
-        MinimapElement::new("player", MinimapElementType::Ship)
-            .with_world_position(Vec3::new(5.0, 0.0, 5.0))
-            .with_world_size(Vec2::new(2.0, 2.0))
-            .with_color(Vec4::new(0.0, 1.0, 0.0, 1.0))
-            .with_size(Vec2::new(6.0, 6.0)),
-    );
-    let element = minimap.get_element("player").expect("element exists");
-    assert_eq!(element.element_type, MinimapElementType::Ship);
-    assert_eq!(element.world_position, Vec3::new(5.0, 0.0, 5.0));
-
-    assert!(minimap.remove_element("player").is_some());
-    assert!(minimap.get_element("player").is_none());
+    hud.add_damage_indicator(indicator);
+    hud.update(Duration::from_secs_f32(0.1));
+    hud.update(Duration::from_secs_f32(0.1));
 }

@@ -44,7 +44,83 @@ pub struct ParticleEmitterConfig {
     pub burst_count: u32,
     pub burst_interval: f32,
     pub texture_index: u32,
+    /// Requested blend mode for this emitter's particles.
+    ///
+    /// The emitter itself never blends - it produces particle data. The
+    /// drawing pass chooses the pipeline, so this is data for that consumer;
+    /// until it reads it, the pass's single pipeline decides.
     pub blend_mode: crate::render::materials::material::BlendMode,
+}
+
+impl ParticleEmitterConfig {
+    /// Clamp every numeric knob into a usable range, returning whether
+    /// anything changed.
+    ///
+    /// The fields are public and mutable after construction, and the update
+    /// path feeds them straight into ranges, accumulators and divisions: a
+    /// NaN variation panicked inside `rand`, a negative lifetime made a
+    /// particle die on birth, an infinite rate left a permanent backlog. The
+    /// emitter sanitises at construction and once per update, so a later
+    /// `config_mut` edit cannot poison it.
+    pub fn sanitize(&mut self) -> bool {
+        let mut changed = false;
+        let mut fix = |value: &mut f32, min: f32| {
+            let clamped = if value.is_finite() {
+                value.max(min)
+            } else if min == f32::MIN {
+                // A signed quantity (velocity, gravity, spin): its neutral
+                // value is zero, not the most negative float.
+                0.0
+            } else {
+                // NaN and +/-inf are not ranges or rates. Infinity is only
+                // meaningful for `duration`, handled below.
+                min
+            };
+            if *value != clamped {
+                *value = clamped;
+                changed = true;
+            }
+        };
+        fix(&mut self.emission_rate, 0.0);
+        fix(&mut self.particle_lifetime, 0.0);
+        fix(&mut self.particle_lifetime_variation, 0.0);
+        fix(&mut self.particle_size.x, 0.0);
+        fix(&mut self.particle_size.y, 0.0);
+        fix(&mut self.particle_size_variation.x, 0.0);
+        fix(&mut self.particle_size_variation.y, 0.0);
+        fix(&mut self.particle_color.x, 0.0);
+        fix(&mut self.particle_color.y, 0.0);
+        fix(&mut self.particle_color.z, 0.0);
+        fix(&mut self.particle_color.w, 0.0);
+        fix(&mut self.particle_color_variation.x, 0.0);
+        fix(&mut self.particle_color_variation.y, 0.0);
+        fix(&mut self.particle_color_variation.z, 0.0);
+        fix(&mut self.particle_color_variation.w, 0.0);
+        fix(&mut self.particle_velocity.x, f32::MIN);
+        fix(&mut self.particle_velocity.y, f32::MIN);
+        fix(&mut self.particle_velocity.z, f32::MIN);
+        fix(&mut self.particle_velocity_variation.x, 0.0);
+        fix(&mut self.particle_velocity_variation.y, 0.0);
+        fix(&mut self.particle_velocity_variation.z, 0.0);
+        fix(&mut self.emitter_size.x, 0.0);
+        fix(&mut self.emitter_size.y, 0.0);
+        fix(&mut self.emitter_size.z, 0.0);
+        fix(&mut self.gravity.x, f32::MIN);
+        fix(&mut self.gravity.y, f32::MIN);
+        fix(&mut self.gravity.z, f32::MIN);
+        fix(&mut self.drag, 0.0);
+        fix(&mut self.rotation_speed, f32::MIN);
+        fix(&mut self.rotation_speed_variation, 0.0);
+        fix(&mut self.burst_interval, 0.0);
+        // After the closure's last use: it borrows `changed` until here.
+        // Duration may be infinite ("never ends"); only NaN and negative
+        // values are broken.
+        if self.duration.is_nan() || self.duration < 0.0 {
+            self.duration = 0.0;
+            changed = true;
+        }
+        changed
+    }
 }
 
 impl Default for ParticleEmitterConfig {
@@ -114,7 +190,8 @@ impl ParticleEmitter {
         )
     }
 
-    fn with_id(config: ParticleEmitterConfig, emitter_id: u32) -> Self {
+    fn with_id(mut config: ParticleEmitterConfig, emitter_id: u32) -> Self {
+        let _ = config.sanitize();
         let mut particles = Vec::with_capacity(config.max_particles as usize);
         for _ in 0..config.max_particles {
             particles.push(Particle {
@@ -213,8 +290,28 @@ impl ParticleEmitter {
             return;
         }
 
+        // The config is public and mutable: a later edit must not be able to
+        // feed NaN into a range or a division.
+        let _ = self.config.sanitize();
         let delta_seconds = delta_time.as_secs_f32();
+        if !delta_seconds.is_finite() || delta_seconds < 0.0 {
+            return;
+        }
         self.time += delta_seconds;
+
+        // The config is public and mutable: a NaN gravity or drag would turn
+        // every particle's velocity into NaN on this frame. Treat a broken
+        // value as zero instead.
+        let gravity = if self.config.gravity.is_finite() {
+            self.config.gravity
+        } else {
+            Vec3::ZERO
+        };
+        let drag = if self.config.drag.is_finite() {
+            self.config.drag.max(0.0)
+        } else {
+            0.0
+        };
 
         // Update existing particles
         for &index in &self.active_particles {
@@ -222,7 +319,7 @@ impl ParticleEmitter {
             particle.update(delta_time);
 
             // Apply gravity and drag
-            particle.velocity += self.config.gravity * delta_seconds;
+            particle.velocity += gravity * delta_seconds;
             // Bug №185: this was `velocity *= 1.0 - drag * dt`. Drag is
             // applied per *second*, so a hitch (or a low frame rate) easily
             // pushed `drag * dt` past 1, the factor went negative, and the
@@ -230,7 +327,7 @@ impl ParticleEmitter {
             // accelerated away instead of settling. Clamping the factor to
             // [0, 1] makes drag monotone: a frame can at most remove all
             // velocity, never reverse it.
-            let drag_factor = (1.0 - self.config.drag * delta_seconds).clamp(0.0, 1.0);
+            let drag_factor = (1.0 - drag * delta_seconds).clamp(0.0, 1.0);
             particle.velocity *= drag_factor;
 
             // If particle is dead, move it to free list
@@ -256,11 +353,25 @@ impl ParticleEmitter {
         // Emit new particles with fractional accumulator (small rates like
         // 10/s at 60 FPS emit 0.16/frame — truncation without accumulator
         // would never spawn).
+        let emission_rate = if self.config.emission_rate.is_finite() {
+            self.config.emission_rate.max(0.0)
+        } else {
+            0.0
+        };
         if self.emitting && (self.config.loop_emission || self.time < self.config.duration) {
-            self.emission_accumulator += self.config.emission_rate * delta_seconds;
+            self.emission_accumulator += emission_rate * delta_seconds;
+            // The accumulator is a fraction plus a whole count. A huge frame
+            // must not leave an unbounded whole part behind (the `as u32`
+            // saturates, but the subtraction then keeps a giant backlog for
+            // every later frame): spend at most the free pool and drop the
+            // rest.
+            let free = self.free_particles.len() as u32;
             let mut particles_to_emit = self.emission_accumulator as u32;
             self.emission_accumulator -= particles_to_emit as f32;
-            particles_to_emit = particles_to_emit.min(self.free_particles.len() as u32);
+            if particles_to_emit > free {
+                particles_to_emit = free;
+                self.emission_accumulator = 0.0;
+            }
 
             for _ in 0..particles_to_emit {
                 self.emit_particle();
@@ -271,20 +382,36 @@ impl ParticleEmitter {
         // config and never read — a scripted burst schedule silently emitted
         // nothing. A burst fires on its own timer, independent of the
         // continuous emission window, and stops when the emitter stops.
-        if self.emitting && self.config.burst_count > 0 && self.config.burst_interval > 0.0 {
+        if self.emitting && self.config.burst_count > 0 && self.config.burst_interval.is_finite() {
             let interval = self.config.burst_interval.max(0.001);
             self.burst_timer += delta_seconds;
-            while self.burst_timer >= interval {
+            // Catch up at most this many bursts per frame. A long hitch (or a
+            // tiny interval) used to run the `while` thousands of times in one
+            // update; the backlog is dropped instead of being paid forever.
+            const MAX_BURSTS_PER_UPDATE: u32 = 8;
+            let mut fired = 0;
+            while self.burst_timer >= interval && fired < MAX_BURSTS_PER_UPDATE {
                 self.burst_timer -= interval;
                 self.burst(self.config.burst_count);
-                self.bursts_fired += 1;
+                self.bursts_fired = self.bursts_fired.saturating_add(1);
+                fired += 1;
+            }
+            if fired == MAX_BURSTS_PER_UPDATE {
+                self.burst_timer = self.burst_timer.min(interval);
             }
         }
     }
 
     fn emit_particle(&mut self) {
-        let Some(index) = self.free_particles.pop() else {
-            return;
+        // The pool is the authority, not the config: `config_mut` can raise
+        // `max_particles` after the pool was sized, and an out-of-range free
+        // index used to panic on `self.particles[index]` below.
+        let index = loop {
+            match self.free_particles.pop() {
+                Some(index) if index < self.particles.len() => break index,
+                Some(_) => continue,
+                None => return,
+            }
         };
         let mut rng = rand::thread_rng();
 
@@ -325,15 +452,19 @@ impl ParticleEmitter {
         match self.config.emitter_shape {
             EmitterShape::Point => Vec3::ZERO,
             EmitterShape::Sphere => {
-                let radius = self.config.emitter_size.x;
-                let theta = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
-                let phi = rng.gen_range(0.0..std::f32::consts::PI);
-
-                Vec3::new(
-                    radius * theta.sin() * phi.cos(),
-                    radius * phi.sin(),
-                    radius * theta.cos() * phi.cos(),
-                )
+                let radius = Self::extent(self.config.emitter_size.x);
+                if radius <= 0.0 {
+                    return Vec3::ZERO;
+                }
+                // Uniform INSIDE the sphere. The old formula always used the
+                // full radius (a shell) and spread points unevenly (uniform
+                // phi clusters them at the poles). Uniform direction times a
+                // radius distributed as cbrt(u) is uniform in volume.
+                let z: f32 = rng.gen_range(-1.0..1.0);
+                let angle: f32 = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
+                let ring = (1.0 - z * z).max(0.0).sqrt();
+                let radial: f32 = rng.gen_range(0.0..1.0_f32).cbrt();
+                Vec3::new(ring * angle.cos(), z, ring * angle.sin()) * radius * radial
             }
             EmitterShape::Box => {
                 // Bug №189: `gen_range(-s..s)` with s == 0.0 is an empty range
@@ -350,27 +481,35 @@ impl ParticleEmitter {
             }
             EmitterShape::Cone => {
                 // Cone along +Y with base radius emitter_size.x, height emitter_size.y.
-                let h: f32 = rng.gen_range(0.0..self.config.emitter_size.y.max(0.001));
-                let r = self.config.emitter_size.x * (h / self.config.emitter_size.y.max(0.001));
+                let height = Self::extent(self.config.emitter_size.y).max(0.001);
+                let base = Self::extent(self.config.emitter_size.x);
+                let h: f32 = rng.gen_range(0.0..height);
+                let r = base * (h / height);
                 let theta: f32 = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
                 let rr: f32 = rng.gen_range(0.0..r.max(0.001));
                 Vec3::new(rr * theta.cos(), h, rr * theta.sin())
             }
             EmitterShape::Cylinder => {
                 let theta: f32 = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
-                let rr: f32 = rng.gen_range(0.0..self.config.emitter_size.x.max(0.001));
+                let rr: f32 =
+                    rng.gen_range(0.0..Self::extent(self.config.emitter_size.x).max(0.001));
                 // Bug №189: the height range is empty when the extent is 0.0.
-                let hy = self.config.emitter_size.y.abs().max(0.001);
+                let hy = Self::extent(self.config.emitter_size.y).max(0.001);
                 let h: f32 = rng.gen_range(-hy..hy);
                 Vec3::new(rr * theta.cos(), h, rr * theta.sin())
             }
             EmitterShape::Line => {
                 let t: f32 = rng.gen_range(-1.0..1.0);
-                self.config.emitter_size * t
+                Vec3::new(
+                    Self::extent(self.config.emitter_size.x),
+                    Self::extent(self.config.emitter_size.y),
+                    Self::extent(self.config.emitter_size.z),
+                ) * t
             }
             EmitterShape::Circle => {
                 let theta: f32 = rng.gen_range(0.0..2.0 * std::f32::consts::PI);
-                let rr: f32 = rng.gen_range(0.0..self.config.emitter_size.x.max(0.001));
+                let rr: f32 =
+                    rng.gen_range(0.0..Self::extent(self.config.emitter_size.x).max(0.001));
                 Vec3::new(rr * theta.cos(), 0.0, rr * theta.sin())
             }
         }
@@ -406,10 +545,23 @@ impl ParticleEmitter {
     }
 
     fn safe_range(rng: &mut impl rand::Rng, variation: f32) -> f32 {
-        if variation <= 0.0 {
+        // `gen_range(-NaN..NaN)` (and an infinite bound) panics inside rand:
+        // a non-finite variation is not a range, it is a broken config, and
+        // the honest answer is no variation.
+        if !variation.is_finite() || variation <= 0.0 {
             0.0
         } else {
             rng.gen_range(-variation..variation)
+        }
+    }
+
+    /// A finite, non-negative extent: the shapes use it as a half-size and a
+    /// range bound, and NaN would poison every sampled position.
+    fn extent(value: f32) -> f32 {
+        if value.is_finite() {
+            value.abs()
+        } else {
+            0.0
         }
     }
 
@@ -425,7 +577,9 @@ impl ParticleEmitter {
         self.burst_timer = 0.0;
         self.bursts_fired = 0;
 
-        for i in 0..self.config.max_particles as usize {
+        // The pool's length, not the config's: the two can differ once the
+        // public config was edited, and the pool is what the indices address.
+        for i in 0..self.particles.len() {
             self.free_particles.push(i);
         }
 
@@ -443,6 +597,29 @@ impl ParticleEmitter {
 impl Default for ParticleEmitter {
     fn default() -> Self {
         Self::new(ParticleEmitterConfig::default())
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn growing_the_config_after_creation_does_not_panic() {
+        let mut emitter = ParticleEmitter::new(ParticleEmitterConfig {
+            max_particles: 4,
+            emission_rate: 0.0,
+            ..Default::default()
+        });
+        // A caller edits the public config; the pool is still four entries.
+        emitter.config_mut().max_particles = 8;
+        emitter.reset();
+        emitter.burst(8);
+        assert!(
+            emitter.particle_count() <= 4,
+            "the pool is the authority, got {}",
+            emitter.particle_count()
+        );
     }
 }
 
@@ -673,5 +850,78 @@ mod bug_234_235_236_189 {
             2,
             "rate 10/s over 0.2 s must spawn 2 particles"
         );
+    }
+
+    /// A non-finite variation is not a range: `gen_range(-NaN..NaN)` panics
+    /// inside rand. It must read as "no variation".
+    #[test]
+    fn non_finite_variations_do_not_panic() {
+        let mut config = ParticleEmitterConfig::default();
+        config.max_particles = 64;
+        config.emission_rate = 100.0;
+        config.particle_velocity_variation = Vec3::splat(f32::NAN);
+        config.particle_size_variation = Vec2::splat(f32::INFINITY);
+        config.particle_color_variation = Vec4::splat(f32::NAN);
+        config.particle_lifetime_variation = f32::NAN;
+        config.rotation_speed_variation = f32::INFINITY;
+        config.gravity = Vec3::splat(f32::NAN);
+        config.drag = f32::NAN;
+
+        let mut emitter = ParticleEmitter::new(config);
+        emitter.update(Duration::from_millis(16));
+        assert!(emitter.particle_count() > 0);
+        for particle in emitter.live_particles() {
+            assert!(particle.position.is_finite());
+            assert!(particle.velocity.is_finite());
+            assert!(particle.color.is_finite());
+        }
+    }
+
+    /// The sphere used to sample only its shell, unevenly. Uniform volume
+    /// sampling reaches the interior and never leaves the radius.
+    #[test]
+    fn the_sphere_samples_uniformly_inside_not_only_its_shell() {
+        let mut config = ParticleEmitterConfig::default();
+        config.max_particles = 500;
+        config.emission_rate = 100_000.0;
+        config.emitter_shape = EmitterShape::Sphere;
+        config.emitter_size = Vec3::splat(2.0);
+        let mut emitter = ParticleEmitter::new(config);
+        emitter.update(Duration::from_millis(10));
+
+        let live = emitter.live_particles();
+        assert!(live.len() > 100);
+        let mut inside = 0;
+        for particle in &live {
+            let distance = particle.position.length();
+            assert!(distance <= 2.0 + 1e-4, "left the sphere: {distance}");
+            if distance < 1.0 {
+                inside += 1;
+            }
+        }
+        assert!(
+            inside > 0,
+            "every sample sat on the shell: the sphere is not sampled by volume"
+        );
+    }
+
+    /// A tiny interval and a long frame used to run the burst catch-up loop
+    /// thousands of times in one update.
+    #[test]
+    fn the_burst_catch_up_is_bounded_per_update() {
+        let mut config = ParticleEmitterConfig::default();
+        config.max_particles = 1000;
+        config.emission_rate = 0.0;
+        config.burst_count = 1;
+        config.burst_interval = 0.001;
+        let mut emitter = ParticleEmitter::new(config);
+        emitter.update(Duration::from_secs(1));
+        assert!(
+            emitter.bursts_fired <= 8,
+            "one update fired {} bursts",
+            emitter.bursts_fired
+        );
+        // The backlog is dropped, not carried into the next frame forever.
+        assert!(emitter.burst_timer <= 0.001 + 1e-6);
     }
 }

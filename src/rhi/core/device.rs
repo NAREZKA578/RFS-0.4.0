@@ -216,6 +216,9 @@ impl Device {
     /// Found while fixing №314 in the pipeline path: fixing pipelines alone
     /// would have left every pipeline unable to reach a usable pass.
     pub fn create_render_pass(&self, desc: &RenderPassDesc) -> crate::error::RhiResult<RenderPass> {
+        // Bug №125: attachment references, subpass indices and stage/access
+        // pairs are checked once here, for every backend.
+        desc.validate()?;
         if let Some(backend) = &self.backend_resource {
             return backend.create_render_pass(desc);
         }
@@ -343,7 +346,14 @@ impl Device {
             format,
             usage,
             sample_count: SampleCount::X1,
-            dimensions: TextureDimensions::D2,
+            // The signature promises 2D/3D: a depth greater than one is a
+            // volume, and describing it as D2 made `validate` reject it (or,
+            // worse, a backend create the wrong image type).
+            dimensions: if depth > 1 {
+                TextureDimensions::D3
+            } else {
+                TextureDimensions::D2
+            },
             sharing_mode: SharingMode::Exclusive,
             queue_family_indices: Vec::new(),
         };
@@ -533,6 +543,10 @@ impl Device {
         &self,
         desc: &crate::shader::module::ShaderModuleDesc,
     ) -> crate::error::RhiResult<crate::shader::module::ShaderModule> {
+        // Bug №959: the format/entry-point contract is checked once here,
+        // before the backend, so every backend answers the same way instead of
+        // each rejecting the source formats on its own.
+        desc.validate()?;
         let Some(backend) = &self.backend_resource else {
             return Err(crate::error::RhiError::BackendError(
                 "active backend cannot create shader modules".into(),
@@ -564,14 +578,15 @@ impl Device {
         &self,
         layout: &crate::descriptor::DescriptorSetLayout,
     ) -> RhiResult<crate::descriptor::DescriptorSet> {
-        if let Some(backend) = &self.backend_resource {
-            if let Ok(set) = backend.create_descriptor_set(layout) {
-                return Ok(set);
-            }
-        }
-        Err(crate::error::RhiError::BackendError(
-            "active backend cannot allocate descriptor sets".into(),
-        ))
+        let Some(backend) = &self.backend_resource else {
+            return Err(crate::error::RhiError::BackendError(
+                "active backend cannot allocate descriptor sets".into(),
+            ));
+        };
+        // The backend's refusal is the caller's answer: the generic message
+        // used to hide whether the pool was exhausted, the layout was
+        // unsupported or the heap was poisoned.
+        backend.create_descriptor_set(layout)
     }
 
     /// Write descriptors into a set on the active backend.
@@ -580,6 +595,11 @@ impl Device {
         set: &crate::descriptor::DescriptorSet,
         writes: &[crate::descriptor::DescriptorWrite],
     ) -> RhiResult<()> {
+        // The layout check is the RHI's, not a backend's: one error for every
+        // API, before any native descriptor is touched.
+        for write in writes {
+            set.validate_write(write)?;
+        }
         let Some(backend) = &self.backend_resource else {
             // Nothing was written; see `upload_buffer` for why this is an error
             // rather than a success. A descriptor set that was never written
@@ -645,6 +665,7 @@ impl Device {
 
     /// Create a render pass on the active backend.
     pub fn create_gpu_render_pass(&self, desc: &RenderPassDesc) -> RhiResult<RenderPass> {
+        desc.validate()?;
         if let Some(backend) = &self.backend_resource {
             return backend.create_render_pass(desc);
         }
@@ -883,80 +904,94 @@ impl Device {
         let Some(backend) = &self.backend_resource else {
             return;
         };
-        let mut raw: Vec<(ReleaseKind, u64)> = Vec::with_capacity(objects.len());
+        // Generation-aware on purpose: a bare handle cannot distinguish the
+        // live object from a stale one whose handle the driver reused, so the
+        // generation stored with every `GpuResource` travels with it.
+        let mut raw: Vec<(ReleaseKind, u64, u32)> = Vec::with_capacity(objects.len());
         for item in objects {
             match item {
                 Releasable::Texture(texture) => {
                     if let Some(gpu) = texture.backend() {
-                        raw.push((ReleaseKind::Image, gpu.handle));
+                        raw.push((ReleaseKind::Image, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::TextureView(view) => {
                     if let Some(gpu) = view.backend() {
-                        raw.push((ReleaseKind::ImageView, gpu.handle));
+                        raw.push((ReleaseKind::ImageView, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::Framebuffer(framebuffer) => {
                     if let Some(gpu) = framebuffer.backend() {
-                        raw.push((ReleaseKind::Framebuffer, gpu.handle));
+                        raw.push((ReleaseKind::Framebuffer, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::Buffer(buffer) => {
                     if let Some(gpu) = buffer.backend() {
-                        raw.push((ReleaseKind::Buffer, gpu.handle));
+                        raw.push((ReleaseKind::Buffer, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::Sampler(sampler) => {
                     if let Some(gpu) = sampler.backend() {
-                        raw.push((ReleaseKind::Sampler, gpu.handle));
+                        raw.push((ReleaseKind::Sampler, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::ShaderModule(module) => {
                     if let Some(gpu) = module.backend() {
-                        raw.push((ReleaseKind::ShaderModule, gpu.handle));
+                        raw.push((ReleaseKind::ShaderModule, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::DescriptorSetLayout(layout) => {
                     if let Some(gpu) = layout.backend() {
-                        raw.push((ReleaseKind::DescriptorSetLayout, gpu.handle));
+                        raw.push((ReleaseKind::DescriptorSetLayout, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::DescriptorSet(set) => {
                     if let Some(gpu) = set.backend() {
-                        raw.push((ReleaseKind::DescriptorSet, gpu.handle));
+                        raw.push((ReleaseKind::DescriptorSet, gpu.handle, 0));
                         if gpu.memory != 0 {
-                            raw.push((ReleaseKind::DescriptorPool, gpu.memory));
+                            // The pool owns the set; its generation is stored
+                            // on the set's GpuResource by the Vulkan backend.
+                            raw.push((ReleaseKind::DescriptorPool, gpu.memory, gpu.generation));
                         }
                     }
                 }
                 Releasable::RenderPass(pass) => {
                     if let Some(gpu) = pass.backend() {
-                        raw.push((ReleaseKind::RenderPass, gpu.handle));
+                        raw.push((ReleaseKind::RenderPass, gpu.handle, gpu.generation));
                     }
                 }
                 Releasable::GraphicsPipeline(pipeline) => {
                     if let Some(gpu) = pipeline.backend() {
-                        raw.push((ReleaseKind::GraphicsPipeline, gpu.handle));
-                        // Vulkan stores pipeline layout handle in GpuResource.memory and
-                        // tracks it separately; releasing both avoids layout leaks.
+                        raw.push((ReleaseKind::GraphicsPipeline, gpu.handle, gpu.generation));
+                        // Vulkan stores pipeline layout handle in GpuResource.memory
+                        // and tracks it separately; releasing both avoids layout leaks.
+                        // Its generation rides in `memory_type_index` (unused for
+                        // pipelines) so the layout is validated independently too.
                         if gpu.memory != 0 {
-                            raw.push((ReleaseKind::PipelineLayout, gpu.memory));
+                            raw.push((
+                                ReleaseKind::PipelineLayout,
+                                gpu.memory,
+                                gpu.memory_type_index,
+                            ));
                         }
                     }
                 }
                 Releasable::ComputePipeline(pipeline) => {
                     if let Some(gpu) = pipeline.backend() {
-                        raw.push((ReleaseKind::ComputePipeline, gpu.handle));
-                        // Vulkan stores pipeline layout handle in GpuResource.memory and
-                        // tracks it separately; releasing both avoids layout leaks.
+                        raw.push((ReleaseKind::ComputePipeline, gpu.handle, gpu.generation));
+                        // Same pipeline-layout pairing as the graphics pipeline.
                         if gpu.memory != 0 {
-                            raw.push((ReleaseKind::PipelineLayout, gpu.memory));
+                            raw.push((
+                                ReleaseKind::PipelineLayout,
+                                gpu.memory,
+                                gpu.memory_type_index,
+                            ));
                         }
                     }
                 }
             }
         }
-        backend.release_many(&raw);
+        backend.release_many_checked(&raw);
     }
 
     /// Bug №282: `vkQueuePresentKHR` has to wait on a semaphore that the frame's
@@ -1086,8 +1121,14 @@ impl Device {
         width: u32,
         height: u32,
     ) -> RhiResult<Framebuffer> {
-        let (_texture, view) =
-            Texture::adopt_backend_image(width, height, format, image, image_view);
+        let (_texture, view) = Texture::adopt_backend_image(
+            width,
+            height,
+            format,
+            crate::types::TextureDimensions::D2,
+            image,
+            image_view,
+        );
         self.create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
             attachments: vec![
@@ -1120,8 +1161,14 @@ impl Device {
         width: u32,
         height: u32,
     ) -> RhiResult<Framebuffer> {
-        let (_texture, view) =
-            Texture::adopt_backend_image(width, height, format, image, image_view);
+        let (_texture, view) = Texture::adopt_backend_image(
+            width,
+            height,
+            format,
+            crate::types::TextureDimensions::D2,
+            image,
+            image_view,
+        );
         self.create_gpu_framebuffer(&FramebufferDesc {
             render_pass: render_pass.clone(),
             attachments: vec![FramebufferAttachment {
@@ -1259,5 +1306,96 @@ impl Device {
         let gpu = texture.backend()?;
         let backend = self.backend_resource.as_ref()?;
         backend.image_layout(gpu.handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::GpuResource;
+    use crate::types::GraphicsApi;
+    use std::sync::{Arc, Mutex};
+
+    /// Everything the mock backend was asked to do, kept outside the device
+    /// because the device owns (and drops) the backend itself.
+    #[derive(Default)]
+    struct Capture {
+        released: Mutex<Vec<(ReleaseKind, u64, u32)>>,
+        textures: Mutex<Vec<TextureDesc>>,
+    }
+
+    struct CapturingBackend(Arc<Capture>);
+
+    impl BackendResource for CapturingBackend {
+        fn as_raw(&self) -> *const () {
+            std::ptr::null()
+        }
+
+        fn backend_type(&self) -> GraphicsApi {
+            GraphicsApi::Vulkan
+        }
+
+        fn create_texture(&self, desc: &TextureDesc) -> RhiResult<Texture> {
+            self.0.textures.lock().unwrap().push(desc.clone());
+            Ok(Texture::new(desc.clone()))
+        }
+
+        fn release_many_checked(&self, objects: &[(ReleaseKind, u64, u32)]) {
+            self.0.released.lock().unwrap().extend_from_slice(objects);
+        }
+    }
+
+    fn device(capture: &Arc<Capture>) -> Device {
+        Device::from_parts(
+            PhysicalDevice {
+                name: "test".into(),
+                vendor_id: 0,
+                device_id: 0,
+                device_type: PhysicalDeviceType::Discrete,
+                features: Features::default(),
+                limits: Limits::default(),
+                memory_properties: MemoryProperties::default(),
+                queue_families: Vec::new(),
+            },
+            Vec::new(),
+            Box::new(CapturingBackend(Arc::clone(capture))),
+        )
+    }
+
+    /// The convenience signature is documented as 2D/3D; it used to always
+    /// build D2, which `validate` then rejected for a volume.
+    #[test]
+    fn create_texture_picks_d3_for_a_volume() {
+        let capture = Arc::new(Capture::default());
+        let dev = device(&capture);
+        dev.create_texture(4, 4, 4, Format::RGBA8_UNORM, TextureUsage::SAMPLED, 1)
+            .expect("a 4x4x4 volume is valid");
+        dev.create_texture(4, 4, 1, Format::RGBA8_UNORM, TextureUsage::SAMPLED, 1)
+            .expect("a 4x4 image is valid");
+
+        let seen = capture.textures.lock().unwrap();
+        assert_eq!(seen[0].dimensions, TextureDimensions::D3);
+        assert_eq!(seen[1].dimensions, TextureDimensions::D2);
+    }
+
+    /// A raw handle alone cannot tell a live object from a stale one; the
+    /// generation stored in the resource has to reach the backend.
+    #[test]
+    fn release_many_forwards_generations() {
+        let capture = Arc::new(Capture::default());
+        let dev = device(&capture);
+        let mut texture = Texture::new(TextureDesc::default());
+        texture.set_backend(GpuResource {
+            handle: 42,
+            generation: 7,
+            ..Default::default()
+        });
+
+        dev.release_many(&[Releasable::Texture(&texture)]);
+
+        assert_eq!(
+            *capture.released.lock().unwrap(),
+            vec![(ReleaseKind::Image, 42, 7)]
+        );
     }
 }

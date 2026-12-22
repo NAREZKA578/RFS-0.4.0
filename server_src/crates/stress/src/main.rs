@@ -14,14 +14,86 @@ use tracing::{info, warn};
 /// the time apiece without flapping station commands onto the reliable channel.
 const STATION_SWITCH_TICKS: u64 = 240;
 
+/// How often one bot records its smoothed RTT into the run report. `rtt()` is
+/// one EWMA value, not a fresh measurement per call; sampling it every 8 ms
+/// harness iteration built a histogram of the same number.
+const RTT_SAMPLE_FLOOR: Duration = Duration::from_millis(100);
+/// Upper bound on one bot's RTT samples. Past it the history is halved, so a
+/// long run keeps a uniform spread instead of only its first seconds.
+const RTT_SAMPLE_CAP: usize = 4_096;
+
+/// Record one RTT sample, thinning the history at the cap.
+fn record_rtt_sample(samples: &mut Vec<f64>, value: f64) {
+    if samples.len() >= RTT_SAMPLE_CAP {
+        *samples = samples.iter().step_by(2).copied().collect();
+    }
+    samples.push(value);
+}
+
+/// The input one bot sends for an observed server tick.
+///
+/// Bug №1031: the tick field is the server's own number, masked to the wire's
+/// u32 exactly as the real client stamps it (`src/main.rs`:
+/// `(server_tick.0 & 0xFFFF_FFFF) as u32`). The bot used to stamp a local
+/// counter of observed tick *changes*; under load that counter and the
+/// server's tick number are different numbers, so every stale/future verdict
+/// the server derives from `input.tick` was about the wrong value.
+///
+/// Bug №175: asymmetric throttle. `phase.sin() * 0.6` averaged to zero, so
+/// ships barely moved — and a ship that does not move produces almost no
+/// deltas: layer 0 is on a 2-tick interval and layer 2 rides the ship, so both
+/// went nearly silent. Measured: layer 2 sent 155 deltas in 30 s where its
+/// 1-tick interval implies ~900. Biasing the throttle positive makes the ship
+/// actually sail, which is what loads layers 0 and 2.
+fn bot_input(server_tick: u64, phase: f32) -> InputPacket {
+    let throttle = (0.55 + 0.45 * phase.sin()).clamp(0.0, 1.0);
+    InputPacket {
+        tick: (server_tick & 0xFFFF_FFFF) as u32,
+        delta_time: FIXED_DT,
+        move_forward: throttle,
+        move_right: (phase * 0.5).cos() * 0.3,
+        move_up: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        roll: 0.0,
+        actions: InputActions::NONE,
+        station_interaction: None,
+        // Bug №216: send_input stamps the real session; the bot only fills
+        // the movement itself.
+        session: 0,
+    }
+}
+
+/// Whether the event drain may take one more event.
+///
+/// Bug №697: the drain used to run until the queue was empty. Under load the
+/// producer can outrun the bot, so the queue never empties and the bot keeps
+/// working long past its run; the aggregate rate divides by the observed
+/// time, so one overrunner deflates every aggregate number. The run's own
+/// clock is the bound.
+fn drain_may_continue(elapsed: Duration, duration: Duration) -> bool {
+    elapsed < duration
+}
+
 // Plan №19.1: bot harness, no render. Many bot clients spread across ships,
 // measuring server tick cost and per-client traffic as bots scale 20 -> 200.
+#[derive(Default)]
 struct BotReport {
     connected: bool,
+    /// Whether the session was still alive when the bot's run ended.
+    /// `connected` means "connected at some point" (it drives the stalled-bot
+    /// accounting); this is the end state the summary's `connected_at_end`
+    /// must count.
+    connected_at_end: bool,
     state_updates: u64,
     last_entities: usize,
     sent: u64,
     acks: u64,
+    /// Command outcomes the bot actually saw. `ClientEvent::CommandAck`
+    /// used to fall into the catch-all, so a refused EnterStation/FireWeapon
+    /// was invisible in the report.
+    command_acks: u64,
+    command_rejections: u64,
     errors: u64,
     /// Bug №175: a `ServerFull` rejection is a legitimate measurement outcome,
     /// not a fault — the harness is there to find the connection ceiling. It
@@ -65,6 +137,14 @@ struct BotReport {
     /// Wall-clock seconds the bot was connected and sampling, so the observed
     /// tick rate can be compared against the nominal one.
     observed_secs: f64,
+    /// The longest single pass of the harness loop, in milliseconds.
+    ///
+    /// Bug №697 attribution: the run deadline is checked between iterations,
+    /// so a stall inside one pass shows up as observed time past the run
+    /// duration (measured: a 10 s run whose slowest bot reported 18.5 s).
+    /// This field says whether the overrun is one long pass (a stall) or many
+    /// short ones (an ineffective deadline check).
+    max_loop_gap_ms: f64,
     /// Packets this bot received and sent, for comparison against the server's
     /// own `packets_per_round`.
     ///
@@ -222,8 +302,8 @@ fn scan_world(snapshot: &Snapshot, connection_id: Option<u32>) -> WorldView {
         .and_then(|e| e.player_data.as_ref())
         .and_then(|p| p.current_station);
 
-    let at_gun = gun == my_station;
-    let at_helm = helm == my_station;
+    let at_gun = gun.is_some() && gun == my_station;
+    let at_helm = helm.is_some() && helm == my_station;
 
     // Aim at the nearest OTHER ship. Cycling is unnecessary: the ships are
     // static in this scenario, so the nearest one stays the nearest one, and a
@@ -256,6 +336,21 @@ fn scan_world(snapshot: &Snapshot, connection_id: Option<u32>) -> WorldView {
     }
 }
 
+/// The loopback source address for bot `id` — one bot per address.
+///
+/// The old `127.0.0.{id % 254}` put four bots on one IP past 254 while the
+/// comment claimed one per address, which measured the per-IP pre-auth gate
+/// instead of the server. 127/8 is all loopback: `127.a.b.1` with `b` in
+/// 1..=254 and `a` in 0..=255 gives 65 024 distinct sources, plenty for the
+/// 1000-bot clamp.
+fn bot_bind_addr(id: usize) -> std::net::SocketAddr {
+    let host = id % 254 + 1;
+    let net = (id / 254) % 256;
+    format!("127.{net}.{host}.1:0")
+        .parse()
+        .expect("a loopback /8 address")
+}
+
 async fn run_bot(
     id: usize,
     server_addr: std::net::SocketAddr,
@@ -265,39 +360,15 @@ async fn run_bot(
     updates_total: Arc<AtomicU64>,
     rejected_server_full: Arc<AtomicUsize>,
 ) -> BotReport {
-    let mut report = BotReport {
-        connected: false,
-        state_updates: 0,
-        last_entities: 0,
-        sent: 0,
-        acks: 0,
-        errors: 0,
-        rejected_server_full: 0,
-        rejected_other: 0,
-        events_dropped: 0,
-        bw_in_bps: 0.0,
-        bw_out_bps: 0.0,
-        server_tick: 0,
-        rtt_samples_ms: Vec::new(),
-        first_tick: None,
-        tick_advances: 0,
-        missed_tick_publishes: 0,
-        resync_requests: 0,
-        has_map: false,
-        map_obstacles: 0,
-        observed_secs: 0.0,
-        rx_packets: 0,
-        tx_packets: 0,
-        stalled_deltas: 0,
-        stale_deltas: 0,
-        stalls_by_layer: vec![0; LAYER_COUNT],
-        layers: [0; LAYER_COUNT],
-        // Bug №175: read from the client at report time.
-        applied_deltas: 0,
-        applied_deltas_by_layer: vec![0; LAYER_COUNT],
-    };
+    let mut report = BotReport::default();
 
     let client = match NetClient::new(ClientConfig {
+        // Spread bots over the loopback /8. The server's pre-auth gate is per
+        // source IP (1024 datagrams/s), and every bot on 127.0.0.1 measures
+        // THAT gate instead of the server: with 200 bots the admitted count
+        // was exactly 1024 x run seconds. 127/8 is all loopback on Windows, so
+        // one bot per address is enough to test the real path.
+        bind_addr: bot_bind_addr(id),
         server_addr,
         player_name: format!("bot-{id}"),
         // Bug №700: bots must speak the same dialect the server was started
@@ -323,7 +394,7 @@ async fn run_bot(
 
     let start = Instant::now();
     let mut rtt_measured = false;
-    let mut tick: u32 = 0;
+    let mut last_rtt_sample: Option<Instant> = None;
     let mut last_server_tick: u64 = u64::MAX;
     let mut live_entities: HashSet<rfs_core::entity::EntityId> = HashSet::new();
     // Bug №175: load realism. See `scan_world` for why a bot that only sends
@@ -337,17 +408,33 @@ async fn run_bot(
     let mut station_cooldown: u32 = 0;
     let mut fire_cooldown: u32 = 0;
 
+    let mut last_iteration = Instant::now();
     loop {
         if start.elapsed() >= duration {
             break;
         }
+        // Bug №697 attribution: how long the previous pass really took. The
+        // deadline is checked here, between passes, so this is the only way
+        // an overrun can hide.
+        let gap_ms = last_iteration.elapsed().as_secs_f64() * 1000.0;
+        report.max_loop_gap_ms = report.max_loop_gap_ms.max(gap_ms);
+        last_iteration = Instant::now();
         // Bug №175: 16 ms gave ~62 input packets per second against a 30 Hz
         // server, so the bots injected input at twice the simulation rate and
         // the measurement was of the wrong thing. Drain at 120 Hz and only
         // emit input when the server actually advanced a tick.
         tokio::time::sleep(Duration::from_millis(8)).await;
 
-        while let Ok(event) = events.try_recv() {
+        // Bug №697: the drain is bounded by the run's own clock. It used to
+        // run until the queue was empty, and under load the producer outruns
+        // the bot, so the queue never empties: a 10 s run measured 35.8 s for
+        // its slowest bot. Every aggregate rate divides by the summed
+        // observed time, so one overrunning bot silently deflates the whole
+        // figure while the per-bot percentiles look healthy.
+        while drain_may_continue(start.elapsed(), duration) {
+            let Ok(event) = events.try_recv() else {
+                break;
+            };
             match event {
                 ClientEvent::Connected { .. } => {
                     report.connected = true;
@@ -357,7 +444,9 @@ async fn run_bot(
                     warn!("bot-{id} disconnected: {reason:?}");
                     client.disconnect(reason);
                     connected_now.fetch_sub(1, Ordering::Relaxed);
-                    report.connected = false;
+                    // `connected` means "connected at some point" and drives
+                    // the stalled-bot accounting; the end state is its own
+                    // field, filled before finishing.
                     return finish(client, report, live_entities.len());
                 }
                 ClientEvent::ConnectionFailed { reason } => {
@@ -375,16 +464,14 @@ async fn run_bot(
                     return report;
                 }
                 ClientEvent::StateUpdate { snapshot } => {
-                    report.state_updates += 1;
+                    absorb_snapshot(
+                        &snapshot,
+                        client.connection_id(),
+                        &mut report,
+                        &mut live_entities,
+                        &mut world,
+                    );
                     updates_total.fetch_add(1, Ordering::Relaxed);
-                    report.last_entities = snapshot.entities.len() + snapshot.projectiles.len();
-                    live_entities.clear();
-                    live_entities.extend(snapshot.entities.iter().map(|e| e.entity_id));
-                    live_entities.extend(snapshot.projectiles.iter().map(|p| p.entity_id));
-                    // Bug №175: re-scan on every state. The world changes as
-                    // ships move and guns get occupied, and the bot needs the
-                    // current gun and a current target to be worth anything.
-                    world = scan_world(&snapshot, client.connection_id());
                 }
                 ClientEvent::EntityUpdate { entity_id, .. } => {
                     live_entities.insert(entity_id);
@@ -402,6 +489,13 @@ async fn run_bot(
                     report.acks += 1;
                     if !accepted {
                         report.errors += 1;
+                    }
+                }
+                ClientEvent::CommandAck { success, error, .. } => {
+                    report.command_acks += 1;
+                    if !success {
+                        report.command_rejections += 1;
+                        warn!("bot-{id} command refused: {error:?}");
                     }
                 }
                 ClientEvent::Error { .. } => {
@@ -423,12 +517,18 @@ async fn run_bot(
         // in a slot rather than the queue. Drain it here, or the harness would
         // under-count state updates by exactly the amount the client merged.
         if let Some(ClientEvent::StateUpdate { snapshot }) = client.take_latest_state() {
-            report.state_updates += 1;
+            // The coalesced slot is the newest state the bot has, and it
+            // goes through the same absorb as the queue: skipping the scan
+            // here left the bot acting on an older world than the one it
+            // just counted.
+            absorb_snapshot(
+                &snapshot,
+                client.connection_id(),
+                &mut report,
+                &mut live_entities,
+                &mut world,
+            );
             updates_total.fetch_add(1, Ordering::Relaxed);
-            report.last_entities = snapshot.entities.len() + snapshot.projectiles.len();
-            live_entities.clear();
-            live_entities.extend(snapshot.entities.iter().map(|e| e.entity_id));
-            live_entities.extend(snapshot.projectiles.iter().map(|p| p.entity_id));
         }
         report.events_dropped = client.events_dropped();
 
@@ -441,35 +541,10 @@ async fn run_bot(
             if server_tick != last_server_tick {
                 last_server_tick = server_tick;
                 // Per-bot phase offset so inputs differ across the fleet.
-                let phase = (tick as f32) * 0.05 + id as f32 * 0.7;
-
-                // Bug №175: asymmetric throttle. `phase.sin() * 0.6` averaged to
-                // zero, so ships barely moved — and a ship that does not move
-                // produces almost no deltas: layer 0 is on a 2-tick interval and
-                // layer 2 rides the ship, so both went nearly silent. Measured:
-                // layer 2 sent 155 deltas in 30 s where its 1-tick interval
-                // implies ~900. Biasing the throttle positive makes the ship
-                // actually sail, which is what loads layers 0 and 2.
-                let throttle = (0.55 + 0.45 * phase.sin()).clamp(0.0, 1.0);
-
-                let input = InputPacket {
-                    tick,
-                    delta_time: FIXED_DT,
-                    move_forward: throttle,
-                    move_right: (phase * 0.5).cos() * 0.3,
-                    move_up: 0.0,
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    roll: 0.0,
-                    actions: InputActions::NONE,
-                    station_interaction: None,
-                    // Bug №216: send_input stamps the real session; the bot
-                    // only fills the movement itself.
-                    session: 0,
-                };
+                let phase = (server_tick as f32) * 0.05 + id as f32 * 0.7;
+                let input = bot_input(server_tick, phase);
                 client.send_input(input);
                 report.sent += 1;
-                tick = tick.wrapping_add(1);
 
                 // Bug №175 → STATION-02: move between the helm and the gun.
                 // The server now lets only the helm occupant steer, so a bot
@@ -548,16 +623,39 @@ async fn run_bot(
         // iteration and cheap, and the RTT list is bounded by the run length.
         if client.is_connected() {
             record_tick_observation(&mut report, client.server_tick().0);
-            if rtt_measured {
-                report
-                    .rtt_samples_ms
-                    .push(client.rtt().as_secs_f64() * 1000.0);
+            if rtt_measured && last_rtt_sample.is_none_or(|at| at.elapsed() >= RTT_SAMPLE_FLOOR) {
+                last_rtt_sample = Some(Instant::now());
+                record_rtt_sample(
+                    &mut report.rtt_samples_ms,
+                    client.rtt().as_secs_f64() * 1000.0,
+                );
             }
             report.observed_secs = start.elapsed().as_secs_f64();
         }
     }
 
     finish(client, report, live_entities.len())
+}
+
+/// Folds one snapshot into the bot's live picture. Both the event queue and
+/// the coalesced `latest_state` slot arrive here, so the newest state cannot
+/// be counted without also refreshing the world view the bot acts on.
+fn absorb_snapshot(
+    snapshot: &Snapshot,
+    connection_id: Option<u32>,
+    report: &mut BotReport,
+    live_entities: &mut HashSet<rfs_core::entity::EntityId>,
+    world: &mut WorldView,
+) {
+    report.state_updates += 1;
+    report.last_entities = snapshot.entities.len() + snapshot.projectiles.len();
+    live_entities.clear();
+    live_entities.extend(snapshot.entities.iter().map(|e| e.entity_id));
+    live_entities.extend(snapshot.projectiles.iter().map(|p| p.entity_id));
+    // Bug №175: re-scan on every state. The world changes as ships move and
+    // guns get occupied, and the bot needs the current gun and a current
+    // target to be worth anything.
+    *world = scan_world(snapshot, connection_id);
 }
 
 /// Bug №266 part (б): the shared counting path for "what did this bot see".
@@ -587,6 +685,10 @@ fn record_tick_observation(report: &mut BotReport, observed: u64) {
 }
 
 fn finish(client: NetClient, mut report: BotReport, live: usize) -> BotReport {
+    // Read the end state before disconnecting: `connected` alone is "was
+    // connected at some point", so the summary used to count a bot whose
+    // session had already died without a drained Disconnected event.
+    report.connected_at_end = client.is_connected();
     let stats = client.bandwidth_stats();
     report.bw_in_bps = stats.received_bps;
     report.bw_out_bps = stats.sent_bps;
@@ -621,8 +723,26 @@ fn finish(client: NetClient, mut report: BotReport, live: usize) -> BotReport {
     report
 }
 
+/// Bots whose session was alive when their run ended. `connected` alone is
+/// "ever connected", so it over-counted.
+fn count_connected_at_end(reports: &[BotReport]) -> usize {
+    reports.iter().filter(|r| r.connected_at_end).count()
+}
+
+/// Per-bot observed tick rates, including 0 Hz for a bot that connected but
+/// never saw the tick advance. Excluding the stalled ones is exactly how a
+/// p05 of "healthy" bots hides the wall they are stuck behind.
+fn per_bot_rates(reports: &[BotReport]) -> Vec<f64> {
+    reports
+        .iter()
+        .filter(|r| r.observed_secs > 0.0)
+        .map(|r| r.tick_advances as f64 / r.observed_secs)
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let process_start = Instant::now();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?),
@@ -703,10 +823,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    let connected_peak = reports.iter().filter(|r| r.connected).count();
+    let connected_at_end = count_connected_at_end(&reports);
     let updates: u64 = reports.iter().map(|r| r.state_updates).sum();
     let sent: u64 = reports.iter().map(|r| r.sent).sum();
     let acks: u64 = reports.iter().map(|r| r.acks).sum();
+    let command_acks: u64 = reports.iter().map(|r| r.command_acks).sum();
+    let command_rejections: u64 = reports.iter().map(|r| r.command_rejections).sum();
     let errors: u64 = reports.iter().map(|r| r.errors).sum();
     let rejected_full: u64 = reports.iter().map(|r| r.rejected_server_full).sum();
     let rejected_other: u64 = reports.iter().map(|r| r.rejected_other).sum();
@@ -725,17 +847,13 @@ async fn main() -> Result<()> {
     // Latency: every bot's RTT samples pooled into one list, so a percentile is
     // over the whole run rather than over a per-bot average — an average of
     // averages hides exactly the tail the plan is looking for.
-    let mut all_rtt: Vec<f64> = reports
-        .iter()
-        .flat_map(|r| r.rtt_samples_ms.clone())
-        .collect();
-    all_rtt.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let percentile = |p: f64| -> f64 {
-        if all_rtt.is_empty() {
-            return 0.0;
-        }
-        let idx = ((all_rtt.len() as f64 - 1.0) * p).round() as usize;
-        all_rtt[idx.min(all_rtt.len() - 1)]
+    let all_rtt: Vec<f64> = {
+        let mut v: Vec<f64> = reports
+            .iter()
+            .flat_map(|r| r.rtt_samples_ms.clone())
+            .collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v
     };
     let rtt_mean = if all_rtt.is_empty() {
         0.0
@@ -757,6 +875,20 @@ async fn main() -> Result<()> {
         .count();
     let ticks_advanced: u64 = reports.iter().map(|r| r.tick_advances).sum();
     let observed_secs: f64 = reports.iter().map(|r| r.observed_secs).sum();
+    // Bug №697 attribution: the aggregate rate divides by this sum, so its
+    // spread has to be visible. One bot that outlived the run by a factor
+    // would silently halve the aggregate while every per-bot percentile
+    // stayed healthy.
+    let observed_min = reports
+        .iter()
+        .map(|r| r.observed_secs)
+        .reduce(f64::min)
+        .unwrap_or(0.0);
+    let observed_max = reports.iter().map(|r| r.observed_secs).fold(0.0, f64::max);
+    let max_loop_gap_ms = reports
+        .iter()
+        .map(|r| r.max_loop_gap_ms)
+        .fold(0.0, f64::max);
     let observed_hz = if observed_secs > 0.0 {
         ticks_advanced as f64 / observed_secs
     } else {
@@ -764,22 +896,16 @@ async fn main() -> Result<()> {
     };
     // Per-bot rate against the nominal one: one shared figure would let a
     // handful of fast bots hide a crowd of stalled ones.
-    let per_bot_hz: Vec<f64> = reports
-        .iter()
-        .filter(|r| r.observed_secs > 0.0 && r.tick_advances > 0)
-        .map(|r| r.tick_advances as f64 / r.observed_secs)
-        .collect();
+    let per_bot_hz = per_bot_rates(&reports);
     let per_bot_sorted = {
         let mut v = per_bot_hz.clone();
         v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         v
     };
-    let per_bot_p05 = per_bot_sorted.first().copied().unwrap_or(0.0);
-    let per_bot_p50 = if per_bot_sorted.is_empty() {
-        0.0
-    } else {
-        per_bot_sorted[per_bot_sorted.len() / 2]
-    };
+    // Real percentiles over the sorted per-bot rates. `p05` used to be the
+    // MINIMUM (`first()`), which is not what its label said.
+    let per_bot_p05 = percentile(&per_bot_sorted, 0.05);
+    let per_bot_p50 = percentile(&per_bot_sorted, 0.50);
     // Bug №175: the cross-check that was previously computed and thrown away.
     // `updates_total` is maintained by every bot as events arrive, so the sum
     // of per-bot reports must match it; a mismatch means the harness lost
@@ -795,8 +921,9 @@ async fn main() -> Result<()> {
         warn!("stress: {dropped} client events were dropped (bounded queue full)");
     }
     info!(
-        "stress summary: bots={bots} reports_collected={reports_collected} connected_at_end={connected_peak} \
-         state_updates={updates} avg_entities_per_bot={:.1} sent={sent} acks={acks} errors={errors} \
+        "stress summary: bots={bots} reports_collected={reports_collected} connected_at_end={connected_at_end} \
+         state_updates={updates} avg_entities_per_bot={:.1} sent={sent} acks={acks} command_acks={command_acks} \
+         command_rejections={command_rejections} errors={errors} \
          rejected_server_full={rejected_full} rejected_other={rejected_other} events_dropped={dropped} \
          bw_in_total={:.1}KB/s bw_out_total={:.1}KB/s bw_in_per_bot={:.1}KB/s",
         per_requested_bot(entities as f64, bots),
@@ -806,16 +933,21 @@ async fn main() -> Result<()> {
     );
     info!(
         "stress network: rtt_mean={rtt_mean:.2}ms p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms samples={}",
-        percentile(0.50),
-        percentile(0.95),
-        percentile(0.99),
+        percentile(&all_rtt, 0.50),
+        percentile(&all_rtt, 0.95),
+        percentile(&all_rtt, 0.99),
         all_rtt.last().copied().unwrap_or(0.0),
         all_rtt.len(),
     );
     info!(
         "stress tick_delivery: live_bots={live_bots}/{bots} stalled_bots={stalled_bots} \
          ticks_advanced={ticks_advanced} observed_hz_aggregate={observed_hz:.2} \
+         observed_secs_total={observed_secs:.1} min={observed_min:.1} max={observed_max:.1} \
+         max_loop_gap_ms={max_loop_gap_ms:.1} \
+         run_duration_s={} wall_secs={:.1} \
          per_bot_hz_p05={per_bot_p05:.2} per_bot_hz_p50={per_bot_p50:.2} nominal_hz={}",
+        duration.as_secs(),
+        process_start.elapsed().as_secs_f64(),
         rfs_core::time::TICK_RATE as f32,
     );
     // Bug #267: the client-apply rate, from events actually delivered to the
@@ -824,7 +956,13 @@ async fn main() -> Result<()> {
     // observed_hz is ~20, the observed_hz gap is the sampling loop, not the
     // network.
     let updates: u64 = reports.iter().map(|r| r.state_updates).sum();
-    let update_hz = updates as f64 / observed_secs;
+    // A run where every bot was refused (ServerFull) has no observed time;
+    // printing NaN there would make the worst case look like a measurement.
+    let update_hz = if observed_secs > 0.0 {
+        updates as f64 / observed_secs
+    } else {
+        0.0
+    };
     info!(
         "stress applied: state_updates_total={updates} state_updates_hz_aggregate={update_hz:.2}",
     );
@@ -1000,6 +1138,20 @@ fn pause_for_console() {
     let _ = std::io::stdin().read_line(&mut line);
 }
 
+/// Nearest-rank percentile over an ALREADY SORTED sample. `p` is clamped to
+/// 0..=1, so a caller's bad value is a bound, never an out-of-bounds index.
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    debug_assert!(
+        sorted.windows(2).all(|pair| pair[0] <= pair[1]),
+        "percentile needs a sorted sample"
+    );
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
 /// Bug №72: the per-bot figures divide by the fleet that was REQUESTED, not
 /// by the number of reports that came back.
 ///
@@ -1027,36 +1179,7 @@ mod summary_accounting_tests {
     use rfs_core::packet::ConnectRejectReason;
 
     fn blank_report() -> BotReport {
-        BotReport {
-            connected: false,
-            state_updates: 0,
-            last_entities: 0,
-            sent: 0,
-            acks: 0,
-            errors: 0,
-            rejected_server_full: 0,
-            rejected_other: 0,
-            events_dropped: 0,
-            bw_in_bps: 0.0,
-            bw_out_bps: 0.0,
-            server_tick: 0,
-            rtt_samples_ms: Vec::new(),
-            first_tick: None,
-            tick_advances: 0,
-            missed_tick_publishes: 0,
-            resync_requests: 0,
-            has_map: false,
-            map_obstacles: 0,
-            observed_secs: 0.0,
-            rx_packets: 0,
-            tx_packets: 0,
-            stalled_deltas: 0,
-            stale_deltas: 0,
-            stalls_by_layer: vec![0; LAYER_COUNT],
-            layers: [0; LAYER_COUNT],
-            applied_deltas: 0,
-            applied_deltas_by_layer: vec![0; LAYER_COUNT],
-        }
+        BotReport::default()
     }
 
     #[test]
@@ -1109,36 +1232,7 @@ mod tick_observation_tests {
     use super::*;
 
     fn blank_report() -> BotReport {
-        BotReport {
-            connected: false,
-            state_updates: 0,
-            last_entities: 0,
-            sent: 0,
-            acks: 0,
-            errors: 0,
-            rejected_server_full: 0,
-            rejected_other: 0,
-            events_dropped: 0,
-            bw_in_bps: 0.0,
-            bw_out_bps: 0.0,
-            server_tick: 0,
-            rtt_samples_ms: Vec::new(),
-            first_tick: None,
-            tick_advances: 0,
-            missed_tick_publishes: 0,
-            resync_requests: 0,
-            has_map: false,
-            map_obstacles: 0,
-            observed_secs: 0.0,
-            rx_packets: 0,
-            tx_packets: 0,
-            stalled_deltas: 0,
-            stale_deltas: 0,
-            stalls_by_layer: vec![0; LAYER_COUNT],
-            layers: [0; LAYER_COUNT],
-            applied_deltas: 0,
-            applied_deltas_by_layer: vec![0; LAYER_COUNT],
-        }
+        BotReport::default()
     }
 
     #[test]
@@ -1195,6 +1289,336 @@ mod tick_observation_tests {
         assert_eq!(report.missed_tick_publishes, 0);
         assert_eq!(report.first_tick, Some(40));
         assert_eq!(report.server_tick, 40);
+    }
+}
+
+#[cfg(test)]
+mod percentile_tests {
+    use super::*;
+
+    #[test]
+    fn nearest_rank_percentiles_over_a_sorted_sample() {
+        assert_eq!(percentile(&[], 0.5), 0.0, "no samples is zero, not a panic");
+        assert_eq!(percentile(&[42.0], 0.95), 42.0);
+        let sorted = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(percentile(&sorted, 0.0), 1.0);
+        assert_eq!(percentile(&sorted, 0.5), 3.0);
+        assert_eq!(percentile(&sorted, 0.95), 5.0);
+        assert_eq!(percentile(&sorted, 1.0), 5.0);
+        // A caller's p outside 0..=1 is clamped, never an out-of-bounds index.
+        assert_eq!(percentile(&sorted, 2.0), 5.0);
+        assert_eq!(percentile(&sorted, -1.0), 1.0);
+    }
+
+    #[test]
+    fn the_rtt_history_is_thinned_instead_of_growing() {
+        let mut samples: Vec<f64> = (0..RTT_SAMPLE_CAP).map(|i| i as f64).collect();
+        record_rtt_sample(&mut samples, 1.0);
+        assert_eq!(samples.len(), RTT_SAMPLE_CAP / 2 + 1);
+        assert_eq!(samples[0], 0.0);
+        assert_eq!(samples[1], 2.0, "every second sample survives the thinning");
+        assert_eq!(*samples.last().expect("non-empty"), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod input_tick_tests {
+    //! Bug №1031: the bot's `input.tick` must be the server tick it observed,
+    //! not a local counter of tick changes. Under load the two drift apart,
+    //! and the server's stale/future watermark then judges a number that has
+    //! nothing to do with the simulation's own.
+
+    use super::*;
+
+    #[test]
+    fn the_stamp_is_the_server_tick_not_a_local_counter() {
+        // A local counter that started at zero would answer 0 and 1 here.
+        assert_eq!(bot_input(1000, 0.0).tick, 1000);
+        assert_eq!(bot_input(1001, 0.0).tick, 1001);
+        assert_ne!(
+            bot_input(1000, 0.0).tick,
+            bot_input(1001, 0.0).tick,
+            "two different server ticks must not collapse into one stamp"
+        );
+    }
+
+    #[test]
+    fn the_stamp_wraps_like_the_real_client_masks_it() {
+        // The wire tick is u32 and the real client masks with 0xFFFF_FFFF
+        // (`src/main.rs`). The bot must agree at the wrap instead of
+        // saturating or panicking.
+        assert_eq!(bot_input(u32::MAX as u64, 0.0).tick, u32::MAX);
+        assert_eq!(bot_input(u32::MAX as u64 + 1, 0.0).tick, 0);
+        assert_eq!(bot_input(u32::MAX as u64 + 5, 0.0).tick, 4);
+    }
+}
+
+#[cfg(test)]
+mod drain_deadline_tests {
+    //! Bug №697: a bot's run ends when its own clock says so, not when its
+    //! event queue happens to empty. A queue kept non-empty by a faster
+    //! producer is exactly the loaded case, and it used to stretch a 10 s run
+    //! to 35.8 s for the slowest bot.
+
+    use super::*;
+
+    #[test]
+    fn the_event_drain_is_bounded_by_the_run_duration() {
+        let run = Duration::from_secs(10);
+        assert!(
+            drain_may_continue(Duration::from_secs(9), run),
+            "inside the run the drain may continue"
+        );
+        assert!(
+            !drain_may_continue(run, run),
+            "at the deadline the drain stops even if events are ready"
+        );
+        assert!(
+            !drain_may_continue(Duration::from_secs(35), run),
+            "an overrun is not allowed to continue"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scan_world_tests {
+    //! `scan_world` is the bot's whole picture of the world and is almost a
+    //! pure function: a snapshot in, a view out. These pin the three links it
+    //! walks (player -> ship -> stations), the seat flags and the target
+    //! choice, without a socket.
+
+    use super::*;
+    use rfs_core::entity::EntityId;
+    use rfs_core::math::{Transform, Vec3f};
+    use rfs_core::packet::{EntityFlags, EntityType, PlayerPosture, StationType};
+    use rfs_core::time::Tick;
+    use rfs_net::snapshot::{
+        EntitySnapshot, PlayerSnapshotData, ShipSnapshotData, Snapshot, StationSnapshotData,
+    };
+
+    fn position(x: f32) -> Vec3f {
+        Vec3f::new(x, 0.0, 0.0)
+    }
+
+    fn entity(id: u64, position: Vec3f) -> EntitySnapshot {
+        EntitySnapshot {
+            entity_id: EntityId::new(id),
+            entity_type: EntityType::Ship,
+            transform: Transform::from_position(position),
+            position_exact: rfs_core::world_position::WorldPosition::from_vec3(position),
+            velocity: Vec3f::ZERO,
+            angular_velocity: Vec3f::ZERO,
+            health: 100.0,
+            max_health: 100.0,
+            flags: EntityFlags::NONE,
+            ship_data: None,
+            station_data: None,
+            player_data: None,
+        }
+    }
+
+    fn player(
+        id: u64,
+        player_id: u32,
+        ship: u64,
+        station: Option<u64>,
+        position: Vec3f,
+    ) -> EntitySnapshot {
+        EntitySnapshot {
+            entity_type: EntityType::Player,
+            player_data: Some(PlayerSnapshotData {
+                player_id,
+                name: format!("bot-{player_id}"),
+                team: 0,
+                current_station: station.map(EntityId::new),
+                current_ship: Some(EntityId::new(ship)),
+                posture: PlayerPosture::Standing,
+                health: 100.0,
+                stamina: 100.0,
+            }),
+            ..entity(id, position)
+        }
+    }
+
+    fn ship(id: u64, stations: &[u64], position: Vec3f) -> EntitySnapshot {
+        EntitySnapshot {
+            ship_data: Some(ShipSnapshotData {
+                ship_class_id: 1,
+                compartments: Vec::new(),
+                stations: stations.iter().copied().map(EntityId::new).collect(),
+                fuel: 1.0,
+                max_fuel: 1.0,
+                speed: 0.0,
+                max_speed: 1.0,
+                heading: 0.0,
+                rudder_angle: 0.0,
+                throttle: 0.0,
+                last_hit: None,
+            }),
+            ..entity(id, position)
+        }
+    }
+
+    fn station(id: u64, kind: StationType, position: Vec3f) -> EntitySnapshot {
+        EntitySnapshot {
+            entity_type: EntityType::Station,
+            station_data: Some(StationSnapshotData {
+                station_type: kind,
+                occupant: None,
+                yaw: 0.0,
+                pitch: 0.0,
+                reload_progress: 1.0,
+                ammo_type: 0,
+                ammo_count: 1,
+                max_ammo: 1,
+                health: 100.0,
+                max_health: 100.0,
+                cooldown: 0.0,
+                max_cooldown: 1.0,
+                is_operational: true,
+            }),
+            ..entity(id, position)
+        }
+    }
+
+    fn snapshot(entities: Vec<EntitySnapshot>) -> Snapshot {
+        Snapshot {
+            tick: Tick(1),
+            time: 0.0,
+            entities,
+            projectiles: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_bot_finds_its_own_gun_and_helm_and_the_nearest_other_ship() {
+        let world = snapshot(vec![
+            player(10, 7, 100, Some(200), position(0.0)),
+            ship(100, &[200, 201], position(0.0)),
+            station(200, StationType::Gun, position(0.0)),
+            station(201, StationType::Helm, position(0.0)),
+            ship(300, &[], position(500.0)),
+            ship(301, &[], position(50.0)),
+        ]);
+
+        let view = scan_world(&world, Some(7));
+        assert_eq!(view.gun, Some(EntityId::new(200)));
+        assert_eq!(view.helm, Some(EntityId::new(201)));
+        assert!(view.at_gun, "the player sits at the gun");
+        assert!(!view.at_helm);
+        assert_eq!(
+            view.target,
+            Some(position(50.0)),
+            "the nearest other ship is the target, not the first one in the list"
+        );
+    }
+
+    #[test]
+    fn a_bot_with_no_snapshot_of_itself_sees_nothing() {
+        let world = snapshot(vec![ship(100, &[200], position(0.0))]);
+        assert_eq!(scan_world(&world, Some(7)).gun, None);
+        assert_eq!(scan_world(&world, None).gun, None);
+    }
+
+    #[test]
+    fn a_post_the_bot_does_not_hold_is_not_reported_as_held() {
+        // Nobody is at any station: both ids are None. The old
+        // `gun == my_station` said "at gun" for None == None.
+        let world = snapshot(vec![
+            player(10, 7, 100, None, position(0.0)),
+            ship(100, &[200, 201], position(0.0)),
+            station(200, StationType::Gun, position(0.0)),
+            station(201, StationType::Helm, position(0.0)),
+        ]);
+        let view = scan_world(&world, Some(7));
+        assert!(!view.at_gun, "no seat is not the gun seat");
+        assert!(!view.at_helm, "no seat is not the helm seat");
+    }
+
+    /// Both snapshot paths must refresh the world view: the coalesced
+    /// `latest_state` slot used to be counted without a scan, leaving the bot
+    /// acting on an older world than the one it just consumed.
+    #[test]
+    fn absorbing_a_snapshot_refreshes_the_world_view() {
+        let world = snapshot(vec![
+            player(10, 7, 100, Some(200), position(0.0)),
+            ship(100, &[200, 201], position(0.0)),
+            station(200, StationType::Gun, position(0.0)),
+            station(201, StationType::Helm, position(0.0)),
+        ]);
+        let mut report = BotReport::default();
+        let mut live = HashSet::new();
+        let mut view = WorldView::default();
+
+        absorb_snapshot(&world, Some(7), &mut report, &mut live, &mut view);
+
+        assert_eq!(report.state_updates, 1);
+        assert_eq!(
+            view.gun,
+            Some(EntityId::new(200)),
+            "the newest snapshot must also update what the bot aims with"
+        );
+        assert!(live.contains(&EntityId::new(100)), "entities are tracked");
+    }
+}
+
+#[cfg(test)]
+mod fleet_accounting_tests {
+    use super::*;
+
+    /// Past 254 bots the old `id % 254` put four bots on one IP while the
+    /// comment claimed one per address, so the run measured the per-IP gate.
+    #[test]
+    fn every_bot_gets_its_own_source_address() {
+        let mut seen = HashSet::new();
+        for id in 0..1000 {
+            let addr = bot_bind_addr(id);
+            assert!(addr.ip().is_loopback(), "{addr} is not loopback");
+            assert!(seen.insert(addr.ip()), "bot {id} reuses {}", addr.ip());
+        }
+    }
+
+    /// A connected bot that never saw the tick advance is 0 Hz, and it is
+    /// exactly what the p05 must expose; the old filter dropped it.
+    #[test]
+    fn per_bot_rates_include_stalled_bots() {
+        let mut stalled = BotReport {
+            connected: true,
+            observed_secs: 10.0,
+            ..BotReport::default()
+        };
+        stalled.tick_advances = 0;
+        let fast = BotReport {
+            observed_secs: 10.0,
+            tick_advances: 300,
+            ..BotReport::default()
+        };
+        let rates = per_bot_rates(&[stalled, fast]);
+        assert_eq!(rates.len(), 2, "the stalled bot must be in the sample");
+        assert!(
+            rates.contains(&0.0),
+            "the stalled bot reads 0 Hz: {rates:?}"
+        );
+        assert!(
+            rates.contains(&30.0),
+            "the healthy bot reads 30 Hz: {rates:?}"
+        );
+    }
+
+    /// `connected` is "ever connected"; the summary must count the end state.
+    #[test]
+    fn connected_at_end_counts_the_end_state_not_the_ever_connected_flag() {
+        let report = BotReport {
+            connected: true,
+            connected_at_end: false,
+            ..BotReport::default()
+        };
+        assert_eq!(
+            count_connected_at_end(&[report]),
+            0,
+            "a session that died before the run ended is not connected at the end"
+        );
     }
 }
 

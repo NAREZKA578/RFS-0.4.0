@@ -2,16 +2,17 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 //!
-//! Honest contract (Bug №204). The effects below are shells, and they say so:
-//! each keeps its real configuration and enable knob, and every stage that
-//! used to *pretend* to run now returns `RhiError::NotSupported` instead of
-//! imitating work through the encoder's silent stubs. A disabled effect is an
-//! honest no-op; an enabled one refuses. Nothing in this module renders.
+//! The effects are real fullscreen passes: FXAA, HDR tone mapping, bloom, depth
+//! of field and motion blur each read their inputs, run their committed shader
+//! and write the output view. A disabled effect is an honest no-op; one that is
+//! enabled without the inputs it needs (depth for DoF and motion blur, camera
+//! matrices for motion blur) refuses with the reason instead of pretending.
 //!
-//! That is the layer's boundary, not a bug to patch here: the missing pieces
-//! are fullscreen-quad passes, pipelines and effect shaders. Building those
-//! waits on the owner's shader decision (HLSL vs a single WGSL source fanout
-//! via naga/DXC), then is done as its own move — not smuggled into a cleanup.
+//! What is deliberately not here: the multi-pass bloom mip chain (the shader's
+//! fixed kernel is the whole blur today), and per-effect shader hot reload.
+//!
+//! Honest history (Bug №204): the effects used to be shells that "processed"
+//! frames through the silent encoder stubs. They no longer imitate work.
 
 pub mod bloom;
 pub mod dof;
@@ -26,6 +27,36 @@ pub use fxaa::FXAAEffect;
 pub use hdr::HDREffect;
 pub use manager::PostProcessManager;
 pub use motion_blur::MotionBlurEffect;
+
+/// Whether two views name the same image.
+///
+/// The policy the manager's overwrite guard introduced (Bug #989): with GPU
+/// backing the texture's own identity (handle + generation) decides; without
+/// it (CPU-only tests) equal descriptors would conflate two unrelated
+/// textures, so the wrapper's address is the only identity there is. Every
+/// effect's target cache compares its stored views through this, not through
+/// `TextureView`'s derived equality: a recreated view of the same texture is a
+/// different object with identical fields, and the cache must notice.
+pub(crate) fn same_image(a: &crate::rhi::TextureView, b: &crate::rhi::TextureView) -> bool {
+    if a.texture().has_gpu_backing() && b.texture().has_gpu_backing() {
+        a.texture() == b.texture()
+    } else {
+        std::ptr::eq(a, b)
+    }
+}
+
+/// Whether two views name the same view object.
+///
+/// The caches key on the exact view their descriptor set and framebuffer were
+/// built from, so this is stricter than [`same_image`] on purpose: derived
+/// equality includes the backend view handle, which means a recreated view of
+/// the same texture (new handle, identical fields) is detected while a clone of
+/// the same view compares equal. On a CPU-only device there are no handles and
+/// equal descriptions are the whole identity - a recreated view is
+/// indistinguishable and functionally equivalent, so reuse is correct.
+pub(crate) fn same_view(a: &crate::rhi::TextureView, b: &crate::rhi::TextureView) -> bool {
+    a == b
+}
 
 // Re-export config types for convenience
 pub use self::DepthOfFieldConfig as DofConfig;

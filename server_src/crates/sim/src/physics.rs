@@ -1,5 +1,5 @@
 use rfs_core::math::{Bounds, Quatf, Transform, Vec3f};
-use rfs_core::ocean::{ocean_time, sample as sample_ocean, OceanSpec};
+use rfs_core::ocean::{ocean_time, sample as sample_ocean, OceanSpec, SEAWATER_DENSITY_KG_PER_M3};
 use serde::{Deserialize, Serialize};
 
 /// Bug №725: the waterline area the hydrostatics integrate buoyancy over.
@@ -14,7 +14,15 @@ use serde::{Deserialize, Serialize};
 /// `DEFAULT_HULL_AREA` (not a `#[serde(default)]` on the field alone) because
 /// the derive's default for `f32` is `0.0`, which is the one value a hull area
 /// cannot be — that would read as "no buoyancy at all".
-const DEFAULT_HULL_AREA: f32 = 1000.0;
+/// Fallback waterline area, m², for a class that declares none.
+///
+/// Derived balance: a 500 t hull floating 5 m deep displaces
+/// 500 000 / 1025 ≈ 488 m³, so its waterline area is ≈ 98 m². The historical
+/// 1000 was ten times that and made buoyancy ten times the weight: an idle
+/// hull was fired up out of the water on the first tick. Classes loaded from
+/// disk derive their own value in `from_ship_config`; this is only the
+/// default for a hand-built config.
+const DEFAULT_HULL_AREA: f32 = 100.0;
 
 /// The `#[serde(default = ...)]` engine the field below names.
 fn default_hull_area() -> f32 {
@@ -43,18 +51,34 @@ pub struct ShipPhysicsConfig {
 }
 
 impl Default for ShipPhysicsConfig {
+    /// Calibrated against the frigate the project actually fields
+    /// (≈500 t, ≈90 m), not inherited from history. The reference numbers:
+    ///
+    /// * **Propulsion**: full ahead is `m·a` = 500 t × 0.5 m/s² = 250 kN. A
+    ///   frigate accelerates at a few tenths of a m/s², not the ~40 the
+    ///   historical coefficient produced.
+    /// * **Drag**: equilibrium at 15 m/s (≈30 kn): `k·v² = 250 kN` gives
+    ///   `k ≈ 1111`. The old 0.3 capped nothing (270 N at 30 m/s).
+    /// * **Inertia**: yaw `≈ m·L²/12` = 500 000 × 8100 / 12 ≈ 3.4e8 kg·m²;
+    ///   roll and pitch from the same hull scale.
+    /// * **Rudder**: full helm at 10 m/s is ≈300 kN of side force, which is
+    ///   what a frigate's rudder really delivers, with the yaw lever at the
+    ///   stern.
+    ///
+    /// The values are derived, not measured, and the unit tests that pin
+    /// motion (speed build-up, turn, heave) are what keep them honest.
     fn default() -> Self {
         Self {
             mass: 500000.0,
-            inertia_tensor: [1000000.0, 5000000.0, 5000000.0],
+            inertia_tensor: [80000000.0, 340000000.0, 80000000.0],
             center_of_mass: Vec3f::new(0.0, -2.0, 0.0),
             center_of_buoyancy: Vec3f::new(0.0, -5.0, 0.0),
             waterline_height: 5.0,
-            drag_coefficient: 0.3,
-            angular_drag_coefficient: 0.5,
-            rudder_force_coefficient: 50000.0,
+            drag_coefficient: 1111.0,
+            angular_drag_coefficient: 20000000.0,
+            rudder_force_coefficient: 5000.0,
             max_rudder_angle: 35.0_f32.to_radians(),
-            propeller_force_coefficient: 100000.0,
+            propeller_force_coefficient: 1250.0,
             max_propeller_rpm: 200.0,
             wave_response_amplitude: 0.5,
             wave_response_frequency: 0.5,
@@ -104,7 +128,7 @@ impl ShipPhysicsConfig {
         // Sea water density — the same 1025 kg/m³ calculate_hydrostatics
         // integrates buoyancy with. A second literal of that number would be
         // a drift; read it the way the balance reads it.
-        physics.hull_area = mass / (1025.0 * waterline);
+        physics.hull_area = mass / (SEAWATER_DENSITY_KG_PER_M3 * waterline);
         physics
     }
 }
@@ -122,6 +146,21 @@ pub fn yaw_heading(rotation: Quatf) -> f32 {
     let forward = rotation.mul_vec3(Vec3f::FORWARD);
     forward.x.atan2(forward.z)
 }
+
+/// Heave spring of the wave-follow term, N/m.
+///
+/// Buoyancy itself is the main heave spring (ρ·g·area ≈ 1 MN/m for the
+/// frigate), so this only pulls the hull towards the local surface. The
+/// historical 10 kN was 1% of buoyancy: the hull barely noticed the wave it
+/// floated on.
+const WAVE_HEAVE_SPRING: f32 = 200_000.0;
+/// Heave damping, N·s/m: ≈0.3 of critical for the frigate's heave
+/// (2·sqrt(k·m) ≈ 1.5 MN·s/m), the order real hulls have.
+const WAVE_HEAVE_DAMPING: f32 = 400_000.0;
+/// Roll/pitch restoring stiffness, N·m/rad: `m·g·GM` with GM ≈ 2 m.
+const RESTORING_STIFFNESS: f32 = 10_000_000.0;
+/// Roll/pitch damping, N·m·s/rad: a fraction of critical, the way hulls damp.
+const RESTORING_DAMPING: f32 = 300_000.0;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShipPhysicsState {
@@ -160,6 +199,14 @@ pub struct ShipPhysics {
     /// with the authoritative server tick time so ships spawned at different
     /// ticks still sample the same instant.
     ocean_time: f64,
+    /// Stage 2 of A12: the f64 accumulator for the hull's position.
+    ///
+    /// `state.position` is its published f32 view. The tick hands the
+    /// published pose back every step, so re-ingesting it would round the
+    /// accumulator to f32 each tick and defeat it; it is re-ingested only when
+    /// the caller names a pose this hull did not publish (a teleport, a
+    /// collision shove).
+    authority: rfs_core::world_position::WorldPosition,
 }
 
 impl ShipPhysics {
@@ -175,6 +222,7 @@ impl ShipPhysics {
             flooding_com: Vec3f::ZERO,
             ocean: None,
             ocean_time: 0.0,
+            authority: rfs_core::world_position::WorldPosition::ZERO,
         }
     }
 
@@ -234,6 +282,9 @@ impl ShipPhysics {
     }
 
     pub fn set_state(&mut self, state: ShipPhysicsState) {
+        // An externally supplied state is authoritative: the accumulator
+        // restarts from its (f32) pose rather than fighting it.
+        self.authority = rfs_core::world_position::WorldPosition::from_vec3(state.position);
         self.state = state;
     }
 
@@ -241,11 +292,35 @@ impl ShipPhysics {
         self.state.clone()
     }
 
+    /// The f64 accumulator behind the published pose.
+    ///
+    /// Crate-visible, not test-only: the replication path reads it so the wire
+    /// carries the authority instead of a value already rounded to f32.
+    pub(crate) fn authority(&self) -> rfs_core::world_position::WorldPosition {
+        self.authority
+    }
+
+    /// Advance one step.
+    ///
+    /// `throttle` and `rudder_input` are both FACTORS in −1..=1, not angles:
+    /// the helm is scaled by this hull's `max_rudder_angle`. A ship record's
+    /// `rudder_angle` is bounded by its own `turn_rate` instead (see
+    /// `Ship::set_rudder`), so the tick normalizes it before it gets here.
     pub fn update(&mut self, dt: f32, throttle: f32, rudder_input: f32) {
         self.forces = Vec3f::ZERO;
         self.torques = Vec3f::ZERO;
 
+        // A NaN throttle/rudder would ride the clamp into the state and poison
+        // every later tick (clamp with NaN bounds keeps the value). Unusable
+        // input reads as neutral, like every other guard in this file.
+        let throttle = if throttle.is_finite() { throttle } else { 0.0 };
+        let rudder_input = if rudder_input.is_finite() {
+            rudder_input
+        } else {
+            0.0
+        };
         self.state.thrust = throttle.clamp(-1.0, 1.0);
+        let rudder_input = rudder_input.clamp(-1.0, 1.0);
         self.state.rudder_angle = (rudder_input * self.config.max_rudder_angle)
             .clamp(-self.config.max_rudder_angle, self.config.max_rudder_angle);
 
@@ -339,6 +414,12 @@ impl ShipPhysics {
         velocity: Vec3f,
         angular_velocity: Vec3f,
     ) {
+        // A12 stage 2: keep the f64 accumulator across the f32 round trip the
+        // tick performs every step, and re-ingest only a pose we did not
+        // publish ourselves (a teleport, a collision shove, a respawn).
+        if position != self.authority.to_vec3() {
+            self.authority = rfs_core::world_position::WorldPosition::from_vec3(position);
+        }
         self.state.position = position;
         self.state.rotation = rotation;
         self.state.velocity = velocity;
@@ -355,7 +436,7 @@ impl ShipPhysics {
         let hull_area = self.config.hull_area.max(0.0);
         self.state.submerged_volume = submerged_depth * hull_area;
 
-        let buoyancy_force = self.state.submerged_volume * 1025.0 * 9.81;
+        let buoyancy_force = self.state.submerged_volume * SEAWATER_DENSITY_KG_PER_M3 * 9.81;
         self.forces.y += buoyancy_force;
 
         // Stage III / 6.2: righting is measured from the centre of gravity of
@@ -365,9 +446,18 @@ impl ShipPhysics {
             .rotation
             .mul_vec3(self.effective_center_of_mass())
             + self.state.position;
-        let cob_world =
-            self.state.rotation.mul_vec3(self.config.center_of_buoyancy) + self.state.position;
-        let righting_arm = cob_world - com_world;
+        // The hull's own stability is the wave spring below (`m·g·GM`, the
+        // calibrated RESTORING_STIFFNESS), not the raw centre-of-buoyancy
+        // gap: for a surface ship the buoyancy line passes through the
+        // METACENTRE, which sits above the centre of buoyancy by BM. Treating
+        // COB itself as that point gave a negative metacentric height for the
+        // default hull (com.y = -2 is above cob.y = -5) and rolled it over in
+        // seconds. Hydrostatics therefore contribute only the CHANGE the
+        // loaded centre of gravity makes against the dry one, while the dry
+        // stability stays with the spring.
+        let dry_com_world =
+            self.state.rotation.mul_vec3(self.config.center_of_mass) + self.state.position;
+        let righting_arm = dry_com_world - com_world;
 
         let righting_torque = righting_arm.cross(Vec3f::new(0.0, buoyancy_force, 0.0));
         // Stage III / 6.2: with the combined centre of gravity past the
@@ -427,14 +517,15 @@ impl ShipPhysics {
         let local_vel = self.state.rotation.inverse().mul_vec3(self.state.velocity);
         let speed = local_vel.length();
 
-        if speed < 0.1 {
-            return;
+        // Linear drag needs way through the water; angular drag does not.
+        // The early return used to skip the angular term too, so a hull
+        // spinning in place (or barely making way) never lost its spin.
+        if speed >= 0.1 {
+            let drag_force = speed * speed * self.config.drag_coefficient;
+            let drag_dir = -local_vel.normalize();
+            let world_drag = self.state.rotation.mul_vec3(drag_dir * drag_force);
+            self.forces += world_drag;
         }
-
-        let drag_force = speed * speed * self.config.drag_coefficient;
-        let drag_dir = -local_vel.normalize();
-        let world_drag = self.state.rotation.mul_vec3(drag_dir * drag_force);
-        self.forces += world_drag;
 
         let angular_speed = self.state.angular_velocity.length();
         if angular_speed > 0.01 {
@@ -458,8 +549,9 @@ impl ShipPhysics {
                     self.state.position.x as f64,
                     self.state.position.z as f64,
                 );
-                (surface.height as f32 - self.state.position.y) * 10000.0
-                    + (surface.vertical_velocity as f32 - self.state.velocity.y) * 5000.0
+                (surface.height as f32 - self.state.position.y) * WAVE_HEAVE_SPRING
+                    + (surface.vertical_velocity as f32 - self.state.velocity.y)
+                        * WAVE_HEAVE_DAMPING
             }
             None => {
                 // Frozen legacy sea: the position-based sine is what the
@@ -468,7 +560,8 @@ impl ShipPhysics {
                 let time = self.state.position.x * 0.01;
                 let wave_height = (time * self.config.wave_response_frequency).sin()
                     * self.config.wave_response_amplitude;
-                (wave_height - self.state.position.y) * 10000.0 - self.state.velocity.y * 5000.0
+                (wave_height - self.state.position.y) * WAVE_HEAVE_SPRING
+                    - self.state.velocity.y * WAVE_HEAVE_DAMPING
             }
         };
         self.forces.y += heave_force;
@@ -480,8 +573,8 @@ impl ShipPhysics {
         let restoring = restoring_torque(
             self.state.rotation,
             self.state.angular_velocity,
-            50000.0,
-            10000.0,
+            RESTORING_STIFFNESS,
+            RESTORING_DAMPING,
         );
         self.torques.x += restoring.x;
         self.torques.y += restoring.y;
@@ -516,7 +609,10 @@ impl ShipPhysics {
         ];
         let acceleration = self.forces / mass;
         self.state.velocity += acceleration * dt;
-        self.state.position += self.state.velocity * dt;
+        // A12 stage 2: the f64 accumulator takes the step, the f32 field is
+        // its published view.
+        self.authority = self.authority.plus(self.state.velocity * dt);
+        self.state.position = self.authority.to_vec3();
 
         let angular_acceleration = Vec3f::new(
             self.torques.x / inertia[0],
@@ -549,11 +645,20 @@ impl ShipPhysics {
         .normalize();
     }
 
+    /// Applies an impulse at a world-space point to the hull's physics state.
+    ///
+    /// Part of the physics library API; the authoritative tick does not call
+    /// it - its ram contacts price the loss of way themselves and queue
+    /// damage - so this is kept for callers that need the same
+    /// velocity/angular-velocity response as the integrator (flooded mass and
+    /// inertia included), not as a second tick path.
     pub fn apply_impulse(&mut self, impulse: Vec3f, point: Vec3f) {
         // Bug №159: non-finite impulses or degenerate mass/inertia from bad
         // configs must not divide into inf/NaN that then spreads over the
-        // network state.
-        if !impulse.is_finite() {
+        // network state. The contact point is part of the same guard: a
+        // non-finite point produced a NaN torque (and so a NaN angular
+        // velocity) from a perfectly finite impulse.
+        if !impulse.is_finite() || !point.is_finite() {
             return;
         }
         // Stage III / 6.2: collisions act on the loaded hull too. A ship with
@@ -604,7 +709,7 @@ impl ShipPhysics {
     }
 
     pub fn bounds(&self) -> Bounds {
-        let half_extents = Vec3f::new(50.0, 20.0, 150.0);
+        let half_extents = rfs_ship::ship::hull_world_half_extents(self.state.rotation);
         Bounds::new(
             self.state.position - half_extents,
             self.state.position + half_extents,
@@ -615,21 +720,23 @@ impl ShipPhysics {
         self.state.submerged_volume
     }
 
+    /// Depth of the hull below the waterline, in metres; never negative.
+    ///
+    /// Part of the physics query API; no tick path reads it today.
     pub fn get_draft(&self) -> f32 {
         (self.config.waterline_height - self.state.position.y).max(0.0)
     }
 
-    // Bug №159: rotation.x/.z are QUATERNION components, not Euler angles — the
-    // old getters returned garbage. Extract real roll/pitch via the standard
-    // quaternion formulas instead.
+    // Bug №159: rotation.x/.z are QUATERNION components, not Euler angles.
+    // The hull's forward axis is +Z, so heel is the roll about Z and trim is
+    // the pitch about X (Bug №1034-adjacent scan finding: these getters used
+    // to report rotation about X as heel, which is pitch for this hull).
     pub fn get_heel_angle(&self) -> f32 {
-        let q = self.state.rotation;
-        (2.0 * (q.w * q.x + q.y * q.z)).atan2(1.0 - 2.0 * (q.x * q.x + q.y * q.y))
+        roll_and_pitch(self.state.rotation).0
     }
 
     pub fn get_trim_angle(&self) -> f32 {
-        let q = self.state.rotation;
-        (2.0 * (q.w * q.y - q.z * q.x)).clamp(-1.0, 1.0).asin()
+        roll_and_pitch(self.state.rotation).1
     }
 }
 
@@ -687,6 +794,12 @@ impl WaveSystem {
         Vec3f::new(h - hx, epsilon, h - hz).normalize()
     }
 
+    /// Horizontal velocity of the surface at `position` - the time derivative
+    /// of [`Self::get_height`].
+    ///
+    /// Part of the wave query API; the authoritative tick samples the shared
+    /// ocean spec instead of a [`WaveSystem`], so nothing in the game calls it
+    /// today.
     pub fn get_velocity(&self, position: Vec3f) -> Vec3f {
         let mut vel = Vec3f::ZERO;
         for wave in &self.waves {
@@ -705,17 +818,20 @@ impl WaveSystem {
     }
 }
 
-/// Roll about x and pitch about y, from a quaternion.
+/// Roll about Z and pitch about X, from a quaternion.
 ///
-/// Bug №195: these were read straight off `rotation.x` and `rotation.z`, which
-/// are quaternion components, not angles. A quaternion component is not a signed
-/// angle, so the "spring" was a constant pull toward q.x = 0 rather than toward
-/// upright, and its sign could push a capsized hull the wrong way. The same trap
-/// is documented in `get_heel_angle` (Bug №159); these are the same conversions.
+/// The hull's long axis is +Z (`Vec3f::FORWARD`), so heel is the rotation
+/// about Z and trim is the rotation about X. Bug №195 removed the raw
+/// quaternion components; the scan that followed found the recovery still
+/// read the X/Y pair, which for this hull is pitch/yaw: heel was damped with
+/// no spring while yaw got a spring fighting the rudder.
+///
+/// The decomposition is `R = Ry(yaw) · Rx(pitch) · Rz(roll)`; the matrix
+/// entries it reads are the ones this solver can name unambiguously.
 fn roll_and_pitch(rotation: Quatf) -> (f32, f32) {
-    let roll = (2.0 * (rotation.w * rotation.x + rotation.y * rotation.z))
-        .atan2(1.0 - 2.0 * (rotation.x * rotation.x + rotation.y * rotation.y));
-    let pitch = (2.0 * (rotation.w * rotation.y - rotation.z * rotation.x))
+    let roll = (2.0 * (rotation.x * rotation.y + rotation.w * rotation.z))
+        .atan2(1.0 - 2.0 * (rotation.x * rotation.x + rotation.z * rotation.z));
+    let pitch = (2.0 * (rotation.w * rotation.x - rotation.y * rotation.z))
         .clamp(-1.0, 1.0)
         .asin();
     (roll, pitch)
@@ -726,6 +842,9 @@ fn roll_and_pitch(rotation: Quatf) -> (f32, f32) {
 /// Split out so it can be checked on its own: inside `calculate_wave_forces` it is
 /// added to every other force in the frame, so asserting on the total would test
 /// the whole force model instead of this term.
+///
+/// Spring on the hull's real axes: pitch about X and heel about Z; yaw about Y
+/// is damped only, because a spring there would fight the rudder.
 fn restoring_torque(
     rotation: Quatf,
     angular_velocity: Vec3f,
@@ -734,9 +853,9 @@ fn restoring_torque(
 ) -> Vec3f {
     let (roll, pitch) = roll_and_pitch(rotation);
     Vec3f::new(
-        -roll * stiffness - angular_velocity.x * damping,
-        -pitch * stiffness - angular_velocity.y * damping,
-        -angular_velocity.z * damping,
+        -pitch * stiffness - angular_velocity.x * damping,
+        -angular_velocity.y * damping,
+        -roll * stiffness - angular_velocity.z * damping,
     )
 }
 
@@ -753,37 +872,40 @@ mod tests {
     }
 
     fn rolled(angle: f32) -> Quatf {
-        Quatf::from_axis_angle(Vec3f::new(1.0, 0.0, 0.0), angle)
+        // The hull's long axis is Z: heel is a roll about it.
+        Quatf::from_axis_angle(Vec3f::new(0.0, 0.0, 1.0), angle)
     }
 
     fn trimmed(angle: f32) -> Quatf {
-        Quatf::from_axis_angle(Vec3f::new(0.0, 1.0, 0.0), angle)
+        // Trim is a pitch about the transverse axis X.
+        Quatf::from_axis_angle(Vec3f::new(1.0, 0.0, 0.0), angle)
     }
 
     /// Bug №195: `rotation.x` and `rotation.z` are quaternion components, not
     /// angles. These assert behaviour rather than axis names, because the old
-    /// labels were themselves wrong — the torque the old code called "pitch" was
-    /// applied to x, which is the roll axis.
+    /// labels were themselves wrong. The scan after №195 found the recovery
+    /// still on the X/Y pair: for a +Z-forward hull that is pitch/yaw, so heel
+    /// had no spring and yaw had one. Heel is Z now.
     #[test]
     fn an_upright_ship_gets_no_restoring_torque() {
         let t = restoring_for(Quatf::IDENTITY);
         assert!(
-            t.x.abs() < 1e-3 && t.y.abs() < 1e-3,
+            t.x.abs() < 1e-3 && t.y.abs() < 1e-3 && t.z.abs() < 1e-3,
             "a level ship was given a restoring torque: {:?}",
             t
         );
     }
 
-    /// A hull rolled about x must be pushed back toward level. The sign is the
-    /// whole point: a quaternion component's sign is not an angle's sign, so the
-    /// old constant pull could drive a capsized hull further over.
+    /// A hull heeled about z must be pushed back toward level. The sign is the
+    /// whole point: a quaternion component's sign is not an angle's sign, so
+    /// the old constant pull could drive a capsized hull further over.
     #[test]
     fn a_rolled_ship_is_pushed_back_toward_level() {
         let angle = 0.6_f32;
         let t = restoring_for(rolled(angle));
         assert!(
-            t.x < 0.0,
-            "a +{angle} rad roll produced {:?}, which does not restore it",
+            t.z < 0.0,
+            "a +{angle} rad heel produced {:?}, which does not restore it",
             t
         );
     }
@@ -793,18 +915,18 @@ mod tests {
     fn rolling_the_other_way_torques_the_other_way() {
         let t = restoring_for(rolled(-0.6));
         assert!(
-            t.x > 0.0,
-            "a negative roll produced {:?}, which does not restore it",
+            t.z > 0.0,
+            "a negative heel produced {:?}, which does not restore it",
             t
         );
     }
 
-    /// Trim is pitch about y and must restore independently of roll.
+    /// Trim is pitch about x and must restore independently of heel.
     #[test]
     fn a_trimmed_ship_is_pushed_back_toward_level() {
         let t = restoring_for(trimmed(0.4));
         assert!(
-            t.y < 0.0,
+            t.x < 0.0,
             "a +0.4 rad trim produced {:?}, which does not restore it",
             t
         );
@@ -821,7 +943,7 @@ mod tests {
     #[test]
     fn the_restoring_torque_tracks_the_angle_not_the_quaternion_component() {
         for angle in [0.2_f32, 0.6, 1.0, 2.0] {
-            let t = restoring_for(rolled(angle)).x;
+            let t = restoring_for(rolled(angle)).z;
             let expected = -angle * STIFFNESS;
             let buggy = -(angle / 2.0).sin() * STIFFNESS;
 
@@ -836,28 +958,27 @@ mod tests {
         }
     }
 
-    /// Capsized: rolled past 90°. Quaternion component and angle disagree most
+    /// Capsized: heeled past 90°. Quaternion component and angle disagree most
     /// here, and the hull must still be pushed back.
     #[test]
     fn a_capsized_hull_is_still_restored() {
         let t = restoring_for(rolled(2.0));
         assert!(
-            t.x < 0.0,
+            t.z < 0.0,
             "a capsized hull got no restoring torque: {:?}",
             t
         );
     }
 
-    /// The old code also put a restoring term on z, where a quaternion component
-    /// says nothing about rotation about z. Now z carries damping only, so a pure
-    /// roll about z produces no torque at all — and that is correct, because
-    /// decomposing it lands on the roll/pitch axes.
+    /// Pitch about x is trim, not heel: the x spring answers it, the z spring
+    /// must stay out of it. This is the axis split the scan found reversed.
     #[test]
-    fn tilt_about_z_is_no_longer_mistaken_for_a_restoring_torque() {
-        let t = restoring_for(Quatf::from_axis_angle(Vec3f::new(0.0, 0.0, 1.0), 0.5));
+    fn tilt_about_x_is_trim_not_heel() {
+        let t = restoring_for(Quatf::from_axis_angle(Vec3f::new(1.0, 0.0, 0.0), 0.5));
+        assert!(t.x < -1.0, "trim got no restoring torque: {:?}", t);
         assert!(
             t.z.abs() < 1e-3,
-            "a quaternion z component is being treated as a z-axis angle: {:?}",
+            "trim was mistaken for a heel torque: {:?}",
             t
         );
     }
@@ -877,6 +998,26 @@ mod tests {
         assert!(t.z < 0.0, "damping did not oppose +z spin");
     }
 
+    /// Regression: the linear-speed early return skipped angular drag too, so
+    /// a hull spinning in place never lost its spin. Angular drag does not
+    /// need forward way.
+    #[test]
+    fn angular_drag_still_applies_without_linear_speed() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        physics.set_pose(
+            Vec3f::ZERO,
+            Quatf::IDENTITY,
+            Vec3f::ZERO,
+            Vec3f::new(0.0, 5.0, 0.0),
+        );
+        physics.calculate_drag(FIXED_DT);
+        assert!(
+            physics.torques.y < 0.0,
+            "a spinning hull at rest got no angular drag: {:?}",
+            physics.torques
+        );
+    }
+
     /// The reported angles must match the angles that were applied, which is
     /// what `get_heel_angle` / `get_trim_angle` already promised (Bug №159).
     #[test]
@@ -892,9 +1033,82 @@ mod tests {
         assert!(roll.abs() < 1e-3, "a pure pitch reported roll {roll}");
     }
 
+    /// The getters name the hull's axes too: heel is the roll about Z, trim the
+    /// pitch about X. The old recovery read the X/Y pair, so a heeled hull
+    /// reported pitch and a trimmed one reported heel.
+    #[test]
+    fn the_heel_and_trim_getters_follow_the_hull_axes() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        physics.set_pose(Vec3f::ZERO, rolled(0.3), Vec3f::ZERO, Vec3f::ZERO);
+        assert!(
+            (physics.get_heel_angle() - 0.3).abs() < 1e-3,
+            "heel = {}",
+            physics.get_heel_angle()
+        );
+        assert!(
+            physics.get_trim_angle().abs() < 1e-3,
+            "trim = {}",
+            physics.get_trim_angle()
+        );
+
+        physics.set_pose(Vec3f::ZERO, trimmed(0.2), Vec3f::ZERO, Vec3f::ZERO);
+        assert!(
+            (physics.get_trim_angle() - 0.2).abs() < 1e-3,
+            "trim = {}",
+            physics.get_trim_angle()
+        );
+        assert!(
+            physics.get_heel_angle().abs() < 1e-3,
+            "heel = {}",
+            physics.get_heel_angle()
+        );
+    }
+
+    /// The scan's probe: a default hull heeled 0.1 rad completed a full roll
+    /// in ~10 s. The angle alone cannot see that: after 2π it reads ~0.1
+    /// again, so `|heel| < 0.5` stayed green on a rolled-over hull. The up
+    /// vector can tell upright from upside down.
+    #[test]
+    fn a_heeled_default_hull_is_righted_instead_of_rolling_over() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        physics.set_pose(
+            Vec3f::ZERO,
+            Quatf::from_axis_angle(Vec3f::FORWARD, 0.1),
+            Vec3f::ZERO,
+            Vec3f::ZERO,
+        );
+        for _ in 0..300 {
+            physics.update(FIXED_DT, 0.0, 0.0);
+        }
+        let up = physics.transform().rotation.mul_vec3(Vec3f::UP);
+        let heel = physics.get_heel_angle();
+        assert!(
+            up.y > 0.9,
+            "a 0.1 rad heel rolled the hull over: up = {up:?}, heel reads {heel}"
+        );
+    }
+
+    /// Scan finding: a NaN throttle/rudder rode the clamp into the state and
+    /// poisoned every later tick.
+    #[test]
+    fn a_non_finite_throttle_or_rudder_does_not_poison_the_state() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        physics.update(FIXED_DT, f32::NAN, f32::NAN);
+        let state = physics.get_state();
+        assert!(state.thrust.is_finite(), "thrust = {}", state.thrust);
+        assert!(
+            state.rudder_angle.is_finite(),
+            "rudder = {}",
+            state.rudder_angle
+        );
+        assert!(physics.velocity().is_finite());
+        assert!(physics.angular_velocity().is_finite());
+    }
+
     /// Bug №725: a class file predating the field must load through the
-    /// explicit default — the historical hardcoded `1000.0` — and not through
-    /// f32's derived `0.0`, which is "no buoyancy at all".
+    /// explicit default and not through f32's derived `0.0`, which is "no
+    /// buoyancy at all". The value is the calibrated `DEFAULT_HULL_AREA`
+    /// (100 m²: a 500 t hull at a 5 m waterline), not the historical 1000.
     #[test]
     fn a_class_file_without_hull_area_loads_the_hardcoded_default() {
         let mut value = serde_json::to_value(ShipPhysicsConfig::default())
@@ -905,14 +1119,14 @@ mod tests {
         let removed = obj.remove("hull_area");
         assert_eq!(
             removed,
-            Some(serde_json::json!(1000.0)),
-            "the default itself must stay the historical value"
+            Some(serde_json::json!(100.0)),
+            "the default is the calibrated waterline area"
         );
         // Vec3f does not have a Default-derived wire form at issue here; the
         // full object minus the one key is exactly an old class file's entry.
         let config: ShipPhysicsConfig =
             serde_json::from_value(value).expect("a class file without the field loads");
-        assert_eq!(config.hull_area, 1000.0);
+        assert_eq!(config.hull_area, DEFAULT_HULL_AREA);
     }
 
     /// Bug №725: a declared area is taken, so a second class can differ from
@@ -932,6 +1146,29 @@ mod tests {
     /// Bug №725: the hydrostatics integrate over the class's declared area,
     /// not over the old hardcoded `1000.0` — this test is the one that would
     /// go red if the literal moved back into `calculate_hydrostatics`.
+    /// Scan finding: the hull box did not turn with the pose, so a beam-on
+    /// hull still had its 300 m side along Z.
+    #[test]
+    fn the_physics_hull_bounds_turn_with_the_pose() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        physics.set_pose(
+            Vec3f::ZERO,
+            Quatf::from_axis_angle(Vec3f::UP, std::f32::consts::FRAC_PI_2),
+            Vec3f::ZERO,
+            Vec3f::ZERO,
+        );
+        let bounds = physics.bounds();
+        let width = bounds.max - bounds.min;
+        assert!(
+            (width.x - 300.0).abs() < 1e-2,
+            "the long side did not turn onto X: {width:?}"
+        );
+        assert!(
+            (width.z - 100.0).abs() < 1e-2,
+            "the beam did not turn onto Z: {width:?}"
+        );
+    }
+
     #[test]
     fn hydrostatics_uses_the_declared_hull_area() {
         let config = ShipPhysicsConfig {
@@ -992,7 +1229,7 @@ mod tests {
         );
         // m = draft·area·ρ exactly → the declared waterline depth is the
         // equilibrium draft.
-        let expected_area = 800_000.0 / (1025.0 * 6.0);
+        let expected_area = 800_000.0 / (SEAWATER_DENSITY_KG_PER_M3 * 6.0);
         assert!(
             (physics.hull_area - expected_area).abs() < 1e-2,
             "the equilibrium area m/(ρ·waterline), got {} expected {expected_area}",
@@ -1096,6 +1333,41 @@ mod tests {
 
     /// Stage III / 6.1: a damaged engine is not just a red light on the HUD.
     /// The integrator must build less way from the same throttle.
+    /// A12 stage 2: the tick hands the published f32 pose back every step; the
+    /// accumulator must keep its f64 fraction instead of restarting from the
+    /// rounded value.
+    #[test]
+    fn the_hull_keeps_its_f64_fraction_across_the_published_round_trip() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        let velocity = Vec3f::new(0.01, 0.0, 0.0);
+        physics.set_pose(Vec3f::ZERO, Quatf::IDENTITY, velocity, Vec3f::ZERO);
+        physics.update(FIXED_DT, 0.0, 0.0);
+        let first = physics.authority();
+        assert!(first.x > 0.0, "the hull did not move");
+
+        // The round trip the tick performs: hand back exactly what was published.
+        let published = physics.get_state().position;
+        physics.set_pose(published, Quatf::IDENTITY, velocity, Vec3f::ZERO);
+        physics.update(FIXED_DT, 0.0, 0.0);
+        let second = physics.authority();
+
+        let step = f64::from(velocity.x) * f64::from(FIXED_DT);
+        assert!(
+            (second.x - (first.x + step)).abs() < 1e-6,
+            "the accumulator restarted from the rounded pose: {} vs {}",
+            second.x,
+            first.x + step
+        );
+
+        // A teleport is authoritative and re-ingests exactly.
+        let teleport = Vec3f::new(5.0, 0.0, 0.0);
+        physics.set_pose(teleport, Quatf::IDENTITY, Vec3f::ZERO, Vec3f::ZERO);
+        assert_eq!(
+            physics.authority(),
+            rfs_core::world_position::WorldPosition::from_vec3(teleport)
+        );
+    }
+
     #[test]
     fn a_damaged_engine_builds_less_speed() {
         let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
@@ -1110,7 +1382,9 @@ mod tests {
 
         let intact = run(1.0);
         let damaged = run(0.5);
-        assert!(intact > 1.0, "the intact hull never built way: {intact}");
+        // Calibrated: 0.5 m/s² over 2 s is ≈1 m/s before drag, so "built
+        // way" is well below the old arcade threshold of 1.0.
+        assert!(intact > 0.5, "the intact hull never built way: {intact}");
         assert!(
             damaged < intact * 0.75,
             "half a propulsion plant still made full speed: {damaged} vs {intact}"
@@ -1200,19 +1474,28 @@ mod tests {
         let dry = list_rate(None);
         let listed = list_rate(Some(Vec3f::new(8.0, -1.0, 0.0)));
         assert!(dry < 1e-3, "a dry hull listed by itself: {dry}");
+        // Calibrated roll inertia (hull-scale) makes the initial list rate
+        // tens of times smaller than with the historical toy inertia; the
+        // point of the test is that it is a real rate, not that it is fast.
         assert!(
-            listed > 0.5,
+            listed > 0.02,
             "off-centre water did not create a list: {listed}"
         );
     }
 
     /// Stage III / 6.2: where the water sits vertically matters too. Water
-    /// high in the hull raises the centre of gravity and weakens the righting
-    /// response; the same water in a low hold does far less damage.
+    /// high in the hull raises the centre of gravity and reverses the righting
+    /// response; the same water in a low hold still rights the heel.
+    ///
+    /// The assertion is the SIGN of the first tick's heel rate, not its
+    /// magnitude: with the stability owned by the metacentric spring, a high
+    /// load has a small positive feedback while a low one is pushed back
+    /// hard, so comparing |rate| would call the stronger righting "less
+    /// stable". The sign is the physical statement.
     #[test]
     fn water_stowed_high_costs_stability() {
         let config = ShipPhysicsConfig::from_ship_config(&rfs_ship::ship::ShipConfig::default());
-        let roll_rate = |center: Vec3f| {
+        let first_tick_roll_rate = |center: Vec3f| {
             let mut physics = ShipPhysics::new(config.clone());
             physics.set_flooding_load(100_000.0, center);
             physics.set_pose(
@@ -1221,18 +1504,24 @@ mod tests {
                 Vec3f::ZERO,
                 Vec3f::ZERO,
             );
-            for _ in 0..30 {
-                physics.update(FIXED_DT, 0.0, 0.0);
-            }
-            physics.get_state().angular_velocity.z.abs()
+            physics.update(FIXED_DT, 0.0, 0.0);
+            physics.get_state().angular_velocity.z
         };
 
-        let low = roll_rate(Vec3f::new(0.0, -4.0, 0.0));
-        let high = roll_rate(Vec3f::new(0.0, 4.0, 0.0));
+        let low = first_tick_roll_rate(Vec3f::new(0.0, -4.0, 0.0));
+        let high = first_tick_roll_rate(Vec3f::new(0.0, 4.0, 0.0));
         assert!(low.is_finite() && high.is_finite());
         assert!(
+            low < 0.0,
+            "water in a low hold did not right the heel: {low}"
+        );
+        assert!(
             high > low,
-            "high water did not cost stability: high {high}, low {low}"
+            "water stowed high did not weaken the righting: high {high}, low {low}"
+        );
+        assert!(
+            high < 0.0,
+            "100 t at y=4 is not yet past the metacentre; it must still right: {high}"
         );
     }
 
@@ -1363,5 +1652,43 @@ mod tests {
         assert_eq!(physics.ocean_time(), 10.0);
         physics.set_ocean_time(f64::NAN);
         assert_eq!(physics.ocean_time(), 0.0);
+    }
+
+    /// Bug №882 (API contract): `apply_impulse` guarded the impulse but not
+    /// the contact point, so a finite impulse at a non-finite point produced a
+    /// NaN torque and a NaN angular velocity that would spread over the
+    /// network state.
+    #[test]
+    fn a_non_finite_impulse_point_cannot_poison_the_state() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        let before = physics.get_state();
+        physics.apply_impulse(Vec3f::new(1000.0, 0.0, 0.0), Vec3f::new(f32::NAN, 0.0, 0.0));
+        let after = physics.get_state();
+        assert_eq!(
+            after.velocity.x, before.velocity.x,
+            "a bad contact point still moved the hull"
+        );
+        assert!(
+            after.angular_velocity.is_finite(),
+            "a bad contact point poisoned the angular velocity: {:?}",
+            after.angular_velocity
+        );
+    }
+
+    /// The guard must not swallow a good call: an off-centre impulse changes
+    /// both linear and angular velocity.
+    #[test]
+    fn a_finite_off_center_impulse_moves_and_turns_the_hull() {
+        let mut physics = ShipPhysics::new(ShipPhysicsConfig::default());
+        physics.apply_impulse(
+            Vec3f::new(1_000_000.0, 0.0, 0.0),
+            Vec3f::new(0.0, -2.0, 10.0),
+        );
+        assert!(physics.velocity().x > 0.0);
+        assert!(physics.angular_velocity().is_finite());
+        assert!(
+            physics.angular_velocity().y.abs() > 0.0,
+            "an off-centre impulse produced no torque"
+        );
     }
 }

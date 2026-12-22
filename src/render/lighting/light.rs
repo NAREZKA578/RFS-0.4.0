@@ -4,6 +4,18 @@
 
 use glam::Vec3;
 
+/// A unit direction, or `fallback` when the input cannot form one.
+///
+/// `Vec3::normalize` of a zero (or non-finite) vector is NaN, and a NaN
+/// direction poisons every matrix and light buffer it reaches.
+fn normalized_or(direction: Vec3, fallback: Vec3) -> Vec3 {
+    if direction.is_finite() && direction.length_squared() > 1e-12 {
+        direction.normalize()
+    } else {
+        fallback
+    }
+}
+
 /// Light type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LightType {
@@ -14,11 +26,46 @@ pub enum LightType {
     Area,
 }
 
+/// The reduced light the forward pass writes into the cluster buffer.
+///
+/// Bug #129: this used to be a second, pass-local type declared in
+/// `passes/forward.rs` while the canonical [`Light`] lived here - two
+/// representations of one light under two names. It is declared here once and
+/// re-exported by the forward pass, so the conversion is between two types that
+/// both have exactly one definition.
+///
+/// The fields are the ones the GPU light buffer holds (see
+/// [`super::light_buffer`]): a position, a colour, an intensity and a radius.
+/// Everything [`Light`] carries beyond that - type, name, enabled/shadow flags -
+/// has no place in the buffer and is dropped by [`Light::to_forward_light`].
+#[derive(Debug, Clone, Copy)]
+pub struct ForwardLight {
+    pub position: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    pub radius: f32,
+}
+
+impl Default for ForwardLight {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(0.0, 5.0, 5.0),
+            color: Vec3::ONE,
+            intensity: 1.0,
+            radius: 50.0,
+        }
+    }
+}
+
 /// Base light struct
 #[derive(Debug, Clone)]
 pub struct Light {
     pub name: String,
     pub light_type: LightType,
+    /// World position, for the positional light types. Directional and area
+    /// lights have no point and keep this at the origin; the concrete
+    /// `PointLight`/`SpotLight` constructors fill it from their own position.
+    pub position: Vec3,
     pub color: Vec3,
     pub intensity: f32,
     pub enabled: bool,
@@ -41,6 +88,7 @@ impl Light {
         Self {
             name: name.to_string(),
             light_type,
+            position: Vec3::ZERO,
             color: Vec3::ONE,
             intensity: 1.0,
             enabled: true,
@@ -54,7 +102,18 @@ impl Light {
 
     /// How far the light reaches.
     pub fn with_radius(mut self, radius: f32) -> Self {
-        self.radius = radius;
+        self.radius = if radius.is_finite() {
+            radius.max(1e-3)
+        } else {
+            1e-3
+        };
+        self
+    }
+
+    /// Move the light. Positional types read this; a directional light has no
+    /// position, and the cluster still prefers an entity transform for it.
+    pub fn with_position(mut self, position: Vec3) -> Self {
+        self.position = position;
         self
     }
 
@@ -104,23 +163,25 @@ impl Light {
 
     /// World position of this light.
     ///
-    /// Bug №185: same unsafe cast as `direction` — removed. A bare `Light` has
-    /// no position; the concrete `PointLight`/`SpotLight` types carry it.
+    /// Bug №185 removed the unsafe cast that made this read another type's
+    /// bytes. The position is a real field now: `PointLight`/`SpotLight`
+    /// constructors fill it, `with_position` moves it, and a directional light
+    /// honestly reports the origin (it has no point; its direction is the
+    /// light).
     pub fn position(&self) -> Vec3 {
-        match self.light_type {
-            LightType::Point | LightType::Spot => Vec3::ZERO,
-            LightType::Directional | LightType::Area => Vec3::ZERO,
-        }
+        self.position
     }
 
     /// Attenuation range of this light.
     ///
-    /// Bug №185: same unsafe cast as `direction` — removed. Only a point or
-    /// spot light has a range, and only on the concrete type.
+    /// This used to answer a hardcoded 10 for every positional light while
+    /// the shader's falloff divides by `radius`. A directional light has no
+    /// finite reach; everything else reports its radius (never zero, so the
+    /// shader cannot divide by it).
     pub fn range(&self) -> f32 {
         match self.light_type {
             LightType::Directional => f32::INFINITY,
-            _ => 10.0,
+            _ => self.radius.max(1e-3),
         }
     }
 }
@@ -139,8 +200,8 @@ impl Light {
     /// only preserves `position`, `color`, `intensity`, and `radius`. It drops
     /// light type, name, enabled/shadow flags, shadow resolution, direction,
     /// range, and attenuation semantics.
-    pub fn to_forward_light(&self, position: Vec3) -> crate::render::passes::forward::ForwardLight {
-        crate::render::passes::forward::ForwardLight {
+    pub fn to_forward_light(&self, position: Vec3) -> ForwardLight {
+        ForwardLight {
             position,
             color: self.color,
             intensity: self.intensity,
@@ -149,14 +210,15 @@ impl Light {
     }
 }
 
-// Bug #129 migration aid: lossy conversion from pass-local ForwardLight.
+// Bug #129 migration aid: lossy conversion from the reduced GPU light.
 // It cannot recover light type/name/enabled/shadow metadata; it defaults to a
 // point light named "forward_light" with shadows disabled.
-impl From<crate::render::passes::forward::ForwardLight> for Light {
-    fn from(value: crate::render::passes::forward::ForwardLight) -> Self {
+impl From<ForwardLight> for Light {
+    fn from(value: ForwardLight) -> Self {
         Self {
             name: "forward_light".to_string(),
             light_type: LightType::Point,
+            position: value.position,
             color: value.color,
             intensity: value.intensity,
             enabled: true,
@@ -178,12 +240,12 @@ impl DirectionalLight {
     pub fn new(name: &str, direction: Vec3) -> Self {
         Self {
             base: Light::new(name, LightType::Directional),
-            direction: direction.normalize(),
+            direction: normalized_or(direction, Vec3::NEG_Z),
         }
     }
 
     pub fn with_direction(mut self, direction: Vec3) -> Self {
-        self.direction = direction.normalize();
+        self.direction = normalized_or(direction, Vec3::NEG_Z);
         self
     }
 
@@ -224,22 +286,37 @@ pub struct PointLight {
 
 impl PointLight {
     pub fn new(name: &str, position: Vec3) -> Self {
-        Self {
+        let mut light = Self {
             base: Light::new(name, LightType::Point),
             position,
             range: 10.0,
             attenuation: Vec3::new(1.0, 0.0, 0.0),
-        }
+        };
+        light.sync_base();
+        light
     }
 
     pub fn with_position(mut self, position: Vec3) -> Self {
         self.position = position;
+        self.sync_base();
         self
     }
 
     pub fn with_range(mut self, range: f32) -> Self {
-        self.range = range;
+        self.range = if range.is_finite() {
+            range.max(1e-3)
+        } else {
+            1e-3
+        };
+        self.sync_base();
         self
+    }
+
+    /// The base light is what `LightComponent` stores, so the concrete
+    /// type's position and range have to be visible there too.
+    fn sync_base(&mut self) {
+        self.base.position = self.position;
+        self.base.radius = self.range;
     }
 
     pub fn with_attenuation(mut self, constant: f32, linear: f32, quadratic: f32) -> Self {
@@ -278,30 +355,43 @@ pub struct SpotLight {
 
 impl SpotLight {
     pub fn new(name: &str, position: Vec3, direction: Vec3) -> Self {
-        Self {
+        let mut light = Self {
             base: Light::new(name, LightType::Spot),
             position,
-            direction: direction.normalize(),
+            direction: normalized_or(direction, Vec3::NEG_Z),
             range: 10.0,
             inner_angle: 0.3, // ~17 degrees
             outer_angle: 0.5, // ~28 degrees
             attenuation: Vec3::new(1.0, 0.0, 0.0),
-        }
+        };
+        light.sync_base();
+        light
     }
 
     pub fn with_position(mut self, position: Vec3) -> Self {
         self.position = position;
+        self.sync_base();
         self
     }
 
     pub fn with_direction(mut self, direction: Vec3) -> Self {
-        self.direction = direction.normalize();
+        self.direction = normalized_or(direction, Vec3::NEG_Z);
         self
     }
 
     pub fn with_range(mut self, range: f32) -> Self {
-        self.range = range;
+        self.range = if range.is_finite() {
+            range.max(1e-3)
+        } else {
+            1e-3
+        };
+        self.sync_base();
         self
+    }
+
+    fn sync_base(&mut self) {
+        self.base.position = self.position;
+        self.base.radius = self.range;
     }
 
     pub fn with_angles(mut self, inner: f32, outer: f32) -> Self {
@@ -413,22 +503,77 @@ impl LightBuilder {
     pub fn build_point(self, position: Vec3) -> PointLight {
         let mut l = PointLight::new(&self.light.name, position)
             .with_color(self.light.color)
-            .with_intensity(self.light.intensity);
+            .with_intensity(self.light.intensity)
+            // The builder's radius is the light's reach: keep the concrete
+            // range and the base radius one value.
+            .with_range(self.light.radius);
         l.base.enabled = self.light.enabled;
         l.base.casts_shadows = self.light.casts_shadows;
         l.base.shadow_resolution = self.light.shadow_resolution;
-        l.base.radius = self.light.radius;
         l
     }
 
     pub fn build_spot(self, position: Vec3, direction: Vec3) -> SpotLight {
         let mut l = SpotLight::new(&self.light.name, position, direction)
             .with_color(self.light.color)
-            .with_intensity(self.light.intensity);
+            .with_intensity(self.light.intensity)
+            .with_range(self.light.radius);
         l.base.enabled = self.light.enabled;
         l.base.casts_shadows = self.light.casts_shadows;
         l.base.shadow_resolution = self.light.shadow_resolution;
-        l.base.radius = self.light.radius;
         l
+    }
+}
+
+#[cfg(test)]
+mod descriptive_tests {
+    use super::*;
+
+    /// A zero direction used to normalize to NaN and poison the light.
+    #[test]
+    fn degenerate_directions_fall_back_to_a_finite_unit_vector() {
+        for direction in [
+            Vec3::ZERO,
+            Vec3::new(f32::NAN, 0.0, 1.0),
+            Vec3::splat(f32::INFINITY),
+        ] {
+            let directional = DirectionalLight::new("sun", direction);
+            assert!(directional.direction().is_finite());
+            assert!((directional.direction().length() - 1.0).abs() < 1e-5);
+
+            let spot = SpotLight::new("lamp", Vec3::ZERO, direction);
+            assert!(spot.direction.is_finite());
+            assert!((spot.direction.length() - 1.0).abs() < 1e-5);
+        }
+        // The builders take the same guard.
+        let spot = SpotLight::default().with_direction(Vec3::ZERO);
+        assert!(spot.direction.is_finite());
+    }
+
+    /// `range()` answered a hardcoded 10 and `position()` always zero, so a
+    /// light could not describe itself.
+    #[test]
+    fn a_light_reports_its_own_radius_and_position() {
+        let light = Light::new("p", LightType::Point)
+            .with_radius(42.0)
+            .with_position(Vec3::new(3.0, 4.0, 5.0));
+        assert!((light.range() - 42.0).abs() < 1e-5, "{}", light.range());
+        assert_eq!(light.position(), Vec3::new(3.0, 4.0, 5.0));
+
+        // The concrete positional types carry their fields into the base the
+        // scene stores.
+        let point = PointLight::new("bulb", Vec3::new(1.0, 2.0, 3.0)).with_range(7.0);
+        assert_eq!(point.base.position(), Vec3::new(1.0, 2.0, 3.0));
+        assert!((point.base.range() - 7.0).abs() < 1e-5);
+
+        let spot = SpotLight::new("lamp", Vec3::new(-1.0, 0.0, 2.0), Vec3::Y).with_range(9.0);
+        assert_eq!(spot.base.position(), Vec3::new(-1.0, 0.0, 2.0));
+        assert!((spot.base.range() - 9.0).abs() < 1e-5);
+
+        // A directional light has no finite reach.
+        assert_eq!(
+            Light::new("sun", LightType::Directional).range(),
+            f32::INFINITY
+        );
     }
 }

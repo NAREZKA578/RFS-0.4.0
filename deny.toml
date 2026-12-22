@@ -1,0 +1,46 @@
+# Supply-chain gate for every workspace in this repository.
+#
+# Run from each workspace root:
+#   cargo deny --config deny.toml check        (repository root)
+#   cargo deny --config ../deny.toml check     (server_src, Tool)
+#
+# One file for all three workspaces: the policies are the project's, not a
+# workspace's, and a second copy would drift.
+
+[advisories]
+# The database comes from the RustSec advisory repository.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend. This project uses X25519 (x-only), which the advisory says is unaffected, and builds on stable (the AVX-512 backend needs nightly). Revisit when x25519-dalek moves to curve25519-dalek 5.x." },
+    { id = "RUSTSEC-2025-0141", reason = "bincode is unmaintained. It survives only as the error carrier (bincode::Error) of the wire stack; there is no untrusted bincode decoding. Migrate the carrier to a project error type to drop it." },
+]
+
+[licenses]
+# Workspace members are ours (Proprietary); third-party crates must be
+# permissive, in the forms this tree actually uses. An OR expression is
+# satisfied when one of its branches is allowed, so the optional LGPL branch
+# of `MIT OR Apache-2.0 OR LGPL-2.1-or-later` needs no entry.
+private = { ignore = true }
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# Duplicate major versions are a warning, not a wall: the tree is large and
+# some duplicates are transitive. Wildcard requirements are refused, except
+# for path dependencies -- `rhi = { path = ... }` has no version by design.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -379,6 +379,14 @@ pub struct TextureBarrier {
     pub src_queue_family_index: u32,
     pub dst_queue_family_index: u32,
     pub subresource_range: TextureSubresourceRange,
+    /// Take `old_layout` from the backend's own layout tracking instead of the
+    /// field above.
+    ///
+    /// The tracker knows what earlier commands in the same frame did; a pass
+    /// does not. When the tracker has no single answer for the window (a mixed
+    /// image), the named `old_layout` is used, so opting in is never worse
+    /// than the explicit value.
+    pub auto_layout: bool,
 }
 
 impl Default for TextureBarrier {
@@ -392,6 +400,7 @@ impl Default for TextureBarrier {
             src_queue_family_index: QUEUE_FAMILY_IGNORED,
             dst_queue_family_index: QUEUE_FAMILY_IGNORED,
             subresource_range: TextureSubresourceRange::default(),
+            auto_layout: false,
         }
     }
 }
@@ -414,6 +423,7 @@ impl TextureBarrier {
             src_queue_family_index: QUEUE_FAMILY_IGNORED,
             dst_queue_family_index: QUEUE_FAMILY_IGNORED,
             subresource_range: TextureSubresourceRange::default(),
+            auto_layout: false,
         }
     }
 
@@ -666,12 +676,128 @@ impl TextureSubresourceLayers {
 }
 
 impl BufferTextureCopy {
+    /// The copy extent with the all-zero sentinel resolved to the destination
+    /// mip extent.
+    ///
+    /// Partial-zero extents are ambiguous (is the missing component 1 or the
+    /// mip size?) and are rejected, as in [`Self::validate`].
+    fn resolved_extent(&self, mip_size: (u32, u32, u32)) -> crate::error::RhiResult<Extent3D> {
+        use crate::error::RhiError;
+
+        match (
+            self.image_extent.width == 0,
+            self.image_extent.height == 0,
+            self.image_extent.depth == 0,
+        ) {
+            (true, true, true) => Ok(Extent3D {
+                width: mip_size.0,
+                height: mip_size.1,
+                depth: mip_size.2,
+            }),
+            (false, false, false) => Ok(self.image_extent),
+            _ => Err(RhiError::ValidationError(format!(
+                "buffer_to_texture image_extent components must be all-zero (use destination mip extent) or all-nonzero; got [{}, {}, {}]",
+                self.image_extent.width, self.image_extent.height, self.image_extent.depth
+            ))),
+        }
+    }
+
+    /// Buffer bytes this copy reads, from `buffer_offset` to the end of the
+    /// last row of the last layer.
+    ///
+    /// Bug №125: this is Vulkan's `vkCmdCopyBufferToImage` footprint, not
+    /// `extent.width * extent.height`: rows are padded to `buffer_row_length`
+    /// texels (or the copy width), images to `buffer_image_height` rows (or the
+    /// copy height), layers are `buffer_image_height` rows apart, and a
+    /// block-compressed format counts whole texel blocks. It is the number
+    /// [`Self::validate`] compares against the source buffer when `size == 0`
+    /// ("inferred"), and the number a caller must allocate before recording.
+    pub fn required_buffer_size(&self, dst: &Texture) -> crate::error::RhiResult<u64> {
+        use crate::error::RhiError;
+
+        let desc = dst.desc();
+        let mip_size = dst.mip_size(self.image_subresource.mip_level);
+        if mip_size == (0, 0, 0) {
+            return Err(RhiError::ValidationError(format!(
+                "buffer_to_texture mip_level {} is out of range for texture with {} mip levels",
+                self.image_subresource.mip_level,
+                dst.mip_levels()
+            )));
+        }
+        let extent = self.resolved_extent(mip_size)?;
+        let block = crate::pipeline::format_block(desc.format);
+        let (block_w, block_h) = block.map(|b| (b.width, b.height)).unwrap_or((1, 1));
+        let block_bytes = crate::pipeline::format_size(desc.format) as u64;
+        if block_bytes == 0 {
+            return Err(RhiError::ValidationError(format!(
+                "buffer_to_texture destination format {:?} has no texel/block size",
+                desc.format
+            )));
+        }
+        if self.image_subresource.layer_count == 0 {
+            return Err(RhiError::ValidationError(
+                "buffer_to_texture image_subresource.layer_count must be > 0".into(),
+            ));
+        }
+
+        let row_texels = if self.buffer_row_length != 0 {
+            self.buffer_row_length
+        } else {
+            extent.width
+        };
+        let image_rows = if self.buffer_image_height != 0 {
+            self.buffer_image_height
+        } else {
+            extent.height
+        };
+        if !row_texels.is_multiple_of(block_w) {
+            return Err(RhiError::ValidationError(format!(
+                "buffer_to_texture row of {row_texels} texels is not a whole number of {block_w}-texel blocks"
+            )));
+        }
+        if !image_rows.is_multiple_of(block_h) {
+            return Err(RhiError::ValidationError(format!(
+                "buffer_to_texture image of {image_rows} rows is not a whole number of {block_h}-row blocks"
+            )));
+        }
+
+        let row_pitch = (row_texels / block_w) as u64 * block_bytes;
+        let slice_pitch = (image_rows / block_h) as u64 * row_pitch;
+        let copied_rows = (extent.height as u64).div_ceil(block_h as u64);
+        let copied_row_bytes = (extent.width as u64).div_ceil(block_w as u64) * block_bytes;
+        let last_layer = (copied_rows - 1)
+            .checked_mul(row_pitch)
+            .and_then(|v| v.checked_add(copied_row_bytes))
+            .ok_or_else(|| {
+                RhiError::ValidationError("buffer_to_texture required size overflows u64".into())
+            })?;
+        let all_layers = (self.image_subresource.layer_count as u64)
+            // A 3D copy walks `depth` slices inside one layer; a 2D array
+            // walks layers. The old count ignored depth, so the last slice
+            // of a 3D copy sat past the end of the buffer the check approved.
+            .saturating_mul(u64::from(extent.depth.max(1)))
+            .max(1)
+            .saturating_sub(1)
+            .checked_mul(slice_pitch)
+            .and_then(|v| v.checked_add(last_layer))
+            .ok_or_else(|| {
+                RhiError::ValidationError("buffer_to_texture required size overflows u64".into())
+            })?;
+        self.buffer_offset.checked_add(all_layers).ok_or_else(|| {
+            RhiError::ValidationError(
+                "buffer_to_texture buffer_offset + required size overflows u64".into(),
+            )
+        })
+    }
+
     /// Cheap structural validation for a buffer-to-texture copy region (Bug №125).
     ///
     /// Validates buffer/texture descriptions, subresource bounds, image offset/extent
-    /// bounds, and buffer range when `size` is explicit. Preserves command
-    /// semantics: `size == 0` means inferred; all-zero `image_extent` means "use
-    /// destination mip extent". Partial-zero extents are rejected as ambiguous.
+    /// bounds, buffer range when `size` is explicit, Vulkan row/block alignment,
+    /// and - when `size == 0` ("inferred") - that the computed footprint fits
+    /// the source buffer. Preserves command semantics: all-zero `image_extent`
+    /// means "use destination mip extent"; partial-zero extents are rejected as
+    /// ambiguous.
     pub fn validate(&self, src: &Buffer, dst: &Texture) -> crate::error::RhiResult<()> {
         use crate::error::RhiError;
 
@@ -709,26 +835,7 @@ impl BufferTextureCopy {
             )));
         }
 
-        let extent = match (
-            self.image_extent.width == 0,
-            self.image_extent.height == 0,
-            self.image_extent.depth == 0,
-        ) {
-            (true, true, true) => Extent3D {
-                width: mip_size.0,
-                height: mip_size.1,
-                depth: mip_size.2,
-            },
-            (false, false, false) => self.image_extent,
-            _ => {
-                return Err(RhiError::ValidationError(format!(
-                    "buffer_to_texture image_extent components must be all-zero (use destination mip extent) or all-nonzero; got [{}, {}, {}]",
-                    self.image_extent.width,
-                    self.image_extent.height,
-                    self.image_extent.depth
-                )));
-            }
-        };
+        let extent = self.resolved_extent(mip_size)?;
 
         if self.image_offset.x < 0 || self.image_offset.y < 0 || self.image_offset.z < 0 {
             return Err(RhiError::ValidationError(
@@ -761,6 +868,76 @@ impl BufferTextureCopy {
                 mip_size.1,
                 mip_size.2
             )));
+        }
+
+        // Vulkan row/block alignment for buffer-to-image copies (Bug №125).
+        let desc = dst.desc();
+        let block = crate::pipeline::format_block(desc.format);
+        let (block_w, block_h) = block.map(|b| (b.width, b.height)).unwrap_or((1, 1));
+        let block_bytes = crate::pipeline::format_size(desc.format) as u64;
+        if block_bytes != 0 && !self.buffer_offset.is_multiple_of(block_bytes) {
+            return Err(RhiError::ValidationError(format!(
+                "buffer_to_texture buffer_offset {} is not a multiple of the {}-byte texel block",
+                self.buffer_offset, block_bytes
+            )));
+        }
+        if self.buffer_row_length != 0 {
+            if self.buffer_row_length < extent.width {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture buffer_row_length {} is smaller than the copy width {}",
+                    self.buffer_row_length, extent.width
+                )));
+            }
+            if !self.buffer_row_length.is_multiple_of(block_w) {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture buffer_row_length {} is not a multiple of the {}-texel block width",
+                    self.buffer_row_length, block_w
+                )));
+            }
+        }
+        if self.buffer_image_height != 0 {
+            if self.buffer_image_height < extent.height {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture buffer_image_height {} is smaller than the copy height {}",
+                    self.buffer_image_height, extent.height
+                )));
+            }
+            if !self.buffer_image_height.is_multiple_of(block_h) {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture buffer_image_height {} is not a multiple of the {}-row block height",
+                    self.buffer_image_height, block_h
+                )));
+            }
+        }
+        if block.is_some() {
+            if !ox.is_multiple_of(block_w) || !oy.is_multiple_of(block_h) {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture image_offset ({ox}, {oy}) is not aligned to the {block_w}x{block_h} texel block"
+                )));
+            }
+            if !extent.width.is_multiple_of(block_w) && ex != mip_size.0 {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture extent width {} is not block-aligned and does not reach the mip edge {}",
+                    extent.width, mip_size.0
+                )));
+            }
+            if !extent.height.is_multiple_of(block_h) && ey != mip_size.1 {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture extent height {} is not block-aligned and does not reach the mip edge {}",
+                    extent.height, mip_size.1
+                )));
+            }
+        }
+
+        if self.size == 0 {
+            let required = self.required_buffer_size(dst)?;
+            if required > src.desc().size {
+                return Err(RhiError::ValidationError(format!(
+                    "buffer_to_texture inferred buffer range 0..{} exceeds src size {}; allocate the footprint or pass a correct explicit size",
+                    required,
+                    src.desc().size
+                )));
+            }
         }
         Ok(())
     }
@@ -950,6 +1127,128 @@ mod tests {
         assert!(
             format!("{err}").contains("depth/stencil for color format"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// Bug №125: the buffer footprint is row/layer padded, not width*height.
+    #[test]
+    fn bug_125_buffer_texture_copy_required_size_is_row_and_layer_padded() {
+        let dst = make_texture(4, 4, Format::RGBA8_UNORM);
+        // Tightly packed 4x4 RGBA8: 4 rows of 16 bytes.
+        assert_eq!(valid_copy().required_buffer_size(&dst).unwrap(), 64);
+        // Padded to 8 texels per row: the last row ends at 3*32 + 16.
+        let mut padded_rows = valid_copy();
+        padded_rows.buffer_row_length = 8;
+        assert_eq!(padded_rows.required_buffer_size(&dst).unwrap(), 112);
+        // Two layers are one image pitch apart; the tight pitch is 4 rows.
+        let mut two_layers = valid_copy();
+        two_layers.image_subresource.layer_count = 2;
+        assert_eq!(two_layers.required_buffer_size(&dst).unwrap(), 128);
+        // Padded to 8 rows per image, the second layer starts 8 rows in.
+        let mut padded_image = two_layers;
+        padded_image.buffer_image_height = 8;
+        assert_eq!(padded_image.required_buffer_size(&dst).unwrap(), 192);
+        // A 3D copy walks `depth` slices inside one layer: the second slice
+        // starts one image pitch in, which the old footprint ignored. Only
+        // the arithmetic is under test here, hence the 2D destination.
+        let mut volumetric = valid_copy();
+        volumetric.image_extent.depth = 2;
+        assert_eq!(volumetric.required_buffer_size(&dst).unwrap(), 128);
+    }
+
+    /// Bug №125: `size == 0` used to skip the buffer check entirely, so a copy
+    /// that could not fit was accepted and failed later on the GPU.
+    #[test]
+    fn bug_125_buffer_texture_copy_validate_rejects_inferred_size_over_buffer() {
+        let src = make_buffer(32);
+        let dst = make_texture(4, 4, Format::RGBA8_UNORM);
+        let err = valid_copy()
+            .validate(&src, &dst)
+            .expect_err("a 64-byte copy cannot fit a 32-byte buffer");
+        assert!(
+            format!("{err}").contains("inferred buffer range"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Bug №125: compressed copies count in whole texel blocks - the row
+    /// length, offsets and extents must respect the block footprint.
+    #[test]
+    fn bug_125_buffer_texture_copy_validate_respects_compressed_blocks() {
+        let dst = make_texture(8, 8, Format::BC1_RGB_UNORM);
+        let mut copy = valid_copy();
+        copy.image_extent = Extent3D {
+            width: 4,
+            height: 4,
+            depth: 1,
+        };
+
+        let src = make_buffer(32);
+        assert_eq!(copy.required_buffer_size(&dst).unwrap(), 8);
+        copy.validate(&src, &dst).expect("one BC1 block fits");
+
+        let mut bad_row = copy.clone();
+        bad_row.buffer_row_length = 5; // not a multiple of the 4-texel block width
+        let err = bad_row
+            .validate(&src, &dst)
+            .expect_err("a partial block row must be rejected");
+        assert!(format!("{err}").contains("block width"), "{err}");
+
+        let mut bad_image = copy.clone();
+        bad_image.buffer_image_height = 6;
+        let err = bad_image
+            .validate(&src, &dst)
+            .expect_err("a partial block image must be rejected");
+        assert!(format!("{err}").contains("block height"), "{err}");
+
+        let mut bad_offset = copy.clone();
+        bad_offset.image_offset.x = 2;
+        let err = bad_offset
+            .validate(&src, &dst)
+            .expect_err("a texel offset inside a block must be rejected");
+        assert!(format!("{err}").contains("not aligned"), "{err}");
+
+        let mut bad_extent = copy.clone();
+        bad_extent.image_extent.width = 5;
+        let err = bad_extent
+            .validate(&src, &dst)
+            .expect_err("a non-block-aligned extent away from the edge must be rejected");
+        assert!(
+            format!("{err}").contains("does not reach the mip edge"),
+            "{err}"
+        );
+
+        // Reaching the mip edge is the one legal non-multiple extent.
+        let mut edge = copy.clone();
+        edge.image_offset.x = 4;
+        edge.validate(&src, &dst)
+            .expect("4..8 is a whole block at the edge");
+    }
+
+    #[test]
+    fn bug_125_buffer_texture_copy_validate_rejects_unaligned_texel_offset() {
+        let src = make_buffer(1024);
+        let dst = make_texture(4, 4, Format::RGBA8_UNORM);
+        let mut copy = valid_copy();
+        copy.buffer_offset = 1; // RGBA8 texels are 4 bytes
+        let err = copy
+            .validate(&src, &dst)
+            .expect_err("a buffer offset inside a texel must be rejected");
+        assert!(format!("{err}").contains("multiple of"), "{err}");
+    }
+
+    #[test]
+    fn bug_125_buffer_texture_copy_validate_rejects_short_row_length() {
+        let src = make_buffer(1024);
+        let dst = make_texture(4, 4, Format::RGBA8_UNORM);
+        let mut copy = valid_copy();
+        copy.buffer_row_length = 2; // less than the 4-texel copy width
+        let err = copy
+            .validate(&src, &dst)
+            .expect_err("a row shorter than the copy width must be rejected");
+        assert!(
+            format!("{err}").contains("smaller than the copy width"),
+            "{err}"
         );
     }
 

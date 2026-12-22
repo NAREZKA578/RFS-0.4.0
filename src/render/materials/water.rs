@@ -3,11 +3,12 @@
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 //!
 //! Specialized material for rendering water with:
-//! - Wave animation
-//! - Reflections
-//! - Refractions
-//! - Foam
-//! - Depth-based color changes
+//! - Wave animation parameters
+//! - Foam (the one texture channel the material feeds)
+//! - Water palette, clarity and fresnel
+//!
+//! Reflection and refraction are inputs of the water *pass*, not of the
+//! material: they are auto-wired from graph resources (Bug #808).
 
 use super::material::{BlendMode, CullMode, Material, MaterialType};
 use crate::render::textures::Texture;
@@ -34,14 +35,14 @@ pub struct WaterMaterial {
     pub wave_scale: f32,
     /// Wave height
     pub wave_height: f32,
-    /// Normal map for waves
-    pub normal_map: Option<Arc<Texture>>,
     /// Foam texture
+    ///
+    /// The one texture channel the material actually feeds: the geometry pass's
+    /// water pipeline binds it (with a white stand-in when absent). Reflection
+    /// and refraction are the water pass's own inputs, auto-wired from graph
+    /// resources - they are not material state, and keeping fields for them
+    /// here was a second channel nobody read (Bug #808).
     pub foam_texture: Option<Arc<Texture>>,
-    /// Reflection texture
-    pub reflection_texture: Option<Arc<Texture>>,
-    /// Refraction texture
-    pub refraction_texture: Option<Arc<Texture>>,
     /// Foam threshold (depth at which foam appears)
     pub foam_threshold: f32,
     /// Foam intensity
@@ -80,10 +81,7 @@ impl WaterMaterial {
             wave_speed: 0.5,
             wave_scale: 0.1,
             wave_height: 0.2,
-            normal_map: None,
             foam_texture: None,
-            reflection_texture: None,
-            refraction_texture: None,
             foam_threshold: 1.0,
             foam_intensity: 0.5,
             fresnel_factor: 0.02,
@@ -149,28 +147,10 @@ impl WaterMaterial {
         self.base.set_float("wave_height", height);
     }
 
-    /// Set normal map
-    pub fn set_normal_map(&mut self, texture: Arc<Texture>) {
-        self.normal_map = Some(texture.clone());
-        self.base.set_texture("normal_map", texture);
-    }
-
     /// Set foam texture
     pub fn set_foam_texture(&mut self, texture: Arc<Texture>) {
         self.foam_texture = Some(texture.clone());
         self.base.set_texture("foam_texture", texture);
-    }
-
-    /// Set reflection texture
-    pub fn set_reflection_texture(&mut self, texture: Arc<Texture>) {
-        self.reflection_texture = Some(texture.clone());
-        self.base.set_texture("reflection_texture", texture);
-    }
-
-    /// Set refraction texture
-    pub fn set_refraction_texture(&mut self, texture: Arc<Texture>) {
-        self.refraction_texture = Some(texture.clone());
-        self.base.set_texture("refraction_texture", texture);
     }
 
     /// Set foam threshold
@@ -269,23 +249,8 @@ impl WaterMaterialBuilder {
         self
     }
 
-    pub fn normal_map(mut self, texture: Arc<Texture>) -> Self {
-        self.material.set_normal_map(texture);
-        self
-    }
-
     pub fn foam_texture(mut self, texture: Arc<Texture>) -> Self {
         self.material.set_foam_texture(texture);
-        self
-    }
-
-    pub fn reflection_texture(mut self, texture: Arc<Texture>) -> Self {
-        self.material.set_reflection_texture(texture);
-        self
-    }
-
-    pub fn refraction_texture(mut self, texture: Arc<Texture>) -> Self {
-        self.material.set_refraction_texture(texture);
         self
     }
 

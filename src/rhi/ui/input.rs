@@ -125,6 +125,12 @@ pub struct UiInputState {
     pub hovered: Option<UiElementId>,
     /// Element holding a press, from press until release.
     pub active: Option<UiElementId>,
+    /// Which button owns `active`.
+    ///
+    /// `active` alone cannot answer that: a right press followed by a right
+    /// release used to leave the element pressed forever, and a left release
+    /// with no press could report a click on whatever was active.
+    pub active_button: Option<usize>,
     /// Element holding keyboard focus.
     pub focused: Option<UiElementId>,
 }
@@ -139,6 +145,7 @@ impl UiInputState {
         self.buttons = [false; 3];
         self.cursor_present = false;
         self.active = None;
+        self.active_button = None;
     }
 }
 
@@ -190,6 +197,21 @@ pub fn hit_test(
     rects: &HashMap<UiElementId, super::layout::UiRect>,
     point: (f32, f32),
 ) -> Option<UiElementId> {
+    hit_test_clipped(elements, rects, &HashMap::new(), point)
+}
+
+/// [`hit_test`], also rejecting points outside an element's inherited clip.
+///
+/// `clips` is what [`super::layout::resolve_clips`] resolved: an element
+/// scrolled out of its viewport is still laid out, but it is not visible and
+/// must not take the click either - otherwise the invisible half of a list
+/// would swallow presses meant for what is drawn over it.
+pub fn hit_test_clipped(
+    elements: &HashMap<UiElementId, UiElement>,
+    rects: &HashMap<UiElementId, super::layout::UiRect>,
+    clips: &HashMap<UiElementId, super::layout::UiRect>,
+    point: (f32, f32),
+) -> Option<UiElementId> {
     let (x, y) = point;
     if !(x.is_finite() && y.is_finite()) {
         return None;
@@ -201,6 +223,59 @@ pub fn hit_test(
                 && rects
                     .get(id)
                     .is_some_and(|&rect| super::layout::rect_contains(e, rect, x, y))
+                && clips
+                    .get(id)
+                    .is_none_or(|&clip| super::layout::rect_contains_point(clip, x, y))
+        })
+    })
+}
+
+/// The parent of every element that has one.
+///
+/// Elements are visited in ascending id order: a `HashMap` has no order, and a
+/// child listed by two parents would otherwise get a different "first" parent
+/// on every run, moving modal scoping and focus traversal with it.
+fn parent_map(elements: &HashMap<UiElementId, UiElement>) -> HashMap<UiElementId, UiElementId> {
+    let mut parent_of = HashMap::new();
+    let mut ids: Vec<UiElementId> = elements.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let Some(element) = elements.get(&id) else {
+            continue;
+        };
+        for &child in &element.children {
+            parent_of.entry(child).or_insert(element.id);
+        }
+    }
+    parent_of
+}
+
+/// Whether `id` is `scope` or one of its descendants.
+fn in_subtree(
+    id: UiElementId,
+    scope: UiElementId,
+    parents: &HashMap<UiElementId, UiElementId>,
+) -> bool {
+    let mut cursor = Some(id);
+    // A parent cycle must not hang the hit-test: stop when an id repeats.
+    let mut visited = std::collections::HashSet::new();
+    while let Some(current) = cursor {
+        if current == scope {
+            return true;
+        }
+        if !visited.insert(current) {
+            return false;
+        }
+        cursor = parents.get(&current).copied();
+    }
+    false
+}
+
+/// The topmost visible modal, if any. While one exists, input belongs to it.
+pub fn modal_scope(elements: &HashMap<UiElementId, UiElement>) -> Option<UiElementId> {
+    draw_order(elements).into_iter().rev().find(|id| {
+        elements.get(id).is_some_and(|e| {
+            e.element_type == super::elements::UiElementType::Modal && e.style.visible && e.enabled
         })
     })
 }
@@ -213,6 +288,23 @@ pub fn next_focusable(
     from: Option<UiElementId>,
     forward: bool,
 ) -> Option<UiElementId> {
+    next_focusable_in(elements, from, forward, None)
+}
+
+/// [`next_focusable`], restricted to a modal's subtree when `scope` is set.
+///
+/// A modal that let Tab walk onto the controls behind it would not be modal:
+/// the keyboard could change invisible state.
+pub fn next_focusable_in(
+    elements: &HashMap<UiElementId, UiElement>,
+    from: Option<UiElementId>,
+    forward: bool,
+    scope: Option<UiElementId>,
+) -> Option<UiElementId> {
+    let parents = match scope {
+        Some(_) => parent_map(elements),
+        None => HashMap::new(),
+    };
     let order = draw_order(elements);
     let focusable: Vec<UiElementId> = order
         .into_iter()
@@ -220,6 +312,7 @@ pub fn next_focusable(
             elements.get(id).is_some_and(|e| {
                 e.is_interactive()
                     && !matches!(e.element_type, super::elements::UiElementType::Panel)
+                    && scope.is_none_or(|scope| in_subtree(*id, scope, &parents))
             })
         })
         .collect();
@@ -256,6 +349,93 @@ pub fn next_focusable(
 ///
 /// Call once per frame, before rendering, so the flags a pass reads describe
 /// this frame's input.
+/// Byte offset of character index `chars`, clamped to the end of the string.
+fn char_to_byte(value: &str, chars: usize) -> usize {
+    value
+        .char_indices()
+        .nth(chars)
+        .map(|(byte, _)| byte)
+        .unwrap_or(value.len())
+}
+
+/// The character range a caret and an optional selection anchor select.
+fn selection_range(caret: usize, selection: Option<usize>) -> (usize, usize) {
+    match selection {
+        Some(anchor) if anchor != caret => (anchor.min(caret), anchor.max(caret)),
+        _ => (caret, caret),
+    }
+}
+
+/// The characters a field currently holds.
+fn char_len(value: &str) -> usize {
+    value.chars().count()
+}
+
+/// Remove the selection, or one character in `direction`, from a field.
+///
+/// Everything is in character indices and converted to byte offsets exactly
+/// at the mutation, so a multi-byte character is removed whole - popping the
+/// last byte would leave invalid UTF-8.
+fn edit_remove(
+    value: &mut String,
+    caret: &mut usize,
+    selection: &mut Option<usize>,
+    direction: isize,
+) {
+    let (start, end) = selection_range(*caret, *selection);
+    let (start, end) = if start != end {
+        (start, end)
+    } else if direction < 0 && start > 0 {
+        (start - 1, start)
+    } else if direction > 0 && start < char_len(value) {
+        (start, start + 1)
+    } else {
+        *selection = None;
+        return;
+    };
+    let from = char_to_byte(value, start);
+    let to = char_to_byte(value, end);
+    value.replace_range(from..to, "");
+    *caret = start;
+    *selection = None;
+}
+
+/// Insert `ch` at the caret, replacing the selection, up to `max_length`.
+fn edit_insert(
+    value: &mut String,
+    caret: &mut usize,
+    selection: &mut Option<usize>,
+    ch: char,
+    max_length: Option<usize>,
+    out: &mut String,
+    echo: bool,
+) {
+    // The caret and the selection are public fields: an application can hand
+    // a stale pair after replacing the value. Clamping first is what keeps
+    // the subtraction below from underflowing (a panic in debug, a wrapped
+    // limit in release).
+    let len = char_len(value);
+    *caret = (*caret).min(len);
+    if let Some(selected) = selection.as_mut() {
+        *selected = (*selected).min(len);
+    }
+    let (start, end) = selection_range(*caret, *selection);
+    let removed = end.saturating_sub(start);
+    let at_limit = max_length.is_some_and(|limit| len.saturating_sub(removed) >= limit);
+    if at_limit {
+        return;
+    }
+    let from = char_to_byte(value, start);
+    let to = char_to_byte(value, end);
+    value.replace_range(from..to, &ch.to_string());
+    *caret = start + 1;
+    *selection = None;
+    // A password field never echoes what was typed into the interaction text.
+    if echo {
+        out.push(ch);
+    }
+}
+
 pub fn update(
     elements: &mut HashMap<UiElementId, UiElement>,
     state: &mut UiInputState,
@@ -265,11 +445,30 @@ pub fn update(
     // Resolved once per frame and shared with the renderer, so a click is
     // always resolved against the rectangle that was actually painted.
     let rects = super::layout::resolve_rects(elements, root);
+    // Inherited clips, so an element scrolled out of its viewport is not
+    // clickable even though it is still laid out.
+    let clips = super::layout::resolve_clips(elements, &rects, root);
+    // While a modal is up, only it and its descendants may take input.
+    let scope = modal_scope(elements);
+    let parents = parent_map(elements);
+    let in_scope = |id: UiElementId| scope.is_none_or(|s| in_subtree(id, s, &parents));
     let mut out = UiInteraction::default();
     let mut clicks: Vec<UiClick> = Vec::new();
     let mut scroll = 0.0f32;
     let mut text = String::new();
     let mut focus_moved = false;
+    // A modal traps focus: a field focused before it opened must not keep
+    // receiving text behind it. Clearing is the honest minimum -- the modal's
+    // own first focusable then takes the next Tab.
+    if let Some(scope_id) = scope {
+        if state
+            .focused
+            .is_some_and(|id| !in_subtree(id, scope_id, &parents))
+        {
+            state.focused = None;
+            focus_moved = true;
+        }
+    }
 
     for event in events {
         match *event {
@@ -287,11 +486,13 @@ pub fn update(
                 // move event preceded it, which is common with synthetic input
                 // and with focus gained by click.
                 let target = if state.cursor_present {
-                    hit_test(elements, &rects, state.mouse)
+                    hit_test_clipped(elements, &rects, &clips, state.mouse)
+                        .filter(|id| in_scope(*id))
                 } else {
                     None
                 };
                 state.active = target;
+                state.active_button = target.map(|_| button);
                 if target.is_some() && state.focused != target {
                     state.focused = target;
                     focus_moved = true;
@@ -306,9 +507,16 @@ pub fn update(
                 // A click is a release over the element that took the press.
                 // Requiring the same element is what stops a drag that ends
                 // elsewhere from firing the button.
-                if state.active.is_some() && button == 0 {
+                //
+                // Only the button that took the press may complete or clear
+                // it: a right release must not consume a left press, and a
+                // left release with no left press must not click whatever
+                // happened to be active.
+                let owns_press = state.active_button == Some(button);
+                if owns_press && state.active.is_some() && button == 0 {
                     let over = if state.cursor_present {
-                        hit_test(elements, &rects, state.mouse)
+                        hit_test_clipped(elements, &rects, &clips, state.mouse)
+                            .filter(|id| in_scope(*id))
                     } else {
                         None
                     };
@@ -325,10 +533,12 @@ pub fn update(
                         }
                     }
                 }
-                // Bug #1004: only clear active on the primary button release;
-                // releasing right/middle while left is held must not drop active state.
-                if button == 0 {
+                // Bug #1004: only the button that owns the press clears
+                // active; releasing right/middle while left is held must not
+                // drop active state, and a right release still clears its own.
+                if owns_press {
                     state.active = None;
+                    state.active_button = None;
                 }
             }
             UiInputEvent::Scroll { delta } => {
@@ -341,9 +551,13 @@ pub fn update(
             }
             UiInputEvent::KeyPressed { key } => match key {
                 UiKey::Tab => {
-                    let next = next_focusable(elements, state.focused, !state.modifiers.shift);
+                    let before = state.focused;
+                    let next =
+                        next_focusable_in(elements, state.focused, !state.modifiers.shift, scope);
                     state.focused = next;
-                    focus_moved = true;
+                    // A no-op Tab (one focusable element, or an empty focus)
+                    // must not look like movement to the caller.
+                    focus_moved = next != before;
                 }
                 UiKey::Escape => {
                     if state.focused.is_some() {
@@ -351,27 +565,89 @@ pub fn update(
                         focus_moved = true;
                     }
                 }
-                UiKey::Backspace => {
+                UiKey::Backspace | UiKey::Delete => {
                     if let Some(id) = state.focused {
                         if let Some(element) = elements.get_mut(&id) {
-                            if let UiElementData::InputField { value, .. } = &mut element.data {
-                                if let Some(c) = value.pop() {
-                                    text.push(c);
+                            if let UiElementData::InputField {
+                                value,
+                                caret,
+                                selection,
+                                ..
+                            } = &mut element.data
+                            {
+                                let direction = if key == UiKey::Backspace { -1 } else { 1 };
+                                edit_remove(value, caret, selection, direction);
+                            }
+                        }
+                    }
+                }
+                UiKey::Left
+                | UiKey::Right
+                | UiKey::Home
+                | UiKey::End
+                | UiKey::Up
+                | UiKey::Down
+                | UiKey::Enter
+                | UiKey::PageUp
+                | UiKey::PageDown => {
+                    // Caret movement is the only meaning these keys have in a
+                    // text field; elsewhere they are the caller's business.
+                    if matches!(key, UiKey::Left | UiKey::Right | UiKey::Home | UiKey::End) {
+                        if let Some(id) = state.focused {
+                            if let Some(element) = elements.get_mut(&id) {
+                                if let UiElementData::InputField {
+                                    value,
+                                    caret,
+                                    selection,
+                                    ..
+                                } = &mut element.data
+                                {
+                                    let len = char_len(value);
+                                    let (start, end) = selection_range(*caret, *selection);
+                                    // With Shift the caret moves a step from
+                                    // where it is and the anchor stays: walking
+                                    // from the selection's edge instead froze
+                                    // the selection at one character.
+                                    let target = if state.modifiers.shift {
+                                        match key {
+                                            UiKey::Left => caret.saturating_sub(1),
+                                            UiKey::Right => (*caret + 1).min(len),
+                                            UiKey::Home => 0,
+                                            _ => len,
+                                        }
+                                    } else {
+                                        match key {
+                                            UiKey::Left => {
+                                                if start != end {
+                                                    start
+                                                } else {
+                                                    caret.saturating_sub(1)
+                                                }
+                                            }
+                                            UiKey::Right => {
+                                                if start != end {
+                                                    end
+                                                } else {
+                                                    (*caret + 1).min(len)
+                                                }
+                                            }
+                                            UiKey::Home => 0,
+                                            _ => len,
+                                        }
+                                    };
+                                    if state.modifiers.shift {
+                                        if selection.is_none() {
+                                            *selection = Some(*caret);
+                                        }
+                                    } else {
+                                        *selection = None;
+                                    }
+                                    *caret = target.min(len);
                                 }
                             }
                         }
                     }
                 }
-                UiKey::Enter
-                | UiKey::Delete
-                | UiKey::Left
-                | UiKey::Right
-                | UiKey::Up
-                | UiKey::Down
-                | UiKey::Home
-                | UiKey::End
-                | UiKey::PageUp
-                | UiKey::PageDown => {}
             },
             UiInputEvent::CharacterReceived(ch) => {
                 // Control characters are layout's business, not text entry's.
@@ -381,14 +657,23 @@ pub fn update(
                 if let Some(id) = state.focused {
                     if let Some(element) = elements.get_mut(&id) {
                         if let UiElementData::InputField {
-                            value, max_length, ..
+                            value,
+                            max_length,
+                            caret,
+                            selection,
+                            password,
+                            ..
                         } = &mut element.data
                         {
-                            let at_limit = max_length.is_some_and(|m| value.chars().count() >= m);
-                            if !at_limit {
-                                value.push(ch);
-                                text.push(ch);
-                            }
+                            edit_insert(
+                                value,
+                                caret,
+                                selection,
+                                ch,
+                                *max_length,
+                                &mut text,
+                                !*password,
+                            );
                         }
                     }
                 }
@@ -398,7 +683,7 @@ pub fn update(
 
     // Hover follows the cursor, or is cleared when the cursor has left.
     state.hovered = if state.cursor_present {
-        hit_test(elements, &rects, state.mouse)
+        hit_test_clipped(elements, &rects, &clips, state.mouse).filter(|id| in_scope(*id))
     } else {
         None
     };
@@ -494,6 +779,8 @@ mod tests {
             max_length: None,
             multiline: false,
             password: false,
+            caret: value.chars().count(),
+            selection: None,
         };
         e
     }
@@ -803,6 +1090,28 @@ mod tests {
         assert_eq!(hit_test(&m, &rects, (20.0, 30.0)), None);
     }
 
+    /// A child listed by two parents keeps a deterministic parent: the
+    /// ascending-id order is the same tiebreak as the draw order, and the
+    /// old `HashMap` order made modal scope and focus move between runs.
+    #[test]
+    fn a_child_with_two_parents_keeps_a_deterministic_parent() {
+        let mut first = button(1, [0.0; 4]);
+        first.children.push(3);
+        let mut second = button(2, [0.0; 4]);
+        second.children.push(3);
+        let mut m = HashMap::new();
+        m.insert(1, first);
+        m.insert(2, second);
+        m.insert(3, button(3, [0.0; 4]));
+
+        let parents = super::parent_map(&m);
+        assert_eq!(
+            parents.get(&3),
+            Some(&1),
+            "the lower id must be the parent, not whichever the map iterated first"
+        );
+    }
+
     /// A tree that points an element at its own ancestor must not hang.
     #[test]
     fn a_cycle_in_the_tree_terminates() {
@@ -819,6 +1128,18 @@ mod tests {
             rects.len(),
             2,
             "an element in a cycle was dropped or duplicated"
+        );
+        // The hit-test's ancestor walk follows the same parent links and
+        // must terminate too.
+        let parents = super::parent_map(&m);
+        assert!(
+            !super::in_subtree(1, 99, &parents),
+            "a cycle must not make every element a descendant of a stranger"
+        );
+        assert!(super::in_subtree(2, 1, &parents), "2 is a child of 1");
+        assert!(
+            super::in_subtree(1, 1, &parents),
+            "an element is in its own subtree"
         );
     }
 
@@ -936,7 +1257,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert(1, button(1, [0.0, 0.0, 100.0, 50.0]));
         let mut s = UiInputState::default();
-        update_in(
+        let out = update_in(
             &mut m,
             &mut s,
             &[
@@ -957,6 +1278,69 @@ mod tests {
             s.hovered.is_none() || !s.buttons[2],
             "the right button left state behind"
         );
+        assert!(out.clicks.is_empty(), "the right button produced a click");
+        assert_eq!(
+            out.active, None,
+            "the right release must clear the press it owns"
+        );
+        assert_eq!(s.active_button, None);
+    }
+
+    #[test]
+    fn a_release_without_a_press_is_not_a_click() {
+        let mut m = HashMap::new();
+        m.insert(1, button(1, [0.0, 0.0, 100.0, 50.0]));
+        let mut s = UiInputState::default();
+        let out = update_in(
+            &mut m,
+            &mut s,
+            &[
+                UiInputEvent::MouseMoved { x: 50.0, y: 25.0 },
+                UiInputEvent::MouseReleased {
+                    x: 50.0,
+                    y: 25.0,
+                    button: 0,
+                },
+            ],
+        );
+        assert!(
+            out.clicks.is_empty(),
+            "a left release with no press clicked"
+        );
+    }
+
+    #[test]
+    fn a_right_release_does_not_consume_a_left_press() {
+        let mut m = HashMap::new();
+        m.insert(1, button(1, [0.0, 0.0, 100.0, 50.0]));
+        let mut s = UiInputState::default();
+        update_in(
+            &mut m,
+            &mut s,
+            &[
+                UiInputEvent::MouseMoved { x: 50.0, y: 25.0 },
+                UiInputEvent::MousePressed {
+                    x: 50.0,
+                    y: 25.0,
+                    button: 0,
+                },
+            ],
+        );
+        let out = update_in(
+            &mut m,
+            &mut s,
+            &[UiInputEvent::MouseReleased {
+                x: 50.0,
+                y: 25.0,
+                button: 2,
+            }],
+        );
+        assert_eq!(
+            out.active,
+            Some(1),
+            "the right release dropped the left button's press"
+        );
+        assert_eq!(s.active_button, Some(0));
     }
 
     #[test]
@@ -1354,5 +1738,155 @@ mod tests {
         );
         assert_eq!(s.hovered, None);
         assert!(!m[&1].hovered, "the flag was not cleared");
+    }
+
+    #[test]
+    fn a_clipping_ancestor_hides_its_child_from_hit_testing() {
+        // The child is laid out under the pointer but scrolled outside the
+        // parent's viewport, so it is not visible and must not take the click.
+        let mut parent = UiElement::container(1);
+        parent.position = (0.0, 0.0);
+        parent.size = (50.0, 50.0);
+        parent.clip_children = true;
+        parent.children = vec![2];
+        let mut child = button(2, [100.0, 100.0, 50.0, 50.0]);
+        child.parent_id = Some(1);
+
+        let mut m = HashMap::new();
+        m.insert(1, parent);
+        m.insert(2, child);
+        let rects = rects_of(&m);
+        // Without the clip the child is the one under the point...
+        assert_eq!(hit_test(&m, &rects, (125.0, 125.0)), Some(2));
+        // ...with it, the point is outside the inherited viewport.
+        let clips = super::super::layout::resolve_clips(&m, &rects, big_root());
+        assert_eq!(hit_test_clipped(&m, &rects, &clips, (125.0, 125.0)), None);
+        // A point inside the viewport still reaches a child that is there.
+        assert_eq!(hit_test_clipped(&m, &rects, &clips, (25.0, 25.0)), None);
+    }
+
+    #[test]
+    fn a_modal_traps_pointer_input_to_its_subtree() {
+        let mut modal = UiElement::modal(1);
+        modal.position = (0.0, 0.0);
+        modal.size = (100.0, 100.0);
+        modal.children = vec![2];
+        let inside = button(2, [10.0, 10.0, 20.0, 20.0]);
+        let outside = button(3, [200.0, 200.0, 20.0, 20.0]);
+
+        let mut m = HashMap::new();
+        m.insert(1, modal);
+        m.insert(2, inside);
+        m.insert(3, outside);
+        let mut s = UiInputState::default();
+        update_in(
+            &mut m,
+            &mut s,
+            &[UiInputEvent::MouseMoved { x: 210.0, y: 210.0 }],
+        );
+        assert_eq!(s.hovered, None, "a control behind the modal took the hover");
+        update_in(
+            &mut m,
+            &mut s,
+            &[UiInputEvent::MouseMoved { x: 20.0, y: 20.0 }],
+        );
+        assert_eq!(
+            s.hovered,
+            Some(2),
+            "the modal's own control must be reachable"
+        );
+    }
+
+    #[test]
+    fn a_modal_traps_tab_focus() {
+        let mut modal = UiElement::modal(1);
+        modal.position = (0.0, 0.0);
+        modal.size = (100.0, 100.0);
+        modal.children = vec![2, 3];
+        let outside = button(4, [200.0, 200.0, 20.0, 20.0]);
+        let mut m = HashMap::new();
+        m.insert(1, modal);
+        m.insert(2, button(2, [10.0, 10.0, 20.0, 20.0]));
+        m.insert(3, button(3, [40.0, 10.0, 20.0, 20.0]));
+        m.insert(4, outside);
+        let mut s = focused(2);
+        for _ in 0..5 {
+            update_in(
+                &mut m,
+                &mut s,
+                &[UiInputEvent::KeyPressed { key: UiKey::Tab }],
+            );
+            assert!(
+                matches!(s.focused, Some(2) | Some(3)),
+                "Tab escaped the modal to {:?}",
+                s.focused
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_edits_at_the_caret_and_replaces_a_selection() {
+        let mut m = HashMap::new();
+        m.insert(1, field(1, [0.0; 4], "abc"));
+        let mut s = focused(1);
+        // Two characters left of the end, then insert.
+        update_in(
+            &mut m,
+            &mut s,
+            &[
+                UiInputEvent::KeyPressed { key: UiKey::Left },
+                UiInputEvent::KeyPressed { key: UiKey::Left },
+                UiInputEvent::CharacterReceived('X'),
+            ],
+        );
+        if let UiElementData::InputField { value, caret, .. } = &m[&1].data {
+            assert_eq!(value, "aXbc");
+            assert_eq!(*caret, 2);
+        } else {
+            panic!("expected an input field");
+        }
+        // Shift+Right extends the selection; typing replaces it.
+        update_in(
+            &mut m,
+            &mut s,
+            &[
+                UiInputEvent::ModifiersChanged {
+                    modifiers: UiModifiers {
+                        shift: true,
+                        ..UiModifiers::default()
+                    },
+                },
+                UiInputEvent::KeyPressed { key: UiKey::Right },
+                UiInputEvent::ModifiersChanged {
+                    modifiers: UiModifiers::default(),
+                },
+                UiInputEvent::CharacterReceived('Z'),
+            ],
+        );
+        if let UiElementData::InputField { value, .. } = &m[&1].data {
+            assert_eq!(value, "aXZc");
+        } else {
+            panic!("expected an input field");
+        }
+    }
+
+    #[test]
+    fn delete_removes_the_character_after_the_caret() {
+        let mut m = HashMap::new();
+        m.insert(1, field(1, [0.0; 4], "abc"));
+        let mut s = focused(1);
+        update_in(
+            &mut m,
+            &mut s,
+            &[
+                UiInputEvent::KeyPressed { key: UiKey::Home },
+                UiInputEvent::KeyPressed { key: UiKey::Delete },
+            ],
+        );
+        if let UiElementData::InputField { value, .. } = &m[&1].data {
+            assert_eq!(value, "bc");
+        } else {
+            panic!("expected an input field");
+        }
     }
 }

@@ -8,10 +8,12 @@
 use anyhow::{Context, Result};
 use rfs_core::entity::{
     BulkheadEntity, CompartmentEntity, EntityFlags, EntityId, HitMark, PlayerEntity, ShipEntity,
-    StationEntity,
+    StationEntity, SHIP_HULL_HALF_EXTENTS,
 };
 use rfs_core::math::{Bounds, Quatf, Transform, Vec3f};
 use rfs_core::packet::{CommandPacket, GameEvent as CoreGameEvent, PlayerPosture, ServerCommand};
+use rfs_core::world_position::WorldPosition;
+use rfs_damage::damage::DamageSystem;
 use rfs_net::*;
 use rfs_ship::loader::{create_default_destroyer, create_default_frigate, ShipLoader};
 use rfs_ship::ship::{Ship, ShipState};
@@ -20,7 +22,7 @@ use rfs_sim::tick::TickSystem;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub const SHIP_ID: u64 = 10;
 pub const SHIP_ID_STRIDE: u64 = 10_000;
@@ -37,6 +39,17 @@ const DOCUMENTED_MAP_HALF_EXTENT: f32 = 25_000.0;
 /// Room kept between the last spawn and the map face, so the boundary test in
 /// the tick has something to work with instead of clamping on frame one.
 const MAP_EDGE_MARGIN: f32 = 5_000.0;
+
+/// Ticks between two chat attempts from one connection. A chat line is one
+/// broadcast to every interested client, so the sender's own command rate is
+/// not the right bound for it.
+pub const CHAT_COOLDOWN_TICKS: u64 = 15;
+
+/// Whether a chat attempt is outside its per-connection cooldown. A clock that
+/// moved backwards saturates to zero elapsed, which refuses rather than grants.
+pub fn chat_allowed(last: Option<u64>, now: u64, cooldown: u64) -> bool {
+    last.is_none_or(|last| now.saturating_sub(last) >= cooldown)
+}
 
 /// Reads the value that follows a flag: `--map foo.json` gives `Some("foo.json")`.
 ///
@@ -88,14 +101,15 @@ pub fn resolve_ship_count(args: &[String]) -> Result<usize> {
 /// Half-extent of a generated world, derived from the spawn line rather than
 /// fixed.
 ///
-/// The spawn line is `ship_count * SHIP_SPACING` long, which reaches 189 km at
-/// the `--ships 64` limit. A constant radius would leave the last ships outside
-/// the world, where the tick's boundary clamp stacks them on the face — a bug
-/// that looks like a physics problem and is not one. Small matches get the
-/// documented 50x50 km instead, so the generated world matches the architecture
-/// note whenever the layout allows it.
+/// Ships spawn from the origin along +X at `i * SHIP_SPACING`, so the LAST
+/// hull stands at `(ship_count - 1) * SHIP_SPACING`; at the `--ships 64`
+/// limit that is 189 km from the face. Sizing from half the line was wrong by
+/// exactly that factor of two: at the default 15 ships it produced a 27.5 km
+/// radius against a 42 km line, so five hulls were clamped onto the same face
+/// point. Small matches get the documented 50x50 km instead, so the generated
+/// world matches the architecture note whenever the layout allows it.
 pub fn world_radius_for(ship_count: usize) -> f32 {
-    let needed = ship_count as f32 * SHIP_SPACING * 0.5 + MAP_EDGE_MARGIN;
+    let needed = ship_count.saturating_sub(1) as f32 * SHIP_SPACING + MAP_EDGE_MARGIN;
     needed.max(DOCUMENTED_MAP_HALF_EXTENT)
 }
 
@@ -254,6 +268,126 @@ pub fn summarize_spawn_placement(issues: &[SpawnPlacementIssue]) -> Option<Strin
 
 static NEXT_PROJECTILE_ID: AtomicU64 = AtomicU64::new(PROJECTILE_ID_BASE);
 
+/// One hull in the match roster: its id and the static tables captured at
+/// spawn. Kept beside the spawn logic so both the initial wiring and a match
+/// restart build the same roster through the same door (MATCH-02).
+pub struct ShipEntry {
+    pub id: EntityId,
+    pub tracked: TrackedShip,
+}
+
+/// Build the match roster into a (possibly just-reset) simulation.
+///
+/// This is the ONE ship-spawn path: startup calls it once, and `reset_match`
+/// calls it again for the next match in the same process. Doing the work here
+/// instead of inline in `main` is what makes match N+1 use the same placement
+/// rules, interest registration and snapshot capture as match N.
+pub fn spawn_match_ships(
+    classes: &ShipLoader,
+    world: &WorldMap,
+    ship_count: usize,
+    sim: &TickSystem,
+    interest: &InterestManager,
+    net: &NetServer,
+) -> Result<Vec<ShipEntry>> {
+    let mut ships = Vec::with_capacity(ship_count);
+    let mut spawn_placement_issues: Vec<SpawnPlacementIssue> = Vec::new();
+    for i in 0..ship_count {
+        let ship_id = EntityId::new(SHIP_ID + i as u64 * SHIP_ID_STRIDE);
+        let ship = classes
+            .create_ship(
+                DEFAULT_SHIP_CLASS_ID,
+                ship_id,
+                Arc::new(DamageSystem::new()),
+            )
+            .with_context(|| format!("building ship {i} from class {DEFAULT_SHIP_CLASS_ID}"))?;
+        let mut initial_state = ship.get_state();
+        let wanted = Vec3f::new(i as f32 * SHIP_SPACING, 0.0, 0.0);
+        // Clamped, not trusted: a map smaller than the spawn line would leave
+        // the tail ships outside the world. `moved` says whether that happened
+        // instead of letting the tick's boundary clamp hide it a few frames
+        // later. The same check runs on the initial and on every later match.
+        let (spawn, moved) = world.clamp_point(wanted);
+        let inside_obstacle = spawn_is_blocked(world, spawn);
+        if moved {
+            debug!(
+                "ship {:?} wanted to spawn at {:?}, outside the world; clamped to {:?}",
+                ship_id, wanted, spawn
+            );
+        }
+        if let Some(blocking) = inside_obstacle {
+            debug!(
+                "ship {:?} spawns inside obstacle {} at {:?}",
+                ship_id, blocking, spawn
+            );
+        }
+        if moved || inside_obstacle.is_some() {
+            spawn_placement_issues.push(SpawnPlacementIssue {
+                ship_id,
+                clamped: moved,
+                inside_obstacle,
+            });
+        }
+        initial_state.transform = Transform::new(spawn, Quatf::IDENTITY, Vec3f::ONE);
+        ship.apply_state(initial_state);
+
+        let tracked = TrackedShip::capture(&ship);
+        sim.add_ship(ship);
+
+        let ship_handle = sim.get_ship(ship_id).expect("ship registered");
+        let state = ship_handle.get_state();
+        let position_exact = sim
+            .ship_position_exact(ship_id)
+            .unwrap_or_else(|| WorldPosition::from_vec3(state.transform.position));
+        let ship_entity = tracked.ship_entity(&state, position_exact);
+        for compartment in &ship_entity.compartments {
+            interest.add_compartment(compartment.clone());
+        }
+        for station in &ship_entity.stations {
+            interest.add_station(station.clone());
+        }
+        net.update_entity_interest(ship_entity);
+        ships.push(ShipEntry {
+            id: ship_id,
+            tracked,
+        });
+    }
+
+    if let Some(summary) = summarize_spawn_placement(&spawn_placement_issues) {
+        warn!("{summary}");
+    }
+    Ok(ships)
+}
+
+/// MATCH-02: tear down the running match and stand up a fresh one.
+///
+/// The network layer gets the new `match_id`, a zeroed tick clock, empty
+/// snapshot/replication state and cleared interest grids; the simulation loses
+/// every hull, shell, collision and hydro integrator; the caller's roster and
+/// player map are replaced by the new match's. The static map and the rolled
+/// sea/weather stay — they are the server's, not the match's.
+#[allow(clippy::too_many_arguments)]
+pub fn reset_match(
+    sim: &mut TickSystem,
+    net: &NetServer,
+    interest: &InterestManager,
+    classes: &ShipLoader,
+    world: &WorldMap,
+    ship_count: usize,
+    ships: &mut Vec<ShipEntry>,
+    players: &mut HashMap<u32, PlayerMeta>,
+) -> Result<()> {
+    // The id changes and the replication state empties before the new ships
+    // are registered: interest is reset inside `begin_new_match`, so spawning
+    // first would write the new hulls into grids that are about to be cleared.
+    net.begin_new_match();
+    sim.reset_match();
+    ships.clear();
+    players.clear();
+    *ships = spawn_match_ships(classes, world, ship_count, sim, interest, net)?;
+    Ok(())
+}
+
 pub fn new_projectile_id() -> EntityId {
     EntityId::new(NEXT_PROJECTILE_ID.fetch_add(1, Ordering::Relaxed))
 }
@@ -264,7 +398,6 @@ pub struct CompartmentStatic {
     max_water_level: f32,
     pump_capacity: f32,
     connected_compartments: Vec<EntityId>,
-    bulkheads: Vec<BulkheadEntity>,
 }
 
 pub struct StationStatic {
@@ -308,19 +441,6 @@ impl TrackedShip {
                     max_water_level: cstate.max_water_level,
                     pump_capacity: cstate.pump_capacity,
                     connected_compartments: cstate.connected_compartments.clone(),
-                    bulkheads: cstate
-                        .bulkhead_states
-                        .iter()
-                        .map(|b| BulkheadEntity {
-                            entity_id: b.entity_id,
-                            compartment_a: *cid,
-                            compartment_b: b.connects_to,
-                            local_position: b.local_position,
-                            is_sealed: b.is_sealed,
-                            is_destroyed: b.is_destroyed,
-                            seal_strength: b.seal_strength,
-                        })
-                        .collect(),
                 },
             );
         }
@@ -354,11 +474,12 @@ impl TrackedShip {
         }
     }
 
-    pub fn ship_entity(&self, state: &ShipState) -> ShipEntity {
+    pub fn ship_entity(&self, state: &ShipState, position_exact: WorldPosition) -> ShipEntity {
         ShipEntity {
             entity_id: self.entity_id,
             ship_class_id: self.class_id,
             transform: state.transform,
+            position_exact,
             velocity: state.velocity,
             angular_velocity: state.angular_velocity,
             health: state.health,
@@ -371,7 +492,7 @@ impl TrackedShip {
             heading: state.heading,
             rudder_angle: state.rudder_angle,
             throttle: state.throttle,
-            half_size: Vec3f::new(50.0, 30.0, 150.0),
+            half_size: SHIP_HULL_HALF_EXTENTS,
             compartments: self.compartment_entities(state),
             stations: self.station_entities(state),
             team: 0,
@@ -392,16 +513,23 @@ impl TrackedShip {
     }
 
     fn compartment_entities(&self, state: &ShipState) -> Vec<CompartmentEntity> {
-        self.compartments
-            .iter()
-            .map(|(cid, cs)| {
-                let live = state.compartment_states.get(cid);
-                let station_ids: Vec<EntityId> = self
+        // The source tables are HashMaps: their iteration order is seeded per
+        // process, and this output is replicated. Ordered by entity id so two
+        // runs of the same state put the same bytes on the wire.
+        let mut compartment_ids: Vec<EntityId> = self.compartments.keys().copied().collect();
+        compartment_ids.sort_unstable();
+        compartment_ids
+            .into_iter()
+            .map(|cid| {
+                let cs = &self.compartments[&cid];
+                let live = state.compartment_states.get(&cid);
+                let mut station_ids: Vec<EntityId> = self
                     .stations
                     .iter()
-                    .filter(|(_, ss)| ss.compartment_id == *cid)
+                    .filter(|(_, ss)| ss.compartment_id == cid)
                     .map(|(sid, _)| *sid)
                     .collect();
+                station_ids.sort_unstable();
                 // World frame, derived once per tick from the ship transform
                 // (plan §8.1). Extents stay axis-aligned (see world_bounds docs).
                 let world_center = state.transform.transform_point(cs.local_bounds.center());
@@ -410,7 +538,7 @@ impl TrackedShip {
                     world_center + (cs.local_bounds.max - cs.local_bounds.center()),
                 );
                 CompartmentEntity {
-                    entity_id: *cid,
+                    entity_id: cid,
                     ship_id: self.entity_id,
                     name: cs.name.clone(),
                     local_bounds: cs.local_bounds,
@@ -425,17 +553,43 @@ impl TrackedShip {
                     connected_compartments: cs.connected_compartments.iter().copied().collect(),
                     stations: station_ids.into(),
                     pump_capacity: cs.pump_capacity,
-                    bulkheads: cs.bulkheads.clone().into(),
+                    // Sealing and breaching damage are RUNTIME state, written
+                    // to `ShipState.bulkhead_states` by the engineering and
+                    // damage paths. The static capture froze them at spawn, so
+                    // a bulkhead sealed, opened or destroyed later never
+                    // reached the client. Build each entity from the live
+                    // compartment state, like every other per-tick field above.
+                    bulkheads: live
+                        .map(|c| {
+                            c.bulkhead_states
+                                .iter()
+                                .map(|b| BulkheadEntity {
+                                    entity_id: b.entity_id,
+                                    compartment_a: cid,
+                                    compartment_b: b.connects_to,
+                                    local_position: b.local_position,
+                                    is_sealed: b.is_sealed,
+                                    is_destroyed: b.is_destroyed,
+                                    seal_strength: b.seal_strength,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 }
             })
             .collect()
     }
 
     fn station_entities(&self, state: &ShipState) -> Vec<StationEntity> {
-        self.stations
-            .iter()
-            .map(|(sid, ss)| {
-                let live = state.station_states.get(sid);
+        // Same determinism rule as `compartment_entities`: HashMap source,
+        // replicated output, sorted by id.
+        let mut station_ids: Vec<EntityId> = self.stations.keys().copied().collect();
+        station_ids.sort_unstable();
+        station_ids
+            .into_iter()
+            .map(|sid| {
+                let ss = &self.stations[&sid];
+                let live = state.station_states.get(&sid);
                 // World frame, derived once per tick (plan §8.1).
                 let world_transform = Transform::new(
                     state.transform.transform_point(ss.local_transform.position),
@@ -443,7 +597,7 @@ impl TrackedShip {
                     ss.local_transform.scale,
                 );
                 StationEntity {
-                    entity_id: *sid,
+                    entity_id: sid,
                     ship_id: self.entity_id,
                     compartment_id: ss.compartment_id,
                     station_type: ss.station_type,
@@ -481,6 +635,25 @@ pub struct PlayerMeta {
     /// translator does not see the players map, so the gate lives at the only
     /// layer that does: the command/input drain in `main`.
     pub alive: bool,
+}
+
+impl PlayerMeta {
+    /// The posture and health the interest snapshot publishes for this crew
+    /// member.
+    ///
+    /// The snapshot used to hardcode `Standing` at `100.0` and never read
+    /// `alive`, so a dead player was replicated as a healthy one. `PlayerMeta`
+    /// is the only player-state authority the server has: alive means a whole
+    /// crew member, dead means the hull is going down and the death broadcast
+    /// already said so. A respawn builds a fresh (alive) meta, so the pair
+    /// cannot outlive the death either.
+    pub fn replicated_vitals(&self) -> (PlayerPosture, f32) {
+        if self.alive {
+            (PlayerPosture::Standing, 100.0)
+        } else {
+            (PlayerPosture::Dead, 0.0)
+        }
+    }
 }
 
 /// PLAYER-01: the connect packet already carries a name, but the server used
@@ -617,7 +790,19 @@ pub fn broadcast_player_deaths(
     players: &mut HashMap<u32, PlayerMeta>,
     ship: EntityId,
 ) {
-    for meta in players.values_mut().filter(|meta| meta.ship_id == ship) {
+    // The players map is a HashMap: its iteration order is seeded per
+    // process, and each death is a broadcast event. Walk connection ids in
+    // order so two runs of the same state emit the same event sequence.
+    let mut connection_ids: Vec<u32> = players
+        .iter()
+        .filter(|(_, meta)| meta.ship_id == ship)
+        .map(|(connection_id, _)| *connection_id)
+        .collect();
+    connection_ids.sort_unstable();
+    for connection_id in connection_ids {
+        let Some(meta) = players.get_mut(&connection_id) else {
+            continue;
+        };
         // STATION-01: a dead crew member must not keep commanding the post
         // they sat at before the hull went under. The respawn path builds a
         // fresh `PlayerMeta` (alive), so this clears itself on rebinding.
@@ -704,12 +889,22 @@ pub fn handle_respawn(
 }
 
 /// Bug №59: the current helmsman — the player occupying a Helm station.
+///
+/// A hull may have more than one Helm post (the frigate has the bridge wheel
+/// and the emergency tiller), and `station_states` is a `HashMap`: taking the
+/// first matching value made "who is steering" depend on hash order. The
+/// rule is deterministic instead: among the occupied Helm seats, the one with
+/// the smallest entity id is the senior helm, and its occupant is the
+/// helmsman. The input path, the station-interaction path and the command
+/// path all ask this one function, so they cannot disagree about it.
 pub fn current_helm_occupant(ship: &Ship) -> Option<EntityId> {
     ship.get_state()
         .station_states
-        .values()
-        .find(|s| s.station_type == rfs_core::entity::StationType::Helm && s.occupant.is_some())
-        .and_then(|s| s.occupant)
+        .iter()
+        .filter(|(_, s)| s.station_type == rfs_core::entity::StationType::Helm)
+        .filter_map(|(id, s)| s.occupant.map(|occupant| (*id, occupant)))
+        .min_by_key(|(station, _)| *station)
+        .map(|(_, occupant)| occupant)
 }
 
 #[cfg(test)]
@@ -776,6 +971,188 @@ mod input_target_tests {
     }
 }
 
+#[cfg(test)]
+mod player_state_tests {
+    //! The two player-state answers the interest snapshot reads: who the
+    //! helmsman is, and what a dead crew member looks like on the wire.
+
+    use super::*;
+    use rfs_core::entity::StationType;
+    use rfs_damage::damage::DamageSystem;
+    use rfs_ship::loader::create_default_frigate;
+    use std::sync::Arc;
+
+    fn frigate() -> Ship {
+        Ship::new(
+            create_default_frigate().into(),
+            EntityId::new(SHIP_ID),
+            Arc::new(DamageSystem::new()),
+        )
+    }
+
+    fn helms(ship: &Ship) -> Vec<EntityId> {
+        let mut ids: Vec<EntityId> = ship
+            .get_state()
+            .station_states
+            .iter()
+            .filter(|(_, s)| s.station_type == StationType::Helm)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// The occupant used to be whichever Helm the `HashMap` yielded first.
+    /// The rule is the lowest-id occupied Helm, stable across calls.
+    #[test]
+    fn the_helmsman_is_the_lowest_id_helm_whatever_the_hash_order() {
+        let ship = frigate();
+        let helms = helms(&ship);
+        assert!(
+            helms.len() >= 2,
+            "the frigate has a bridge helm and an emergency tiller"
+        );
+        let senior_player = EntityId::new(9);
+        let junior_player = EntityId::new(7);
+        // Occupy the HIGH id first and the low id second: insertion order
+        // must not decide, the id rule must.
+        assert!(ship.occupy_station(helms[1], junior_player));
+        assert!(ship.occupy_station(helms[0], senior_player));
+        assert_eq!(current_helm_occupant(&ship), Some(senior_player));
+        assert_eq!(
+            current_helm_occupant(&ship),
+            Some(senior_player),
+            "the answer must be stable across calls"
+        );
+
+        // The high helm alone is still a helmsman: the rule picks among the
+        // OCCUPIED seats, it does not insist on the first seat.
+        assert!(ship.vacate_station(helms[0]).is_some());
+        assert_eq!(current_helm_occupant(&ship), Some(junior_player));
+    }
+
+    /// The interest snapshot used to hardcode a healthy standing player and
+    /// never read `alive`, so a dead crew member replicated as a live one.
+    #[test]
+    fn a_dead_crew_member_is_replicated_dead_not_standing_at_full_health() {
+        let meta = |alive| PlayerMeta {
+            player_entity_id: EntityId::new(7),
+            ship_id: EntityId::new(SHIP_ID),
+            name: "tester".into(),
+            spawn_local: Vec3f::ZERO,
+            alive,
+        };
+        assert_eq!(
+            meta(true).replicated_vitals(),
+            (PlayerPosture::Standing, 100.0)
+        );
+        assert_eq!(meta(false).replicated_vitals(), (PlayerPosture::Dead, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod tracked_ship_tests {
+    //! `TrackedShip` is the replication snapshot: whatever it copies at
+    //! capture time is frozen for the life of the ship. Bulkhead flags are
+    //! runtime state (sealing, breaching damage), so the snapshot must read
+    //! them from the live `ShipState`, not from the spawn-time copy.
+
+    use super::*;
+    use rfs_damage::damage::DamageSystem;
+    use rfs_ship::loader::create_default_frigate;
+    use std::sync::Arc;
+
+    fn frigate() -> Ship {
+        Ship::new(
+            create_default_frigate().into(),
+            EntityId::new(SHIP_ID),
+            Arc::new(DamageSystem::new()),
+        )
+    }
+
+    fn replicated_bulkhead(
+        ship: &Ship,
+        tracked: &TrackedShip,
+        compartment: EntityId,
+        bulkhead: EntityId,
+    ) -> BulkheadEntity {
+        let state = ship.get_state();
+        let entity =
+            tracked.ship_entity(&state, WorldPosition::from_vec3(state.transform.position));
+        entity
+            .compartments
+            .iter()
+            .find(|c| c.entity_id == compartment)
+            .expect("the compartment is replicated")
+            .bulkheads
+            .iter()
+            .find(|b| b.entity_id == bulkhead)
+            .cloned()
+            .expect("the bulkhead is replicated")
+    }
+
+    #[test]
+    fn a_bulkhead_changed_after_capture_is_replicated_from_the_live_state() {
+        let ship = frigate();
+        // Capture FIRST: this is the spawn-time copy the old code served
+        // forever.
+        let tracked = TrackedShip::capture(&ship);
+        let (compartment, bulkhead, position) = ship
+            .get_state()
+            .compartment_states
+            .iter()
+            .find_map(|(cid, cs)| {
+                cs.bulkhead_states
+                    .first()
+                    .map(|b| (*cid, b.entity_id, b.local_position))
+            })
+            .expect("the default frigate has at least one bulkhead");
+
+        assert!(
+            ship.set_bulkhead_seal(bulkhead, true),
+            "the fixture could not seal the bulkhead"
+        );
+        assert!(
+            replicated_bulkhead(&ship, &tracked, compartment, bulkhead).is_sealed,
+            "a bulkhead sealed after capture still replicated open"
+        );
+
+        assert!(
+            ship.set_bulkhead_seal(bulkhead, false),
+            "the fixture could not open the bulkhead"
+        );
+        assert!(
+            !replicated_bulkhead(&ship, &tracked, compartment, bulkhead).is_sealed,
+            "a bulkhead opened after capture still replicated sealed"
+        );
+
+        // Breaching damage destroys it: the live record flips both flags and
+        // the snapshot must show that too.
+        let mut state = ship.get_state();
+        let compartment_meta = ship
+            .get_compartment(compartment)
+            .expect("the compartment exists");
+        compartment_meta.apply_damage(
+            state
+                .compartment_states
+                .get_mut(&compartment)
+                .expect("the compartment has live state"),
+            1.0e9,
+            position,
+        );
+        ship.apply_state(state);
+        let destroyed = replicated_bulkhead(&ship, &tracked, compartment, bulkhead);
+        assert!(
+            destroyed.is_destroyed,
+            "a bulkhead destroyed after capture still replicated intact"
+        );
+        assert!(
+            !destroyed.is_sealed,
+            "a destroyed bulkhead must not replicate as sealed"
+        );
+    }
+}
+
 /// Bug №609 (analysis 3.7.3/4.1, plan step 3): the ship count used to be
 /// `…unwrap_or(1)`, so the default match was one ship while the declared
 /// scenario is 15-40. These pin both halves of the decision: the default has to
@@ -839,14 +1216,21 @@ mod ship_count_args {
 
     /// The world is sized from the count, so a count the plan does not allow
     /// must not be able to generate a 3 000 km spawn line. This ties the two
-    /// decisions together instead of trusting the clamp to still hold later.
+    /// decisions together instead of trusting the clamp to still hold later:
+    /// the last hull spawns at `(count - 1) * SHIP_SPACING`, so THAT is what
+    /// the face has to cover — checking `count * SHIP_SPACING * 0.5` only
+    /// re-read the formula it was supposed to verify.
     #[test]
     fn the_world_is_big_enough_for_the_accepted_range() {
-        let radius = world_radius_for(MAX_SHIP_COUNT);
-        assert!(
-            radius >= MAX_SHIP_COUNT as f32 * SHIP_SPACING * 0.5,
-            "at the ceiling the spawn line runs past the map face: {radius} m"
-        );
+        for count in [DEFAULT_SHIP_COUNT, MAX_SHIP_COUNT] {
+            let radius = world_radius_for(count);
+            let last_spawn = (count - 1) as f32 * SHIP_SPACING;
+            assert!(
+                radius >= last_spawn,
+                "at {count} ships the last spawn at {last_spawn} m runs past \
+                 the map face: {radius} m"
+            );
+        }
     }
 }
 
@@ -945,6 +1329,106 @@ mod ship_classes_args {
 /// one line and keep the breakdown counts honest. The helper is pure, so the
 /// test does not need a world or network harness.
 #[cfg(test)]
+mod chat_cooldown_tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_may_chat_once_per_cooldown() {
+        assert!(chat_allowed(None, 0, CHAT_COOLDOWN_TICKS));
+        assert!(!chat_allowed(Some(100), 110, CHAT_COOLDOWN_TICKS));
+        assert!(chat_allowed(Some(100), 115, CHAT_COOLDOWN_TICKS));
+        assert!(chat_allowed(Some(100), 200, CHAT_COOLDOWN_TICKS));
+        // A clock that moved backwards must not grant a free line.
+        assert!(!chat_allowed(Some(100), 90, CHAT_COOLDOWN_TICKS));
+    }
+}
+
+#[cfg(test)]
+mod arg_value_tests {
+    use super::arg_value;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn a_flag_returns_the_word_after_it() {
+        let line = args(&["server", "--map", "foo.json", "--ships", "20"]);
+        assert_eq!(arg_value(&line, "--map"), Some("foo.json".into()));
+        assert_eq!(arg_value(&line, "--ships"), Some("20".into()));
+    }
+
+    #[test]
+    fn an_absent_flag_is_none_and_a_flag_at_the_end_is_not_a_value() {
+        let line = args(&["server", "--map"]);
+        assert_eq!(arg_value(&line, "--ships"), None, "absent is absent");
+        assert_eq!(
+            arg_value(&line, "--map"),
+            None,
+            "a flag with no value must not eat the next flag or invent one"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spawn_clearance_tests {
+    use super::*;
+    use rfs_sim::map::{MapObstacle, ObstacleKind, WorldMap};
+
+    fn world_with_rock_at_origin() -> WorldMap {
+        WorldMap {
+            name: "fixture".into(),
+            bounds: Bounds::new(
+                Vec3f::new(-1_000.0, -1_000.0, -1_000.0),
+                Vec3f::new(1_000.0, 1_000.0, 1_000.0),
+            ),
+            obstacles: vec![MapObstacle {
+                id: 7,
+                bounds: Bounds::new(
+                    Vec3f::new(-10.0, -10.0, -10.0),
+                    Vec3f::new(10.0, 10.0, 10.0),
+                ),
+                kind: ObstacleKind::default(),
+            }],
+        }
+    }
+
+    /// Bug №760: a spawn inside a rock is reported (with the rock's id), not
+    /// silently moved. Open water is the empty answer.
+    #[test]
+    fn a_spawn_inside_a_rock_names_it_and_open_water_is_clear() {
+        let world = world_with_rock_at_origin();
+        assert_eq!(spawn_is_blocked(&world, Vec3f::ZERO), Some(7));
+        assert_eq!(
+            spawn_is_blocked(&world, Vec3f::new(500.0, 0.0, 0.0)),
+            None,
+            "a point outside every obstacle is not blocked"
+        );
+        // The boundary belongs to the box (Bounds::contains is inclusive).
+        assert_eq!(
+            spawn_is_blocked(&world, Vec3f::new(10.0, 10.0, 10.0)),
+            Some(7)
+        );
+        assert_eq!(spawn_is_blocked(&world, Vec3f::new(10.5, 10.5, 10.5)), None);
+    }
+}
+
+#[cfg(test)]
+mod projectile_id_tests {
+    use super::new_projectile_id;
+
+    /// Every shell gets its own id: a repeated id would make two projectiles
+    /// the same entity for damage, interest and despawn.
+    #[test]
+    fn projectile_ids_never_repeat() {
+        let first = new_projectile_id();
+        let second = new_projectile_id();
+        assert_ne!(first, second);
+        assert!(second.0 > first.0, "the id sequence moves forward");
+    }
+}
+
+#[cfg(test)]
 mod spawn_placement_tests {
     use super::*;
 
@@ -982,6 +1466,190 @@ mod spawn_placement_tests {
         assert!(summary.contains("30(clamped, inside obstacle 9)"));
         assert!(!summary.contains("40("));
         assert_eq!(summarize_spawn_placement(&[]), None);
+    }
+}
+
+/// MATCH-02/MATCH-03: a second match in the same process starts from none of
+/// the first match's state.
+///
+/// This runs the real `reset_match` door over a real `NetServer`, a real
+/// `TickSystem` and the real interest manager — no doubles. Before the reset
+/// the first match has advanced its clock, fired a shell and bound a player;
+/// after it, every one of those rows has to be gone and the roster must be the
+/// one fresh spawn, not a second copy stacked on the old one.
+#[cfg(test)]
+mod match_reset_tests {
+    use super::*;
+    use rfs_core::packet::ProjectileType;
+    use rfs_core::time::Tick;
+    use rfs_net::{NetServer, ServerConfig};
+    use rfs_sim::tick::Projectile;
+    use rfs_sim::WorldPosition;
+
+    async fn server() -> NetServer {
+        NetServer::new(ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("a loopback address"),
+            ..ServerConfig::default()
+        })
+        .await
+        .expect("server bind")
+    }
+
+    fn test_world() -> WorldMap {
+        WorldMap::open_sea("match-reset-test", 1, 10_000.0)
+            .expect("the generated test world is valid")
+    }
+
+    fn carried_player(ship_id: EntityId) -> PlayerMeta {
+        PlayerMeta {
+            player_entity_id: EntityId::new(1_000_001),
+            ship_id,
+            name: "tester".into(),
+            spawn_local: Vec3f::ZERO,
+            alive: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_match_does_not_inherit_the_first_matchs_state() {
+        let net = server().await;
+        let interest = net.interest_manager();
+        let classes = load_ship_classes(None).expect("built-in classes");
+        let world = test_world();
+
+        let mut sim = TickSystem::new();
+        sim.set_world(world.clone()).expect("test world installs");
+        let mut ships = spawn_match_ships(&classes, &world, 2, &sim, &interest, &net)
+            .expect("the first match's roster");
+        let first_match = net.match_id();
+        let first_roster: Vec<EntityId> = ships.iter().map(|s| s.id).collect();
+        assert_eq!(first_roster.len(), 2);
+
+        // Advance the clock, fire a shell and bind a player: all three are
+        // match-scoped rows the next match must not see.
+        sim.tick();
+        sim.fire_projectile(Projectile {
+            entity_id: EntityId::new(9_000_001),
+            projectile_type: ProjectileType::Cannonball,
+            position: Vec3f::new(0.0, 5_000.0, 0.0),
+            prev_position: Vec3f::new(0.0, 5_000.0, 0.0),
+            position_exact: WorldPosition::ZERO,
+            prev_position_exact: WorldPosition::ZERO,
+            velocity: Vec3f::new(400.0, 0.0, 0.0),
+            spawn_tick: Tick(0),
+            lifetime: 0.0,
+            max_lifetime: 12.0,
+            distance_traveled: 0.0,
+            owner: first_roster[0],
+            weapon: EntityId::new(2001),
+            damage: 100.0,
+            penetration: 50.0,
+            explosion_radius: 0.0,
+            ricochet_count: 0,
+        })
+        .expect("a finite shell is accepted");
+        interest.add_projectile(rfs_core::entity::ProjectileEntity {
+            entity_id: EntityId::new(9_000_001),
+            projectile_type: ProjectileType::Cannonball,
+            position: Vec3f::new(0.0, 5_000.0, 0.0),
+            position_exact: WorldPosition::from_vec3(Vec3f::new(0.0, 5_000.0, 0.0)),
+            velocity: Vec3f::new(400.0, 0.0, 0.0),
+            spawn_tick: 0,
+            lifetime: 0.0,
+            max_lifetime: 12.0,
+            owner: first_roster[0],
+            weapon: EntityId::new(2001),
+            damage: 100.0,
+            penetration: 50.0,
+            explosion_radius: 0.0,
+            has_exploded: false,
+        });
+        let mut players = HashMap::new();
+        players.insert(1, carried_player(first_roster[0]));
+
+        assert!(sim.tick_now().0 > 0, "the first match advanced its clock");
+        assert!(!sim.get_active_projectiles().is_empty());
+        assert_eq!(interest.stats().projectiles, 1);
+        assert!(!players.is_empty());
+
+        reset_match(
+            &mut sim,
+            &net,
+            &interest,
+            &classes,
+            &world,
+            2,
+            &mut ships,
+            &mut players,
+        )
+        .expect("the next match is built");
+
+        assert_ne!(
+            net.match_id(),
+            first_match,
+            "a new match gets a new match id"
+        );
+        assert_eq!(
+            sim.tick_now(),
+            Tick(0),
+            "the new match's clock starts at zero"
+        );
+        assert!(
+            sim.get_active_projectiles().is_empty(),
+            "the old match's shells are gone"
+        );
+        assert_eq!(
+            interest.stats().projectiles,
+            0,
+            "the old match's shells left the interest grid too"
+        );
+        assert!(players.is_empty(), "the old crew bindings are gone");
+        assert_eq!(
+            ships.iter().map(|s| s.id).collect::<Vec<_>>(),
+            first_roster,
+            "the next match has its own fresh roster from the same spawn door"
+        );
+        assert_eq!(
+            interest.stats().ships,
+            2,
+            "the old roster was not stacked on top of the new one"
+        );
+        assert!(
+            sim.get_ship(first_roster[0]).is_some(),
+            "the next match's hulls are live in the simulation"
+        );
+
+        // Two more matches: the transition has to be repeatable, not a
+        // one-off that leaves something behind on the second reset.
+        let mut previous = net.match_id();
+        for _ in 0..2 {
+            sim.tick();
+            players.insert(1, carried_player(first_roster[0]));
+            reset_match(
+                &mut sim,
+                &net,
+                &interest,
+                &classes,
+                &world,
+                2,
+                &mut ships,
+                &mut players,
+            )
+            .expect("the next match is built");
+            assert_ne!(net.match_id(), previous, "every match gets a new id");
+            assert_eq!(sim.tick_now(), Tick(0), "every match starts at tick zero");
+            assert!(players.is_empty(), "no crew binding survives a reset");
+            assert!(
+                sim.get_active_projectiles().is_empty(),
+                "no shell survives a reset"
+            );
+            assert_eq!(
+                ships.iter().map(|s| s.id).collect::<Vec<_>>(),
+                first_roster,
+                "every match rebuilds the same fresh roster"
+            );
+            previous = net.match_id();
+        }
     }
 }
 
@@ -1112,5 +1780,74 @@ mod respawn_tests {
             EntityId::new(999),
             "a refused respawn must not invent a binding either"
         );
+    }
+
+    /// The owner's target: up to 30 people on one hull. Nothing in the server
+    /// caps players per ship, and interest must track every one of them.
+    #[tokio::test]
+    async fn thirty_players_fit_on_one_hull() {
+        let net = server().await;
+        let sim = TickSystem::new();
+        let hull = EntityId::new(SHIP_ID);
+        sim.add_ship(hittable_hull(hull));
+        let ship = sim.get_ship(hull).expect("the hull is live");
+
+        for connection in 1..=30u32 {
+            let meta = spawn_player(&net, &ship, connection, &format!("crew-{connection}"));
+            assert_eq!(meta.ship_id, hull);
+        }
+
+        let interest = net.interest_manager();
+        assert_eq!(
+            interest.stats().players,
+            30,
+            "every crew member must be tracked in the player grid"
+        );
+        for connection in 1..=30u32 {
+            assert!(
+                interest.has_player(connection),
+                "connection {connection} lost its interest row"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    //! PLAYER-01: the connect packet's name is untrusted input that used to be
+    //! thrown away in favour of the hardcoded "player". It now reaches the
+    //! snapshot, so it is bounded and cleaned first.
+
+    use super::display_name;
+
+    #[test]
+    fn an_ordinary_name_is_kept() {
+        assert_eq!(display_name("Vasya"), "Vasya");
+        assert_eq!(display_name("  Vasya  "), "Vasya");
+    }
+
+    #[test]
+    fn an_empty_name_falls_back_instead_of_producing_a_nameless_player() {
+        assert_eq!(display_name(""), "player");
+        assert_eq!(display_name("   "), "player");
+    }
+
+    #[test]
+    fn control_characters_cannot_forge_a_log_line() {
+        assert_eq!(display_name("а\nб\tв"), "абв");
+        assert_eq!(display_name("\u{0}player\u{7f}"), "player");
+    }
+
+    #[test]
+    fn an_over_long_name_is_capped_on_a_rune_boundary() {
+        let long = "я".repeat(100);
+        let out = display_name(&long);
+        assert_eq!(out.chars().count(), 24);
+        assert!(long.starts_with(&out), "the cap must not corrupt the runes");
+    }
+
+    #[test]
+    fn a_name_that_is_only_control_characters_becomes_the_fallback() {
+        assert_eq!(display_name("\n\t\r"), "player");
     }
 }

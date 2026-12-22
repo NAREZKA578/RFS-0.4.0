@@ -86,6 +86,7 @@ impl WeatherConfig {
 /// (loopback-only, one token file, capped) is the owner's accepted decision
 /// and is not a knob.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ControlConfig {
     /// `false` — nothing is bound, the door does not exist for this run.
     pub enabled: bool,
@@ -160,6 +161,17 @@ fn default_hello_timeout_s() -> u64 {
 fn default_max_watchers() -> usize {
     8
 }
+
+/// Ceiling for the control door's second-based clocks (`hello_timeout_s`,
+/// `bad_token_cooldown_s`).
+///
+/// Both feed arithmetic that an unbounded `u64` overflows: the hello timeout is
+/// multiplied by 1000 into milliseconds (a debug-build panic, a wrapped value
+/// in release), and the auth cooldown is added to an `Instant` (always a
+/// panic). A day is already far past any real hello deadline or auth pause and
+/// matches the server's other long-delay cap (`stop`'s), so it is the ceiling
+/// rather than a value chosen by the arithmetic alone.
+pub const MAX_CONTROL_TIMEOUT_S: u64 = 86_400;
 
 /// The VoteKick feature: master switch, counting rule and window rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -307,8 +319,24 @@ impl MatchConfig {
             if c.bad_token_cooldown_s == 0 {
                 anyhow::bail!("control.bad_token_cooldown_s must be at least 1");
             }
+            // Both clocks are turned into other time units downstream; an
+            // unbounded u64 overflows the millisecond conversion and the
+            // `Instant + Duration` sum. The refusal names the ceiling, like
+            // every other cap in this section.
+            if c.bad_token_cooldown_s > MAX_CONTROL_TIMEOUT_S {
+                anyhow::bail!(
+                    "control.bad_token_cooldown_s {} exceeds the ceiling of {MAX_CONTROL_TIMEOUT_S} seconds",
+                    c.bad_token_cooldown_s
+                );
+            }
             if c.hello_timeout_s == 0 {
                 anyhow::bail!("control.hello_timeout_s must be at least 1");
+            }
+            if c.hello_timeout_s > MAX_CONTROL_TIMEOUT_S {
+                anyhow::bail!(
+                    "control.hello_timeout_s {} exceeds the ceiling of {MAX_CONTROL_TIMEOUT_S} seconds",
+                    c.hello_timeout_s
+                );
             }
             if c.max_watchers == 0 {
                 anyhow::bail!("control.max_watchers must be at least 1");
@@ -514,6 +542,25 @@ mod config_tests {
         assert_eq!(config.control, ControlConfig::default());
     }
 
+    /// The same forward-compat rule one level deeper: a file that mentions
+    /// SOME control fields must load for the rest, exactly like a missing
+    /// whole section does. Before the container `#[serde(default)]` a partial
+    /// object failed on the first absent field.
+    #[test]
+    fn a_partial_control_section_fills_the_missing_fields_from_defaults() {
+        let dir = temp_dir("partial-control");
+        let path = dir.join("server_config.json");
+        let text = r#"{"allow_unsigned": true, "control": {"port": 9999}}"#;
+        std::fs::write(&path, text).expect("fixture file is writable");
+        let config = MatchConfig::load(&path).expect("a partial control section loads");
+        assert_eq!(config.control.port, 9999);
+        assert_eq!(config.control.enabled, ControlConfig::default().enabled);
+        assert_eq!(
+            config.control.max_connections,
+            ControlConfig::default().max_connections
+        );
+    }
+
     /// Every knob's nonsense value is refused with the field named — the
     /// module's own rule, applied to the new section one field at a time.
     #[test]
@@ -584,6 +631,14 @@ mod config_tests {
                     ..ControlConfig::default()
                 },
             ),
+            // Bug №995: the ban list's path is validated like the other two.
+            (
+                "control.ban_file",
+                ControlConfig {
+                    ban_file: Some("   ".into()),
+                    ..ControlConfig::default()
+                },
+            ),
         ];
         for (field, control) in cases {
             let config = MatchConfig {
@@ -599,6 +654,144 @@ mod config_tests {
                 "the refusal must name {field}: {err:#}"
             );
         }
+    }
+
+    /// The caps added after the first control tests are refused the same
+    /// way: a zero deadline parks the door forever, zero watchers makes
+    /// `watch` dead, and an over-large line cap is a memory claim the plan
+    /// does not make.
+    #[test]
+    fn the_hello_timeout_and_watcher_caps_are_validated_with_the_field_named() {
+        let cases: Vec<(&str, ControlConfig)> = vec![
+            (
+                "control.hello_timeout_s",
+                ControlConfig {
+                    hello_timeout_s: 0,
+                    ..ControlConfig::default()
+                },
+            ),
+            (
+                "control.max_watchers",
+                ControlConfig {
+                    max_watchers: 0,
+                    ..ControlConfig::default()
+                },
+            ),
+            (
+                "control.max_watchers",
+                ControlConfig {
+                    max_watchers: 65,
+                    ..ControlConfig::default()
+                },
+            ),
+            (
+                "control.max_line_bytes",
+                ControlConfig {
+                    max_line_bytes: 4 * 1024 * 1024 + 1,
+                    ..ControlConfig::default()
+                },
+            ),
+        ];
+        for (field, control) in cases {
+            let config = MatchConfig {
+                allow_unsigned: true,
+                control,
+                ..MatchConfig::default()
+            };
+            let err = config
+                .validate()
+                .expect_err(&format!("{field} must refuse"));
+            assert!(
+                format!("{err:#}").contains(field),
+                "the refusal must name {field}: {err:#}"
+            );
+        }
+    }
+
+    /// The ceilings added after the first control tests: an unbounded clock
+    /// overflows the millisecond conversion (`hello_timeout_s * 1000`) and the
+    /// `Instant + Duration` sum (`bad_token_cooldown_s`). The refusal names the
+    /// field and the ceiling; one past it must not load.
+    #[test]
+    fn an_unbounded_control_clock_is_refused_at_the_ceiling() {
+        for (field, control) in [
+            (
+                "control.hello_timeout_s",
+                ControlConfig {
+                    hello_timeout_s: MAX_CONTROL_TIMEOUT_S + 1,
+                    ..ControlConfig::default()
+                },
+            ),
+            (
+                "control.bad_token_cooldown_s",
+                ControlConfig {
+                    bad_token_cooldown_s: MAX_CONTROL_TIMEOUT_S + 1,
+                    ..ControlConfig::default()
+                },
+            ),
+        ] {
+            let config = MatchConfig {
+                allow_unsigned: true,
+                control,
+                ..MatchConfig::default()
+            };
+            let err = config
+                .validate()
+                .expect_err(&format!("{field} must refuse past its ceiling"));
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(field),
+                "the refusal must name {field}: {text}"
+            );
+            assert!(
+                text.contains(&MAX_CONTROL_TIMEOUT_S.to_string()),
+                "the refusal must name the ceiling: {text}"
+            );
+        }
+
+        // Exactly at the ceiling is legal: the cap is a bound, not a fence
+        // one short of it.
+        let at_ceiling = MatchConfig {
+            allow_unsigned: true,
+            control: ControlConfig {
+                hello_timeout_s: MAX_CONTROL_TIMEOUT_S,
+                bad_token_cooldown_s: MAX_CONTROL_TIMEOUT_S,
+                ..ControlConfig::default()
+            },
+            ..MatchConfig::default()
+        };
+        at_ceiling
+            .validate()
+            .expect("the ceiling itself must stay usable");
+    }
+
+    /// The nested section follows the same forward-compat rule as the file:
+    /// a knob a newer build wrote must not make an older one refuse the whole
+    /// config.
+    #[test]
+    fn an_unknown_control_field_keeps_the_section_loadable() {
+        let dir = temp_dir("forward-control");
+        let path = dir.join("server_config.json");
+        let text = r#"{"allow_unsigned": true, "control": {"port": 9999, "future_knob": true}}"#;
+        std::fs::write(&path, text).expect("fixture file is writable");
+        let config = MatchConfig::load(&path).expect("an unknown control field is not fatal");
+        assert_eq!(config.control.port, 9999);
+        assert_eq!(config.control.max_connections, 4);
+    }
+
+    /// The defaults of the caps added later are the plan's proposals, not
+    /// whatever serde fills in: a removed `#[serde(default = …)]` would
+    /// silently become 0 and the validator would refuse every old file.
+    #[test]
+    fn the_later_caps_default_to_the_plans_proposals() {
+        let control = ControlConfig::default();
+        assert_eq!(control.hello_timeout_s, 5);
+        assert_eq!(control.max_watchers, 8);
+        // The same values an old file (no such fields) loads.
+        let parsed: ControlConfig =
+            serde_json::from_str(r#"{"port": 7778}"#).expect("a partial section parses");
+        assert_eq!(parsed.hello_timeout_s, 5);
+        assert_eq!(parsed.max_watchers, 8);
     }
 
     /// Disabled is simply off: every knob may be nonsense, nothing is

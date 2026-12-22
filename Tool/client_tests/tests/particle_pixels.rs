@@ -73,7 +73,18 @@ fn open_device() -> Arc<rhi::Device> {
             .create_device(
                 &devices[0],
                 &DeviceDesc {
-                    features: Features::default(),
+                    // The particle shader reads its system's storage buffer in
+                    // the VERTEX stage (one quad per particle, picked by the
+                    // instance index). Vulkan gates vertex-stage storage reads
+                    // behind `vertexPipelineStoresAndAtomics`, which the
+                    // backend maps from `storage_buffer`. The same feature is
+                    // requested by particle_composite_pixels.rs for the same
+                    // shader: without it the draw is undefined (the driver
+                    // survives it as the only draw, then loses the device).
+                    features: Features {
+                        storage_buffer: true,
+                        ..Features::default()
+                    },
                     ..Default::default()
                 },
             )

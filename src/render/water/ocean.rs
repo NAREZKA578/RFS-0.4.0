@@ -183,31 +183,35 @@ impl Ocean {
     }
 
     /// World-space surface height at `(x, z)`, including [`Self::level`].
+    ///
+    /// Sampled at the world position itself, with no inversion of the Gerstner
+    /// horizontal displacement. The server's authoritative
+    /// `rfs_core::ocean::sample` is a pure height field: it never moves the
+    /// query sideways. Inverting here made the client answer for the water
+    /// that *used to be* at `(x, z)`, which differs by metres from what the
+    /// server integrates the hull against. The drawn mesh still shows the
+    /// displaced Gerstner surface; buoyancy and every other query now agree
+    /// with the authority.
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
-        let source = self.source_position(x, z);
-        self.level + self.waves.get_height(source)
+        self.level + self.waves.get_height(Vec3::new(x, 0.0, z))
     }
 
     /// World-space surface normal at `(x, z)`, pointing up.
-    pub fn normal_at(&self, x: f32, z: f32) -> Vec3 {
-        self.waves.get_normal(self.source_position(x, z))
-    }
-
-    /// Invert the Gerstner displacement: find the undisplaced grid point whose
-    /// displaced position is `(x, z)`.
     ///
-    /// The surface is `P = source + D(source)`, so the fixed-point iteration
-    /// `source = P - D(source)` converges quickly — the Jacobian of `D` is
-    /// capped below one by the wave system. Buoyancy queries a world position,
-    /// but the wave phase is defined in source space; without this inversion
-    /// the ship would float on the water that used to be there.
-    fn source_position(&self, x: f32, z: f32) -> Vec3 {
-        let mut source = Vec3::new(x, 0.0, z);
-        for _ in 0..3 {
-            let offset = self.waves.get_horizontal_displacement(source);
-            source = Vec3::new(x - offset.x, 0.0, z - offset.y);
+    /// Finite difference of [`Self::height_at`], so the normal describes the
+    /// same height field the server uses rather than the displaced visual
+    /// surface's tangent frame.
+    pub fn normal_at(&self, x: f32, z: f32) -> Vec3 {
+        let epsilon = 0.1;
+        let height = self.height_at(x, z);
+        let dx = (self.height_at(x + epsilon, z) - height) / epsilon;
+        let dz = (self.height_at(x, z + epsilon) - height) / epsilon;
+        let normal = Vec3::new(-dx, 1.0, -dz);
+        if normal.length_squared() < 1e-12 || !normal.is_finite() {
+            Vec3::Y
+        } else {
+            normal.normalize()
         }
-        source
     }
 
     /// Vertices and triangle indices for the current sea.
@@ -258,16 +262,58 @@ impl Ocean {
             "the ocean vertex buffer must match the grid"
         );
 
+        // Bug #807: the rows of the grid are independent, and the per-vertex
+        // work is four waves' trigonometry. Spreading the rows over the
+        // machine's cores is the part of the per-frame rebuild that can be
+        // removed without changing the picture or the vertex format: the
+        // result is byte-identical to the sequential fill (there is a test
+        // for exactly that), so the sea cannot move because of a scheduler.
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(stride);
+        if workers <= 1 {
+            return self.fill_vertex_rows(vertices, 0);
+        }
+        let rows_per_worker = stride.div_ceil(workers);
+        let bounds: Vec<Aabb> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (chunk_index, chunk) in vertices.chunks_mut(rows_per_worker * stride).enumerate() {
+                let first_row = chunk_index * rows_per_worker;
+                handles.push(scope.spawn(move || self.fill_vertex_rows(chunk, first_row)));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("an ocean row worker panicked"))
+                .collect()
+        });
+
+        // min/max are associative and commutative, so merging the workers'
+        // boxes in any order gives the same box the sequential fill returns.
+        bounds.into_iter().fold(
+            Aabb::new(Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+            |merged, box_| Aabb::new(merged.min.min(box_.min), merged.max.max(box_.max)),
+        )
+    }
+
+    /// Fill the rows starting at `first_row` and return their bounding box.
+    ///
+    /// The row offset is explicit because a worker owns a slice of the grid,
+    /// not the whole one: the world-space Z of a row comes from its absolute
+    /// row number, and a slice that counted from zero would draw every worker's
+    /// chunk on top of the first one.
+    fn fill_vertex_rows(&self, vertices: &mut [Vertex], first_row: usize) -> Aabb {
+        let stride = self.segments as usize + 1;
         let half = self.size * 0.5;
         let step = self.size / self.segments as f32;
         let crest_extent = self.waves.max_height().max(1e-4);
-        let mut min = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
-        let mut max = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
 
-        let mut index = 0usize;
-        for row in 0..=self.segments as usize {
+        for (local_row, row_vertices) in vertices.chunks_mut(stride).enumerate() {
+            let row = first_row + local_row;
             let z = self.center.y - half + row as f32 * step;
-            for col in 0..=self.segments as usize {
+            for (col, vertex) in row_vertices.iter_mut().enumerate() {
                 let x = self.center.x - half + col as f32 * step;
                 let point = Vec3::new(x, 0.0, z);
                 let (wave, normal, offset) = self.waves.sample(point);
@@ -278,7 +324,7 @@ impl Ocean {
                 min = min.min(position);
                 max = max.max(position);
 
-                vertices[index] = Vertex::new(position)
+                *vertex = Vertex::new(position)
                     .with_normal(normal)
                     // The water shader evaluates the wave field at the
                     // *source* position. The displaced vertex no longer
@@ -290,7 +336,6 @@ impl Ocean {
                     // uses it to place foam and the shallow-water tint without
                     // needing to know the wave envelope.
                     .with_color(Vec4::new(color.x, color.y, color.z, crest));
-                index += 1;
             }
         }
 
@@ -438,6 +483,60 @@ impl OceanMesh {
 mod tests {
     use super::*;
 
+    /// Bug #807: the row-parallel rebuild must not change a single vertex.
+    ///
+    /// The whole point of parallelising the fill is that it removes CPU time
+    /// and nothing else. Comparing every vertex of the parallel path against
+    /// the sequential one (and the merged bounds against the sequential box)
+    /// is what makes that a fact instead of an intention: a worker whose row
+    /// offset counted from zero, or a race on the shared wave field, shows up
+    /// here as a byte that moved.
+    #[test]
+    fn the_parallel_grid_is_identical_to_the_sequential_one() {
+        let mut ocean = Ocean::from_spec(&OceanSpec::default(), 64.0, 16, -0.5);
+        ocean.set_time(3.25);
+        let stride = ocean.segments as usize + 1;
+
+        let mut parallel = vec![Vertex::default(); stride * stride];
+        let parallel_bounds = ocean.fill_vertices(&mut parallel);
+
+        let mut sequential = vec![Vertex::default(); stride * stride];
+        let sequential_bounds = ocean.fill_vertex_rows(&mut sequential, 0);
+
+        assert_eq!(
+            parallel.len(),
+            sequential.len(),
+            "both paths fill the same grid"
+        );
+        for (index, (left, right)) in parallel.iter().zip(sequential.iter()).enumerate() {
+            assert_eq!(
+                left.position.to_array(),
+                right.position.to_array(),
+                "vertex {index} position differs between the two fills"
+            );
+            assert_eq!(
+                left.normal.to_array(),
+                right.normal.to_array(),
+                "vertex {index} normal differs between the two fills"
+            );
+            assert_eq!(
+                left.color.to_array(),
+                right.color.to_array(),
+                "vertex {index} colour differs between the two fills"
+            );
+        }
+        assert_eq!(
+            parallel_bounds.min.to_array(),
+            sequential_bounds.min.to_array(),
+            "the merged bounding box's minimum must match"
+        );
+        assert_eq!(
+            parallel_bounds.max.to_array(),
+            sequential_bounds.max.to_array(),
+            "the merged bounding box's maximum must match"
+        );
+    }
+
     #[test]
     fn the_grid_has_the_documented_counts() {
         let ocean = Ocean::new(100.0, 4, -1.0);
@@ -503,6 +602,43 @@ mod tests {
         assert!((ocean.waves().time() - expected).abs() < 1e-6);
         let calm = Ocean::from_spec(&OceanSpec::calm(), 40.0, 4, -0.9);
         assert_eq!(calm.height_at(3.0, 7.0), -0.9);
+    }
+
+    /// The queried height must be the server's height field, not an inversion
+    /// of the visual Gerstner displacement: the server integrates the hull
+    /// against `sample(x, z)` without moving the query sideways.
+    #[test]
+    fn the_queried_height_is_the_authoritative_height_field() {
+        let mut spec = OceanSpec::default();
+        spec.time_phase = 0.4;
+        let mut ocean = Ocean::from_spec(&spec, 40.0, 4, -0.9);
+        ocean.set_time(3.0);
+        let (x, z) = (11.0f32, -6.0f32);
+
+        let server = -0.9 + rfs_core::ocean::surface_height(&spec, 3.0, x as f64, z as f64) as f32;
+        assert!(
+            (ocean.height_at(x, z) - server).abs() < 1e-3,
+            "client {} != authoritative {server}",
+            ocean.height_at(x, z)
+        );
+
+        // The point really is displaced, so the old fixed-point inversion
+        // would have sampled a different place and this test would catch it.
+        let displacement = ocean
+            .waves()
+            .get_horizontal_displacement(Vec3::new(x, 0.0, z));
+        assert!(
+            displacement.length() > 1e-2,
+            "the test point has no displacement to discriminate: {displacement:?}"
+        );
+        let displaced_source = Vec3::new(x - displacement.x, 0.0, z - displacement.y);
+        assert!(
+            (ocean.waves().get_height(displaced_source)
+                - ocean.waves().get_height(Vec3::new(x, 0.0, z)))
+            .abs()
+                > 1e-3,
+            "the inverted sample would have been the same height"
+        );
     }
 
     /// Stage III / 6.4: a storm reaches the drawn sea through the one wave

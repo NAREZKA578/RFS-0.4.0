@@ -6,6 +6,7 @@ pub mod spatial;
 pub mod time;
 pub mod weather;
 pub mod world;
+pub mod world_position;
 
 pub use entity::*;
 pub use math::*;
@@ -15,3 +16,4 @@ pub use spatial::*;
 pub use time::*;
 pub use weather::*;
 pub use world::*;
+pub use world_position::*;

@@ -18,9 +18,15 @@
 //! is neutral here.
 
 use crate::ash::vk;
+#[cfg(feature = "d3d11")]
+use crate::backend::d3d11::present as d3d11_present;
+#[cfg(feature = "d3d12")]
+use crate::backend::d3d12::present as d3d12_present;
+#[cfg(feature = "vulkan")]
 use crate::backend::vulkan::present as vulkan_present;
 use crate::error::{RhiError, RhiResult};
 use crate::types::{Extent2D, Format};
+#[cfg(feature = "vulkan")]
 use ash::vk::Handle;
 
 /// Which present mode the swapchain should use.
@@ -104,28 +110,68 @@ pub struct WindowSurface {
 }
 
 enum WindowSurfaceSource {
+    #[cfg(feature = "vulkan")]
     Vulkan(vulkan_present::WindowSurface),
+    #[cfg(feature = "d3d12")]
+    D3D12(d3d12_present::WindowSurface),
+    #[cfg(feature = "d3d11")]
+    D3D11(d3d11_present::WindowSurface),
     // Bug №788: the exhaustiveness arm for backends without a presentation
-    // path — `as_vulkan` matches it, nothing constructs it while only Vulkan
-    // presents. Kept per the dead-is-not-removed policy.
+    // path. Kept per the dead-is-not-removed policy.
     #[allow(dead_code)]
     NotSupported,
 }
 
 impl WindowSurface {
     /// Wrap a surface the Vulkan backend produced.
+    #[cfg(feature = "vulkan")]
     pub(crate) fn vulkan(inner: vulkan_present::WindowSurface) -> Self {
         Self {
             source: WindowSurfaceSource::Vulkan(inner),
         }
     }
 
+    /// Wrap a surface the D3D12 backend produced.
+    #[cfg(feature = "d3d12")]
+    pub(crate) fn d3d12(inner: d3d12_present::WindowSurface) -> Self {
+        Self {
+            source: WindowSurfaceSource::D3D12(inner),
+        }
+    }
+
+    /// Wrap a surface the D3D11 backend produced.
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn d3d11(inner: d3d11_present::WindowSurface) -> Self {
+        Self {
+            source: WindowSurfaceSource::D3D11(inner),
+        }
+    }
+
+    /// The D3D11 surface inside, when this surface belongs to that backend.
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn as_d3d11(&self) -> Option<&d3d11_present::WindowSurface> {
+        match &self.source {
+            WindowSurfaceSource::D3D11(surface) => Some(surface),
+            _ => None,
+        }
+    }
+
     /// The Vulkan surface inside, when this surface belongs to the Vulkan
     /// backend.
+    #[cfg(feature = "vulkan")]
     pub(crate) fn as_vulkan(&self) -> Option<&vulkan_present::WindowSurface> {
         match &self.source {
             WindowSurfaceSource::Vulkan(surface) => Some(surface),
-            WindowSurfaceSource::NotSupported => None,
+            _ => None,
+        }
+    }
+
+    /// The D3D12 surface inside, when this surface belongs to that backend.
+    #[cfg(feature = "d3d12")]
+    pub(crate) fn as_d3d12(&self) -> Option<&d3d12_present::WindowSurface> {
+        match &self.source {
+            WindowSurfaceSource::D3D12(surface) => Some(surface),
+            _ => None,
         }
     }
 }
@@ -146,27 +192,73 @@ pub struct Swapchain {
 // dispatches statically, with no `Box<dyn>` indirection at presentation rate.
 #[allow(clippy::large_enum_variant)]
 enum SwapchainSource {
+    #[cfg(feature = "vulkan")]
     Vulkan(vulkan_present::Swapchain),
-    // Bug №788: the exhaustiveness arm — matched by the neutral dispatch,
-    // constructed by nothing while only Vulkan presents. Kept per the
-    // dead-is-not-removed policy.
+    #[cfg(feature = "d3d12")]
+    D3D12(d3d12_present::Swapchain),
+    #[cfg(feature = "d3d11")]
+    D3D11(d3d11_present::Swapchain),
+    // Bug №788: the exhaustiveness arm — matched by the neutral dispatch.
+    // Kept per the dead-is-not-removed policy.
     #[allow(dead_code)]
     NotSupported,
 }
 
 impl Swapchain {
     /// Wrap a chain the Vulkan backend produced.
+    #[cfg(feature = "vulkan")]
     pub(crate) fn vulkan(inner: vulkan_present::Swapchain) -> Self {
         Self {
             source: SwapchainSource::Vulkan(inner),
         }
     }
 
+    /// Wrap a chain the D3D12 backend produced.
+    #[cfg(feature = "d3d12")]
+    pub(crate) fn d3d12(inner: d3d12_present::Swapchain) -> Self {
+        Self {
+            source: SwapchainSource::D3D12(inner),
+        }
+    }
+
+    /// Wrap a chain the D3D11 backend produced.
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn d3d11(inner: d3d11_present::Swapchain) -> Self {
+        Self {
+            source: SwapchainSource::D3D11(inner),
+        }
+    }
+
     /// The Vulkan chain inside, when this chain belongs to the Vulkan backend.
+    #[cfg(feature = "vulkan")]
     pub(crate) fn as_vulkan_mut(&mut self) -> Option<&mut vulkan_present::Swapchain> {
         match &mut self.source {
             SwapchainSource::Vulkan(chain) => Some(chain),
-            SwapchainSource::NotSupported => None,
+            _ => None,
+        }
+    }
+
+    /// The D3D12 chain inside, when this chain belongs to that backend.
+    ///
+    /// D8: `create_swapchain` receives the chain being replaced and has to
+    /// release/reuse it before building the replacement; DXGI refuses a
+    /// second chain for the same HWND while the first is alive. The Vulkan
+    /// path already had this accessor for its `oldSwapchain` handover.
+    #[cfg(feature = "d3d12")]
+    pub(crate) fn as_d3d12_mut(&mut self) -> Option<&mut d3d12_present::Swapchain> {
+        match &mut self.source {
+            SwapchainSource::D3D12(chain) => Some(chain),
+            _ => None,
+        }
+    }
+
+    /// The D3D11 chain inside, when this chain belongs to that backend.
+    /// See [`Swapchain::as_d3d12_mut`] for why the replacement path needs it.
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn as_d3d11_mut(&mut self) -> Option<&mut d3d11_present::Swapchain> {
+        match &mut self.source {
+            SwapchainSource::D3D11(chain) => Some(chain),
+            _ => None,
         }
     }
 
@@ -184,12 +276,41 @@ impl Swapchain {
         timeout: u64,
         image_acquired: vk::Semaphore,
     ) -> RhiResult<AcquiredImage> {
+        #[cfg(not(feature = "vulkan"))]
+        let _ = image_acquired;
+        #[cfg(not(any(feature = "vulkan", feature = "d3d12", feature = "d3d11")))]
+        let _ = timeout;
         match &mut self.source {
+            #[cfg(feature = "vulkan")]
             SwapchainSource::Vulkan(chain) => {
                 let acquired = chain.acquire(timeout, image_acquired)?;
                 Ok(AcquiredImage {
                     image_index: acquired.image_index,
                     image_view: acquired.image_view.as_raw(),
+                })
+            }
+            #[cfg(feature = "d3d12")]
+            SwapchainSource::D3D12(chain) => {
+                // DXGI has no acquire: the index is the chain's own, and the
+                // semaphore is meaningless here.
+                let image_index = chain.acquire(timeout)?;
+                let image_view = chain
+                    .image_view(image_index)
+                    .ok_or(RhiError::SwapchainOutOfDate)?;
+                Ok(AcquiredImage {
+                    image_index,
+                    image_view,
+                })
+            }
+            #[cfg(feature = "d3d11")]
+            SwapchainSource::D3D11(chain) => {
+                let image_index = chain.acquire(timeout)?;
+                let image_view = chain
+                    .image_view(image_index)
+                    .ok_or(RhiError::SwapchainOutOfDate)?;
+                Ok(AcquiredImage {
+                    image_index,
+                    image_view,
                 })
             }
             SwapchainSource::NotSupported => Err(RhiError::NotSupported(
@@ -203,8 +324,15 @@ impl Swapchain {
     /// `render_finished` is the semaphore the submit signalled; a null one
     /// presents without waiting, which is the offscreen form.
     pub fn present(&self, image_index: u32, render_finished: vk::Semaphore) -> RhiResult<()> {
+        #[cfg(not(feature = "vulkan"))]
+        let _ = (image_index, render_finished);
         match &self.source {
+            #[cfg(feature = "vulkan")]
             SwapchainSource::Vulkan(chain) => chain.present(image_index, render_finished),
+            #[cfg(feature = "d3d12")]
+            SwapchainSource::D3D12(chain) => chain.present(image_index),
+            #[cfg(feature = "d3d11")]
+            SwapchainSource::D3D11(chain) => chain.present(image_index),
             SwapchainSource::NotSupported => {
                 Err(RhiError::NotSupported("this backend cannot present".into()))
             }
@@ -218,7 +346,12 @@ impl Swapchain {
     /// cannot express, which is reported instead of being approximated.
     pub fn rhi_format(&self) -> Option<Format> {
         match &self.source {
+            #[cfg(feature = "vulkan")]
             SwapchainSource::Vulkan(chain) => chain.rhi_format(),
+            #[cfg(feature = "d3d12")]
+            SwapchainSource::D3D12(chain) => Some(chain.format),
+            #[cfg(feature = "d3d11")]
+            SwapchainSource::D3D11(chain) => Some(chain.format),
             SwapchainSource::NotSupported => None,
         }
     }
@@ -229,9 +362,14 @@ impl Swapchain {
     /// the resized extent from creation on.
     pub fn extent(&self) -> Extent2D {
         match &self.source {
+            #[cfg(feature = "vulkan")]
             SwapchainSource::Vulkan(chain) => {
                 Extent2D::new(chain.extent.width, chain.extent.height)
             }
+            #[cfg(feature = "d3d12")]
+            SwapchainSource::D3D12(chain) => chain.extent,
+            #[cfg(feature = "d3d11")]
+            SwapchainSource::D3D11(chain) => chain.extent,
             SwapchainSource::NotSupported => Extent2D::default(),
         }
     }
@@ -243,9 +381,14 @@ impl Swapchain {
     /// gaining a second owner.
     pub fn images(&self) -> Vec<u64> {
         match &self.source {
+            #[cfg(feature = "vulkan")]
             SwapchainSource::Vulkan(chain) => {
                 chain.images.iter().map(|image| image.as_raw()).collect()
             }
+            #[cfg(feature = "d3d12")]
+            SwapchainSource::D3D12(chain) => chain.images.clone(),
+            #[cfg(feature = "d3d11")]
+            SwapchainSource::D3D11(chain) => chain.images.clone(),
             SwapchainSource::NotSupported => Vec::new(),
         }
     }
@@ -256,9 +399,15 @@ impl Swapchain {
     /// Like the images above, the views stay owned by the chain.
     pub fn image_views(&self) -> Vec<u64> {
         match &self.source {
+            #[cfg(feature = "vulkan")]
             SwapchainSource::Vulkan(chain) => {
                 chain.image_views.iter().map(|view| view.as_raw()).collect()
             }
+            #[cfg(feature = "d3d12")]
+            SwapchainSource::D3D12(chain) => chain.views.clone(),
+            // D3D11 reuses the texture's handle for its views.
+            #[cfg(feature = "d3d11")]
+            SwapchainSource::D3D11(chain) => chain.images.clone(),
             SwapchainSource::NotSupported => Vec::new(),
         }
     }
@@ -267,7 +416,12 @@ impl Swapchain {
     /// semaphore per image needs, and it is only final when the chain exists.
     pub fn image_count(&self) -> usize {
         match &self.source {
+            #[cfg(feature = "vulkan")]
             SwapchainSource::Vulkan(chain) => chain.images.len(),
+            #[cfg(feature = "d3d12")]
+            SwapchainSource::D3D12(chain) => chain.images.len(),
+            #[cfg(feature = "d3d11")]
+            SwapchainSource::D3D11(chain) => chain.images.len(),
             SwapchainSource::NotSupported => 0,
         }
     }

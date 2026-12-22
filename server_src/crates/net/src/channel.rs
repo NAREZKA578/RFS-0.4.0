@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 
 pub use rfs_core::packet::ChannelType;
 
-use super::connection::seq_is_newer;
+use super::connection::{seq_is_newer, MAX_RELIABLE_WINDOW};
 
 /// One reliable datagram we may have to send again.
 #[derive(Debug, Clone)]
@@ -134,24 +134,33 @@ impl Channel {
         let mut ledger = self.ledger.lock();
         // Wrap-aware, no head-of-line: cumulatively covered entries and
         // individually SACKed entries leave independently.
+        //
+        // The SACK bitfield is only 32 bits wide: bit `n` names `ack + n` for
+        // n in 0..=31. Without the distance bound, an entry 32 sequences or
+        // more past `ack` aliased onto a bit that described a much nearer
+        // sequence (ack+64 and ack+96 both read bit 0), so one honest SACK
+        // could retire entries that were never delivered. Only the window the
+        // bitfield actually describes may retire anything.
         ledger.retain(move |entry| {
+            let distance = entry.sequence.wrapping_sub(ack);
             let covered = !seq_is_newer(entry.sequence, ack)
-                || (ack_bitfield & (1 << (entry.sequence.wrapping_sub(ack) & 31))) != 0;
+                || (distance <= MAX_RELIABLE_WINDOW
+                    && (ack_bitfield & (1 << (distance & 31))) != 0);
             !covered
         });
         // Bug №900: fast retransmit. If 3+ higher SACKed entries exist above a
         // remaining gap in the SACK window, mark gap for immediate retransmit.
         let now = Instant::now();
         for entry in ledger.iter_mut() {
-            let delta = entry.sequence.wrapping_sub(ack) & 31;
+            let distance = entry.sequence.wrapping_sub(ack);
             // only consider entries in SACK window above ack
-            if seq_is_newer(entry.sequence, ack) && delta > 0 && delta <= 31 {
-                let higher_acked = (delta + 1..=31)
+            if seq_is_newer(entry.sequence, ack) && (1..=31).contains(&distance) {
+                let higher_acked = (distance + 1..=31)
                     .filter(|d| (ack_bitfield & (1u32 << d)) != 0)
                     .count();
                 if higher_acked >= 3 {
                     // mark as timed out so next collect_retransmits picks it up
-                    entry.sent_at = now - Duration::from_secs(1);
+                    entry.sent_at = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
                 }
             }
         }
@@ -180,8 +189,7 @@ impl Channel {
             if now.duration_since(entry.sent_at) < timeout {
                 return true; // still fresh: wait for the peer's ack header.
             }
-            entry.retry_count += 1;
-            if entry.retry_count > max_retries {
+            if entry.retry_count >= max_retries {
                 self.stats.lock().packets_lost += 1;
                 return false;
             }
@@ -195,6 +203,19 @@ impl Channel {
         });
 
         results
+    }
+
+    /// Spend one retry of `sequence` once its retransmit really left.
+    ///
+    /// Bug №1057: the budget used to be spent in `collect_retransmits`, so a
+    /// pass that was collected but never sent (bandwidth refusal, socket
+    /// error) burned a retry anyway and the entry could be declared lost
+    /// without a single resend.
+    pub fn note_retransmit_sent(&self, sequence: u32) {
+        let mut ledger = self.ledger.lock();
+        if let Some(entry) = ledger.iter_mut().find(|entry| entry.sequence == sequence) {
+            entry.retry_count += 1;
+        }
     }
 
     pub fn clear_send_queue(&self) {
@@ -255,6 +276,31 @@ mod ledger_tests {
         assert!(ch.contains(11));
     }
 
+    /// The bitfield is 32 wide: bit 0 describes `ack + 32`, not every entry
+    /// whose offset aliases onto it. Without the window bound, a single bit 0
+    /// retired `ack + 64`, `ack + 96`, ... — reliable packets deleted from the
+    /// retransmit ledger without ever being delivered.
+    #[test]
+    fn a_sack_bit_cannot_retire_entries_beyond_the_window() {
+        let ch = channel();
+        for seq in [10u32, 42, 74, 106] {
+            ch.register_sent(seq, PacketType::CommandAck as u8, DATA_A);
+        }
+
+        ch.handle_ack(10, 1 << 0);
+
+        assert!(!ch.contains(10), "the ack itself is cumulatively covered");
+        assert!(!ch.contains(42), "bit 0 legitimately describes ack + 32");
+        assert!(
+            ch.contains(74),
+            "ack + 64 aliased onto bit 0 and was retired undelivered"
+        );
+        assert!(
+            ch.contains(106),
+            "ack + 96 aliased onto bit 0 and was retired undelivered"
+        );
+    }
+
     #[test]
     fn overflow_evicts_the_oldest_and_counts() {
         let ch = channel(); // send_buffer_size = 8
@@ -294,22 +340,43 @@ mod ledger_tests {
 
     #[test]
     fn the_retry_budget_declares_the_entry_lost() {
-        // NLLINE-CHECK-TEMP: change `entry.retry_count += 1` to
-        // `entry.retry_count = 0` in `collect_retransmits` and this test
-        // hangs as an eternal resend queue — the budget disappears.
+        // The budget is what ends a resend loop: if `collect_retransmits`
+        // ever stopped advancing `retry_count`, this test would hang as an
+        // eternal queue instead of declaring the entry lost.
         let ch = channel();
         ch.register_sent(1, PacketType::CommandAck as u8, DATA_A);
 
         for pass in 1..=3u32 {
             let got = ch.collect_retransmits(Duration::ZERO, 3, 8);
-            if pass <= 3 {
-                assert_eq!(got.len(), 1, "pass {pass} still has budget");
-            }
+            assert_eq!(got.len(), 1, "pass {pass} still has budget");
+            // Bug №1057: the retry is spent when the caller sends it.
+            ch.note_retransmit_sent(got[0].0);
         }
         let got = ch.collect_retransmits(Duration::ZERO, 3, 8);
         assert!(got.is_empty(), "budget exhausted — declared lost");
         assert_eq!(ch.stats().packets_lost, 1);
         assert_eq!(ch.pending_count(), 0);
+    }
+
+    /// Bug №1057: collecting a retransmit is not sending it. A pass that was
+    /// never put on the wire must not spend the ledger's retry budget.
+    #[test]
+    fn the_retry_budget_is_spent_by_the_send_not_the_collection() {
+        let ch = channel();
+        ch.register_sent(1, PacketType::CommandAck as u8, DATA_A);
+
+        assert_eq!(ch.collect_retransmits(Duration::ZERO, 1, 8).len(), 1);
+        assert_eq!(
+            ch.collect_retransmits(Duration::ZERO, 1, 8).len(),
+            1,
+            "collection alone must not spend the budget"
+        );
+        ch.note_retransmit_sent(1);
+        assert!(
+            ch.collect_retransmits(Duration::ZERO, 1, 8).is_empty(),
+            "the sent retry spent the budget"
+        );
+        assert_eq!(ch.stats().packets_lost, 1);
     }
 
     #[test]

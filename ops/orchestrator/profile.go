@@ -10,9 +10,57 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 )
+
+// UnmarshalJSON accepts both forms of the duration fields: the numeric
+// nanosecond value time.Duration marshals to, and human-readable strings such
+// as "5s" (the form the README documented). Everything else decodes as usual.
+func (p *Profile) UnmarshalJSON(data []byte) error {
+	type plain Profile
+	aux := struct {
+		*plain
+		RestartDelay        json.RawMessage `json:"restart_delay,omitempty"`
+		HealthCheckInterval json.RawMessage `json:"health_check_interval,omitempty"`
+	}{plain: (*plain)(p)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(aux.RestartDelay) > 0 {
+		d, err := parseJSONDuration(aux.RestartDelay)
+		if err != nil {
+			return fmt.Errorf("restart_delay: %w", err)
+		}
+		p.RestartDelay = d
+	}
+	if len(aux.HealthCheckInterval) > 0 {
+		d, err := parseJSONDuration(aux.HealthCheckInterval)
+		if err != nil {
+			return fmt.Errorf("health_check_interval: %w", err)
+		}
+		p.HealthCheckInterval = d
+	}
+	return nil
+}
+
+// parseJSONDuration accepts a duration string ("5s") or a number of
+// nanoseconds.
+func parseJSONDuration(raw json.RawMessage) (time.Duration, error) {
+	if string(raw) == "null" {
+		return 0, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return time.ParseDuration(s)
+	}
+	var n int64
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return time.Duration(n), nil
+	}
+	return 0, fmt.Errorf("expected a duration string like \"5s\" or nanoseconds, got %s", raw)
+}
 
 // IsZeroTime reports whether t is the zero time.
 func IsZeroTime(t time.Time) bool {
@@ -33,12 +81,13 @@ type Store struct {
 // NewStore opens a profile store in dir, creating it if needed.
 func NewStore(dir string) (*Store, error) {
 	// SEC-03: profiles carry binary paths and control settings — private data.
-	// A directory created for them is owner-only (0700), and an existing one
-	// opened by the supervisor is tightened to the same rule.
+	// A directory created for them is owner-only, and an existing one opened
+	// by the supervisor is tightened to the same rule. On Windows the mode
+	// bits alone would not do that, so restrictPath sets a real ACL there.
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := restrictPath(dir, true); err != nil {
 		return nil, err
 	}
 	return &Store{dir: dir}, nil
@@ -69,7 +118,24 @@ func (s *Store) path(name string) (string, error) {
 }
 
 // Save writes a profile to disk.
+//
+// An unchanged profile is not rewritten. `start` saves the stored profile
+// before launching, and that read-modify-write used to bump UpdatedAt (and
+// the file's mtime) on every launch; UpdatedAt means "when the profile last
+// changed", so it is stamped only when the content does.
 func (s *Store) Save(p Profile) error {
+	if existing, err := s.Load(p.Name); err == nil {
+		// The stored timestamps belong to the stored profile: a caller that
+		// only copied the fields must not reset them.
+		if p.CreatedAt.IsZero() {
+			p.CreatedAt = existing.CreatedAt
+		}
+		candidate := p
+		candidate.UpdatedAt = existing.UpdatedAt
+		if reflect.DeepEqual(candidate, existing) {
+			return nil
+		}
+	}
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = Now()
 	}
@@ -93,7 +159,7 @@ func (s *Store) Save(p Profile) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	if err := restrictPath(tmpName, false); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err

@@ -4,7 +4,8 @@ version = "0.4.0"
 edition = "2021"
 authors = ["RFS Team"]
 description = "Rendering Hardware Interface - abstraction layer for graphics APIs"
-license = "Proprietary"
+license = "LicenseRef-Proprietary"
+publish = false
 
 [dependencies]
 # Serialization
@@ -12,7 +13,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # Error handling
-thiserror = "1.0"
+thiserror = "2"
 
 # Bit manipulation
 bitflags = { version = "2.0", features = ["serde"] }
@@ -30,6 +31,9 @@ windows = { version = "0.61", default-features = false, features = [
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [lib]
@@ -43,8 +47,7 @@ d3d12 = []
 d3d11 = []
 ray_tracing = []
 
-[profile.dev]
-opt-level = 1
-
-[profile.release]
-opt-level = 3
+# Profiles are owned by the workspace root (C:\RFS-0.4.0\Cargo.toml), which
+# already sets opt-level 1 for dev and 3 for release. Declaring them here was
+# silently ignored by Cargo (and clippy said so); a member manifest has no
+# profile authority.

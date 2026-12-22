@@ -12,6 +12,7 @@ use super::blas::Blas;
 use super::tlas::Tlas;
 use crate::error::{RhiError, RhiResult};
 use crate::resource::buffer::Buffer;
+use crate::types::BufferUsage;
 
 /// Build mode for a CPU-side acceleration structure build description.
 ///
@@ -56,6 +57,13 @@ impl AccelerationStructureBuildInfo {
         if !self.scratch.desc().is_valid() {
             return Err(RhiError::ValidationError(
                 "acceleration structure build scratch buffer has invalid descriptor".into(),
+            ));
+        }
+        // Vulkan builds scratch through a storage buffer binding; a buffer
+        // without STORAGE usage cannot be one.
+        if !self.scratch.desc().usage.contains(BufferUsage::STORAGE) {
+            return Err(RhiError::ValidationError(
+                "acceleration structure build scratch buffer must have STORAGE usage".into(),
             ));
         }
         let dst_flags = match &self.dst {
@@ -174,6 +182,30 @@ mod tests {
         };
         info.validate()
             .expect("update with ALLOW_UPDATE should pass CPU-side structural validation");
+    }
+
+    /// Bug №123: scratch is bound as a storage buffer during the build.
+    #[test]
+    fn build_info_requires_storage_scratch() {
+        let scratch = Buffer::new(BufferDesc {
+            size: 256,
+            usage: BufferUsage::TRANSFER_SRC,
+            memory_flags: MemoryPropertyFlags::DEVICE_LOCAL,
+            sharing_mode: SharingMode::Exclusive,
+            queue_family_indices: Vec::new(),
+        });
+        let info = AccelerationStructureBuildInfo {
+            ty: AccelerationStructureType::Blas,
+            mode: BuildMode::Build,
+            dst: AccelerationStructure::Blas(test_blas(
+                AccelerationStructureFlags::PREFER_FAST_TRACE,
+            )),
+            scratch,
+        };
+        let err = info
+            .validate()
+            .expect_err("a scratch buffer without STORAGE usage must be rejected");
+        assert!(format!("{err}").contains("STORAGE"), "{err}");
     }
 
     #[test]

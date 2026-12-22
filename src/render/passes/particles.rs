@@ -16,10 +16,12 @@
 //!
 //! There is no depth here: the particles are drawn over nothing, and
 //! compositing the image over the frame is the consumer's business — the same
-//! split as the mirror's reflection, which the water mixes. v1 wired the
-//! drawing (№722) and does not yet have a consumer in the frame: no part of
-//! the product runs this pass yet, which the pass says honestly by skipping
-//! when it has no system, and which the pixel test proves by running it.
+//! split as the mirror's reflection, which the water mixes. The pass is part
+//! of the live frame (`main.rs` registers it before `particles_composite`),
+//! and the composite decides from [`ParticlePassState::drew_this_frame`]
+//! whether there is anything to lay over the picture. The pass still says so
+//! honestly by skipping when it has no system, which the pixel test proves by
+//! running it.
 //!
 //! What this replaces: `ParticleSystem::render` was the dead twin of this — a
 //! `pipeline` that was `None` forever, an early return that silently drew
@@ -89,6 +91,14 @@ pub struct ParticlePassState {
     /// buffers for it — `Mesh::fullscreen_quad` builds no buffers, and the
     /// particle system no longer holds a mesh of its own.
     pub quad: Option<Mesh>,
+    /// Whether the last `execute` actually recorded a draw.
+    ///
+    /// The composite pass reads this instead of the live particle count: a
+    /// particle pass that skipped (disabled, no framebuffer, a rejected
+    /// command) leaves its image as the previous frame left it, and
+    /// compositing that would put stale particles on the picture. Reset at
+    /// the start of every execute, set only on the recorded path.
+    pub drew_this_frame: bool,
 }
 
 /// Shared handle to the pass state.
@@ -145,7 +155,7 @@ impl ParticlePass {
         device: &crate::rhi::Device,
         system: Arc<Mutex<ParticleSystem>>,
         config: ParticleConfig,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         use crate::rhi::error::RhiError;
         use crate::rhi::pipeline::graphics::{BlendFactor, BlendOp, PrimitiveTopology};
@@ -181,38 +191,6 @@ impl ParticlePass {
                 system.max_particles() as u64
             };
 
-        // The image the particles are drawn into.
-        let output_texture = device
-            .create_texture(
-                width,
-                height,
-                1,
-                crate::rhi::Format::RGBA8_UNORM,
-                // SAMPLED: the composite pass binds this image as a sample
-                // descriptor — an image without the usage bit cannot back a
-                // sampled view, and the composite is the pass's consumer.
-                crate::rhi::TextureUsage::COLOR_ATTACHMENT
-                    | crate::rhi::TextureUsage::TRANSFER_SRC
-                    | crate::rhi::TextureUsage::SAMPLED,
-                1,
-            )
-            .map_err(|e| RhiError::BackendError(format!("the particle output texture: {e}")))?;
-        let output_view = device
-            .create_texture_view(
-                &output_texture,
-                &crate::rhi::TextureViewDesc {
-                    texture: output_texture.clone(),
-                    format: None,
-                    view_type: crate::rhi::TextureViewType::D2,
-                    aspects: crate::rhi::TextureAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    mip_level_count: 1,
-                    base_array_layer: 0,
-                    array_layer_count: 1,
-                },
-            )
-            .map_err(|e| RhiError::BackendError(format!("the particle output view: {e}")))?;
-
         // A colour-only render pass: the particles write no depth here, and
         // the pipeline below declares no depth state — a pipeline with a
         // depth state against a pass without the attachment is invalid.
@@ -241,19 +219,11 @@ impl ParticlePass {
             })
             .map_err(|e| RhiError::BackendError(format!("the particle render pass: {e}")))?;
 
-        let framebuffer = device
-            .create_gpu_framebuffer(&FramebufferDesc {
-                render_pass: render_pass.clone(),
-                attachments: vec![FramebufferAttachment {
-                    texture_view: output_view.clone(),
-                    layer: 0,
-                    mip_level: 0,
-                }],
-                width,
-                height,
-                layers: 1,
-            })
-            .map_err(|e| RhiError::BackendError(format!("the particle framebuffer: {e}")))?;
+        // The image the particles are drawn into, and the framebuffer over it.
+        // Built by the same helper `resize` calls, so the two cannot describe
+        // the target differently.
+        let (output_texture, output_view, framebuffer) =
+            Self::build_target(device, &render_pass, width, height)?;
 
         // The descriptor layout: the camera's uniform and the particle
         // system's buffer. The particles are read in the **vertex** stage —
@@ -318,18 +288,40 @@ impl ParticlePass {
         // The unit quad every particle is drawn as, with the buffers the
         // draw needs. `Mesh::fullscreen_quad` builds no buffers; without
         // these the draw binds nothing.
-        let mut quad = Mesh::fullscreen_quad("particle_quad");
+        // A unit quad in XY, because the shader walks `corner` in [-1, 1]
+        // (`uv = corner * 0.5 + 0.5`). The fullscreen triangle this used to
+        // bind made every billboard three times oversized and triangular,
+        // which reads as transparent triangles covering the hull.
+        let mut quad = crate::render::meshes::mesh::MeshBuilder::new("particle_quad")
+            .with_vertices(vec![
+                crate::render::meshes::Vertex::new(glam::Vec3::new(-1.0, -1.0, 0.0)),
+                crate::render::meshes::Vertex::new(glam::Vec3::new(1.0, -1.0, 0.0)),
+                crate::render::meshes::Vertex::new(glam::Vec3::new(1.0, 1.0, 0.0)),
+                crate::render::meshes::Vertex::new(glam::Vec3::new(-1.0, 1.0, 0.0)),
+            ])
+            .with_indices(vec![0, 1, 2, 0, 2, 3])
+            .build();
         quad.create_buffers(device)
             .map_err(|e| RhiError::BackendError(format!("the particle quad mesh: {e}")))?;
 
+        // One module per stage: SPIR-V carries both entry points, DXIL not.
+        let stages = spirv.into();
         let module = device
             .create_shader_module(&ShaderModuleDesc {
-                code: spirv.to_vec(),
+                code: stages.vertex,
                 format: ShaderFormat::SpirV,
                 entry_point: Some("vs_main".into()),
                 name: Some("particles".into()),
             })
             .map_err(|e| RhiError::BackendError(format!("the particle shader module: {e}")))?;
+        let fragment_module = device
+            .create_shader_module(&ShaderModuleDesc {
+                code: stages.fragment,
+                format: ShaderFormat::SpirV,
+                entry_point: Some("fs_main".into()),
+                name: Some("particles fragment".into()),
+            })
+            .map_err(|e| RhiError::BackendError(format!("the particle fragment module: {e}")))?;
 
         let desc = GraphicsPipelineDesc {
             shader_stages: vec![
@@ -340,7 +332,7 @@ impl ParticlePass {
                 },
                 PipelineShaderStage {
                     stage: crate::rhi::ShaderStage::FRAGMENT,
-                    module,
+                    module: fragment_module,
                     entry_point: "fs_main".into(),
                 },
             ],
@@ -400,7 +392,70 @@ impl ParticlePass {
             config,
             system: Some(system),
             quad: Some(quad),
+            drew_this_frame: false,
         }))
+    }
+
+    /// The offscreen target the particles are drawn into: the colour image,
+    /// its view, and the framebuffer over the pass's render pass.
+    ///
+    /// One statement for `create` and `resize`: a target rebuilt by different
+    /// code than the one that built it is how a resize leaves the pass drawing
+    /// into an image the composite no longer reads.
+    fn build_target(
+        device: &crate::rhi::Device,
+        render_pass: &crate::rhi::RenderPass,
+        width: u32,
+        height: u32,
+    ) -> crate::rhi::error::RhiResult<(crate::rhi::Texture, crate::rhi::TextureView, Framebuffer)>
+    {
+        use crate::rhi::error::RhiError;
+        let width = width.max(1);
+        let height = height.max(1);
+        let texture = device
+            .create_texture(
+                width,
+                height,
+                1,
+                crate::rhi::Format::RGBA8_UNORM,
+                // SAMPLED: the composite pass binds this image as a sample
+                // descriptor — an image without the usage bit cannot back a
+                // sampled view, and the composite is the pass's consumer.
+                crate::rhi::TextureUsage::COLOR_ATTACHMENT
+                    | crate::rhi::TextureUsage::TRANSFER_SRC
+                    | crate::rhi::TextureUsage::SAMPLED,
+                1,
+            )
+            .map_err(|e| RhiError::BackendError(format!("the particle output texture: {e}")))?;
+        let view = device
+            .create_texture_view(
+                &texture,
+                &crate::rhi::TextureViewDesc {
+                    texture: texture.clone(),
+                    format: None,
+                    view_type: crate::rhi::TextureViewType::D2,
+                    aspects: crate::rhi::TextureAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    mip_level_count: 1,
+                    base_array_layer: 0,
+                    array_layer_count: 1,
+                },
+            )
+            .map_err(|e| RhiError::BackendError(format!("the particle output view: {e}")))?;
+        let framebuffer = device
+            .create_gpu_framebuffer(&FramebufferDesc {
+                render_pass: render_pass.clone(),
+                attachments: vec![FramebufferAttachment {
+                    texture_view: view.clone(),
+                    layer: 0,
+                    mip_level: 0,
+                }],
+                width,
+                height,
+                layers: 1,
+            })
+            .map_err(|e| RhiError::BackendError(format!("the particle framebuffer: {e}")))?;
+        Ok((texture, view, framebuffer))
     }
 
     /// The camera the billboards face: the view-projection, and the camera's
@@ -487,15 +542,18 @@ impl RenderPass for ParticlePass {
         _scene: &mut Scene,
         _resources: &HashMap<String, GraphResource>,
     ) -> PassOutcome {
-        if !self.base.is_enabled() {
-            return PassOutcome::skipped("disabled");
-        }
         let Some(state) = self.state.as_ref() else {
             return PassOutcome::skipped("the pass has no state");
         };
-        let Ok(state) = state.lock() else {
+        let Ok(mut state) = state.lock() else {
             return PassOutcome::skipped("the state lock is poisoned");
         };
+        // This execute's answer, not the previous frame's: every early return
+        // below leaves it false, and only a recorded draw sets it.
+        state.drew_this_frame = false;
+        if !self.base.is_enabled() {
+            return PassOutcome::skipped("disabled");
+        }
         let Some(framebuffer) = state.framebuffer.clone() else {
             return PassOutcome::skipped("no framebuffer");
         };
@@ -616,6 +674,7 @@ impl RenderPass for ParticlePass {
             return PassOutcome::skipped("the encoder rejected a command");
         }
         self.command_scratch = commands;
+        state.drew_this_frame = true;
         PassOutcome::recorded()
     }
 
@@ -625,6 +684,68 @@ impl RenderPass for ParticlePass {
 
     fn set_enabled(&mut self, enabled: bool) {
         self.base.set_enabled(enabled);
+    }
+
+    /// Rebuild the offscreen target for the new extent.
+    ///
+    /// The particles are drawn at the window's size and the composite copies
+    /// the image 1:1: a resize that keeps the old target stretches every
+    /// droplet. A failure keeps the old target and says so once through the
+    /// diagnostics; the frame still runs, only the trails stay soft.
+    fn resize(&mut self, width: u32, height: u32) {
+        let Some(shared) = self.state.as_ref() else {
+            return;
+        };
+        let Ok(mut state) = shared.lock() else {
+            return;
+        };
+        if state.config.width == width && state.config.height == height {
+            return;
+        }
+        crate::info!(
+            "particles",
+            "resize {}x{} -> {width}x{height}",
+            state.config.width,
+            state.config.height
+        );
+        // The pass has no device of its own; the system it draws from does.
+        // The lock is held only long enough to clone the device handle, so a
+        // resize never keeps the system from being updated this frame.
+        let device = {
+            let Some(system) = state.system.as_ref() else {
+                return;
+            };
+            let Ok(system) = system.lock() else {
+                return;
+            };
+            system.device().clone()
+        };
+        match Self::build_target(&device, &state.render_pass, width, height) {
+            Ok((texture, view, framebuffer)) => {
+                // The old target is released now, not left to the teardown:
+                // a resource nobody names anymore is a leak the resize
+                // self-check counts as one.
+                if let Some(old) = state.framebuffer.take() {
+                    device.release_framebuffer(&old);
+                }
+                if let Some(old) = state.output_view.take() {
+                    device.release_texture_view(&old);
+                }
+                if let Some(old) = state.output_texture.take() {
+                    device.release_texture(&old);
+                }
+                state.output_texture = Some(texture);
+                state.output_view = Some(view);
+                state.framebuffer = Some(framebuffer);
+                state.config = ParticleConfig { width, height };
+            }
+            Err(e) => {
+                crate::error!(
+                    "particles",
+                    "resize to {width}x{height} failed; keeping the old target: {e}"
+                );
+            }
+        }
     }
 }
 

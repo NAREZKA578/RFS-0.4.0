@@ -58,10 +58,18 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
 
 /// One render pass in flight: the textures the begin moved into their
-/// render states (`resource`, tracked handle, home state). `EndRenderPass`
-/// walks every one of them back to COMMON through the same tracker.
+/// render states (`resource`, tracked handle, the state they were moved to,
+/// and the state the pass's own description says they end in).
+/// `EndRenderPass` restores that final state through the same tracker:
+/// COMMON for a pass that declares nothing, PRESENT for a presentation pass
+/// (which is the state DXGI's `Present` requires), and so on.
 struct ActivePass {
-    targets: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)>,
+    targets: Vec<(
+        ID3D12Resource,
+        u64,
+        D3D12_RESOURCE_STATES,
+        D3D12_RESOURCE_STATES,
+    )>,
 }
 
 /// Per-resource subresource transition tracking.
@@ -77,27 +85,41 @@ enum ResourceState {
     Mixed(HashMap<u32, D3D12_RESOURCE_STATES>),
 }
 
-/// The recorder for one submitted list.
-struct Recorder<'a> {
-    list: &'a ID3D12GraphicsCommandList,
-    device: &'a D3D12Device,
-    /// The state the list believes each touched resource to be in. Seeded
-    /// with the home state (see the module comment); every recorded
-    /// transition updates it.
+/// The device-wide belief about every tracked resource's current state.
+///
+/// D2: this used to be a plain field of a per-submit `Recorder`, seeded from
+/// each resource's *home* state. That is only right before the first use:
+/// `EndRenderPass` leaves an attachment in its final layout (a back buffer in
+/// PRESENT), and the next list then declared the wrong `StateBefore`. The
+/// device owns one tracker and every submit starts from it; only a fully
+/// recorded list commits its result back.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StateTracker {
     states: HashMap<u64, ResourceState>,
-    /// The pass whose targets sit in the render states, for EndRenderPass.
-    active_pass: Option<ActivePass>,
-    /// The graphics pipeline the draw state carries: its input-layout
-    /// strides feed `BindVertexBuffers`.
-    pipeline: Option<GraphicsPipelineEntry>,
-    /// The currently bound index-buffer view, when one is bound.
-    index_view: Option<D3D12_INDEX_BUFFER_VIEW>,
-    /// `SetDescriptorHeaps` is a per-list binding, not a per-set one: the
-    /// two shader-visible heaps are bound the first time a set binds.
-    heaps_set: bool,
 }
 
-impl Recorder<'_> {
+impl StateTracker {
+    /// The state of `handle` when it is uniformly known.
+    pub(crate) fn uniform(&self, handle: u64) -> Option<D3D12_RESOURCE_STATES> {
+        match self.states.get(&handle) {
+            Some(ResourceState::Uniform(state)) => Some(*state),
+            _ => None,
+        }
+    }
+
+    /// Drop the belief about a destroyed resource (its handle is never
+    /// reused, so a stale entry would only grow the map).
+    pub(crate) fn forget(&mut self, handle: u64) {
+        self.states.remove(&handle);
+    }
+
+    /// Test hook: record a belief without recording a GPU barrier. The real
+    /// transitions go through `go`, which needs a live command list.
+    #[cfg(test)]
+    pub(crate) fn set_uniform(&mut self, handle: u64, state: D3D12_RESOURCE_STATES) {
+        self.states.insert(handle, ResourceState::Uniform(state));
+    }
+
     fn resource_state(&mut self, handle: u64, home: D3D12_RESOURCE_STATES) -> &mut ResourceState {
         self.states
             .entry(handle)
@@ -114,8 +136,10 @@ impl Recorder<'_> {
     /// For movable resources the tracker is the only before-state this list
     /// can stand behind. Redundant barriers (already believed to be `after`)
     /// are dropped: `StateBefore == StateAfter` is rejected by D3D12.
-    fn go(
+    pub(crate) fn go(
         &mut self,
+        device: &D3D12Device,
+        list: &ID3D12GraphicsCommandList,
         resource: &ID3D12Resource,
         handle: u64,
         home: D3D12_RESOURCE_STATES,
@@ -130,20 +154,14 @@ impl Recorder<'_> {
                 if before == after {
                     return;
                 }
-                self.device.transition(self.list, resource, before, after);
+                device.transition(list, resource, before, after);
                 self.states.insert(handle, ResourceState::Uniform(after));
             }
             ResourceState::Mixed(subs) => {
                 let mut any = false;
                 for (subresource, before) in subs.iter() {
                     if *before != after {
-                        self.device.transition_subresource(
-                            self.list,
-                            resource,
-                            *subresource,
-                            *before,
-                            after,
-                        );
+                        device.transition_subresource(list, resource, *subresource, *before, after);
                         any = true;
                     }
                 }
@@ -156,8 +174,14 @@ impl Recorder<'_> {
 
     /// Transition specific subresources. If the range covers all subresources,
     /// this collapses to a whole-resource transition and keeps tracker uniform.
+    // The arguments are the transition's whole context (device, list,
+    // resource, tracked handle, heap home, target, subresource window); a
+    // bundle struct for one internal call site would obscure more than it saves.
+    #[allow(clippy::too_many_arguments)]
     fn go_subresources(
         &mut self,
+        device: &D3D12Device,
+        list: &ID3D12GraphicsCommandList,
         resource: &ID3D12Resource,
         handle: u64,
         home: D3D12_RESOURCE_STATES,
@@ -186,7 +210,7 @@ impl Recorder<'_> {
                 ok && seen.into_iter().all(|v| v)
             };
         if full_coverage {
-            self.go(resource, handle, home, after);
+            self.go(device, list, resource, handle, home, after);
             return;
         }
 
@@ -207,8 +231,7 @@ impl Recorder<'_> {
             if before == after {
                 continue;
             }
-            self.device
-                .transition_subresource(self.list, resource, subresource, before, after);
+            device.transition_subresource(list, resource, subresource, before, after);
             subs.insert(subresource, after);
         }
 
@@ -218,6 +241,69 @@ impl Recorder<'_> {
         } else {
             self.states.insert(handle, ResourceState::Mixed(subs));
         }
+    }
+}
+
+/// The recorder for one submitted list.
+struct Recorder<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+    device: &'a D3D12Device,
+    /// The device's state belief (D2), snapshotted at the start and committed
+    /// back only when the whole list recorded.
+    tracker: StateTracker,
+    /// The pass whose targets sit in the render states, for EndRenderPass.
+    active_pass: Option<ActivePass>,
+    /// The graphics pipeline the draw state carries: its input-layout
+    /// strides feed `BindVertexBuffers`.
+    pipeline: Option<GraphicsPipelineEntry>,
+    /// The currently bound index-buffer view, when one is bound.
+    index_view: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// `SetDescriptorHeaps` is a per-list binding, not a per-set one: the
+    /// two shader-visible heaps are bound the first time a set binds.
+    heaps_set: bool,
+    /// Whether a compute pipeline is bound. D3D12 refuses a dispatch without
+    /// one when the list closes, so the recorder says it at the dispatch.
+    compute_pipeline_bound: bool,
+    /// Temporary RTV/DSV slots the list used for standalone clears. D4: they
+    /// are handed to the caller (and rewound after the submit) instead of
+    /// being freed at record time, because the GPU reads the descriptor only
+    /// when the list executes.
+    deferred_frees: &'a mut Vec<(DescriptorKind, usize)>,
+}
+
+impl Recorder<'_> {
+    /// Record a whole-resource transition through the persistent tracker.
+    fn go(
+        &mut self,
+        resource: &ID3D12Resource,
+        handle: u64,
+        home: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+    ) {
+        self.tracker
+            .go(self.device, self.list, resource, handle, home, after);
+    }
+
+    /// Transition specific subresources through the persistent tracker.
+    fn go_subresources(
+        &mut self,
+        resource: &ID3D12Resource,
+        handle: u64,
+        home: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+        subresources: &[u32],
+        total_subresources: u32,
+    ) {
+        self.tracker.go_subresources(
+            self.device,
+            self.list,
+            resource,
+            handle,
+            home,
+            after,
+            subresources,
+            total_subresources,
+        );
     }
 
     /// One global UAV barrier — the D3D12 answer to memory barriers that
@@ -250,23 +336,45 @@ fn heap_stuck(home: D3D12_RESOURCE_STATES) -> bool {
 
 /// Replay `commands` onto an open `list`. Called from
 /// `D3D12Device::submit_commands` with the freshly reset sequential list.
+///
+/// `deferred_frees` receives the temporary RTV/DSV slots the list used
+/// (D4): the caller rewinds them after the submit completed, because the GPU
+/// reads those descriptors when the list executes, not when it is recorded.
+///
+/// `tracker` is the device's belief, lent by the submit for the duration of
+/// the recording (BUGS №1067): it is updated in place only after every
+/// command replayed. The caller commits it only after the list actually
+/// executed (D2) - committing here would record transitions of a list whose
+/// `Close` can still fail, and the device would then believe in barriers the
+/// GPU never saw.
 pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
     device: &D3D12Device,
+    tracker: &mut StateTracker,
     commands: &[Command],
+    deferred_frees: &mut Vec<(DescriptorKind, usize)>,
 ) -> RhiResult<()> {
     let mut rec = Recorder {
         list,
         device,
-        states: HashMap::new(),
+        // D2: start from the device's belief, not from each resource's home
+        // state: a previous list may have left an attachment in its final
+        // layout (PRESENT for a back buffer).
+        tracker: std::mem::take(tracker),
         active_pass: None,
         pipeline: None,
         index_view: None,
         heaps_set: false,
+        compute_pipeline_bound: false,
+        deferred_frees,
     };
     for command in commands {
         replay(&mut rec, command)?;
     }
+    // D2: only a fully recorded list has a tracker worth committing; the
+    // abort path above never executed, so its transitions must not become
+    // the device's belief.
+    *tracker = rec.tracker;
     Ok(())
 }
 
@@ -309,9 +417,17 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             // a kind mismatch at position 5 must kill the begin, not draw
             // its first four targets and throw the rest away.
             let mut clears: Vec<PassClear> = Vec::new();
+            // The state each attachment ends the pass in, by tracked handle.
+            let mut finals: HashMap<u64, D3D12_RESOURCE_STATES> = HashMap::new();
             let mut colour_ord = 0usize;
             for (index, attachment) in pass.attachments.iter().enumerate() {
+                // Recorded before the clear bookkeeping below, which skips
+                // most attachments.
+                let final_state = convert::texture_state(attachment.final_layout);
                 if convert::typeless_base(attachment.format).is_some() {
+                    if let Some(handle) = fb.dsv_handle {
+                        finals.insert(handle, final_state);
+                    }
                     if attachment.load_op != LoadOp::Clear {
                         continue;
                     }
@@ -351,6 +467,9 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                             fb.rtv_slots.len()
                         )));
                     };
+                    if let Some(handle) = fb.rtv_handles.get(colour_ord) {
+                        finals.insert(*handle, final_state);
+                    }
                     colour_ord += 1;
                     if attachment.load_op != LoadOp::Clear {
                         continue;
@@ -374,21 +493,31 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
             // states. A heap-pinned home has no transition in it and no
             // render-target use either: the refusal is spoken here, not left
             // for the driver's validation text (the №744 lesson).
-            let mut targets: Vec<(ID3D12Resource, u64, D3D12_RESOURCE_STATES)> =
-                Vec::with_capacity(fb.rtv_handles.len() + fb.dsv_handle.iter().count());
+            let mut targets: Vec<(
+                ID3D12Resource,
+                u64,
+                D3D12_RESOURCE_STATES,
+                D3D12_RESOURCE_STATES,
+            )> = Vec::with_capacity(fb.rtv_handles.len() + fb.dsv_handle.iter().count());
             for handle in fb.rtv_handles.iter().copied() {
-                targets.push(target_of(rec.device, handle)?);
+                let (resource, tracked, home) = target_of(rec.device, handle)?;
+                let after = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                rec.go(&resource, tracked, home, after);
+                let final_state = finals
+                    .get(&handle)
+                    .copied()
+                    .unwrap_or(D3D12_RESOURCE_STATE_COMMON);
+                targets.push((resource, tracked, after, final_state));
             }
             if let Some(handle) = fb.dsv_handle {
-                targets.push(target_of(rec.device, handle)?);
-            }
-            for (resource, handle, home) in &targets {
-                let after = if fb.dsv_handle == Some(*handle) {
-                    D3D12_RESOURCE_STATE_DEPTH_WRITE
-                } else {
-                    D3D12_RESOURCE_STATE_RENDER_TARGET
-                };
-                rec.go(resource, *handle, *home, after);
+                let (resource, tracked, home) = target_of(rec.device, handle)?;
+                let after = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                rec.go(&resource, tracked, home, after);
+                let final_state = finals
+                    .get(&handle)
+                    .copied()
+                    .unwrap_or(D3D12_RESOURCE_STATE_COMMON);
+                targets.push((resource, tracked, after, final_state));
             }
 
             // The pass binds its descriptors by pointer once: the RTV/DSV
@@ -454,8 +583,11 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                         .into(),
                 ));
             };
-            for (resource, handle, home) in &flight.targets {
-                rec.go(resource, *handle, *home, D3D12_RESOURCE_STATE_COMMON);
+            for (resource, handle, after, final_state) in &flight.targets {
+                // The pass's own final layout, not a blanket COMMON: a
+                // presentation pass ends in PRESENT and DXGI's Present reads
+                // exactly that.
+                rec.go(resource, *handle, *after, *final_state);
             }
             Ok(())
         }
@@ -732,6 +864,11 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                     rec.device.heaps().cpu(DescriptorKind::Rtv, slot),
                 );
             }
+            // D3: a standalone clear leaves the resource where it found it.
+            // COMMON was wrong for a back buffer (home PRESENT) and made the
+            // next list's StateBefore wrong. D4: the slot is not rewound here
+            // (the descriptor is read when the GPU executes the list); it is
+            // handed to the caller and freed after the submit.
             rec.go(&resource, handle, home, D3D12_RESOURCE_STATE_RENDER_TARGET);
             let rects = clear_rects(rects);
             unsafe {
@@ -741,8 +878,8 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                     rects.as_deref(),
                 );
             }
-            rec.go(&resource, handle, home, D3D12_RESOURCE_STATE_COMMON);
-            rec.device.heaps().rewind(DescriptorKind::Rtv, slot, 1);
+            rec.go(&resource, handle, home, home);
+            rec.deferred_frees.push((DescriptorKind::Rtv, slot));
             Ok(())
         }
 
@@ -788,20 +925,77 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                     rects.as_deref(),
                 );
             }
-            rec.go(&resource, handle, home, D3D12_RESOURCE_STATE_COMMON);
-            rec.device.heaps().rewind(DescriptorKind::Dsv, slot, 1);
+            // D3/D4: back to the tracked home state; the DSV slot lives until
+            // the list has executed (see the ClearColor arm).
+            rec.go(&resource, handle, home, home);
+            rec.deferred_frees.push((DescriptorKind::Dsv, slot));
             Ok(())
         }
 
-        // ---------- the M4 compute path refuses until its terrain ----------
-        Command::BindComputePipeline(_)
-        | Command::BindComputeDescriptorSets { .. }
-        | Command::Dispatch { .. } => Err(RhiError::NotSupported(format!(
-            "the D3D12 recorder does not replay {} yet: the compute path \
-             (Баг№708, M4) owns it; refusing instead of dropping the \
-             command into a wrong picture",
-            discriminant(command)
-        ))),
+        // ---------- the M4 compute path (Баг№708) ----------
+        Command::BindComputePipeline(pipeline) => {
+            let gpu = pipeline.backend().ok_or_else(|| {
+                RhiError::BackendError("the compute pipeline has no GPU backing".into())
+            })?;
+            let entry = rec.device.compute_pipeline_entry(gpu.handle)?;
+            unsafe {
+                rec.list.SetComputeRootSignature(&entry.root_signature.0);
+                rec.list.SetPipelineState(&entry.pso.0);
+            }
+            rec.compute_pipeline_bound = true;
+            Ok(())
+        }
+
+        Command::BindComputeDescriptorSets {
+            pipeline,
+            first_set,
+            sets,
+        } => {
+            let gpu = pipeline.backend().ok_or_else(|| {
+                RhiError::BackendError(
+                    "a compute descriptor set's pipeline has no GPU backing".into(),
+                )
+            })?;
+            // Validated for the same reason the graphics path validates it:
+            // the layout the table is read with belongs to the pipeline.
+            let _ = rec.device.compute_pipeline_entry(gpu.handle)?;
+            if !rec.heaps_set {
+                let heaps = [
+                    Some(rec.device.heaps().cbv_srv_uav_heap().clone()),
+                    Some(rec.device.heaps().sampler_heap().clone()),
+                ];
+                unsafe { rec.list.SetDescriptorHeaps(&heaps) };
+                rec.heaps_set = true;
+            }
+            for (offset, set) in sets.iter().enumerate() {
+                let Some(set_gpu) = set.backend() else {
+                    return Err(RhiError::BackendError(format!(
+                        "compute descriptor set {} has no GPU backing",
+                        *first_set + offset as u32
+                    )));
+                };
+                let set_entry = rec.device.set_entry(set_gpu.handle)?;
+                let parameter = *first_set + offset as u32;
+                if let Some(base) = set_entry.block_base() {
+                    let gpu = rec.device.heaps().gpu(DescriptorKind::CbvSrvUav, base)?;
+                    unsafe { rec.list.SetComputeRootDescriptorTable(parameter, gpu) };
+                } else if let Some(base) = set_entry.sampler_block_base() {
+                    let gpu = rec.device.heaps().gpu(DescriptorKind::Sampler, base)?;
+                    unsafe { rec.list.SetComputeRootDescriptorTable(parameter, gpu) };
+                }
+            }
+            Ok(())
+        }
+
+        Command::Dispatch { x, y, z } => {
+            if !rec.compute_pipeline_bound {
+                return Err(RhiError::BackendError(
+                    "a compute dispatch needs a bound compute pipeline".into(),
+                ));
+            }
+            unsafe { rec.list.Dispatch(*x, *y, *z) };
+            Ok(())
+        }
 
         Command::NextSubpass => Err(RhiError::NotSupported(
             "this backend supports single-subpass render passes; NextSubpass \
@@ -905,11 +1099,6 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                         .into(),
                 ));
             }
-            let width = desc.width.max(1);
-            let height = match desc.dimensions {
-                TextureDimensions::D1 => 1,
-                _ => desc.height.max(1),
-            };
             if regions.is_empty() {
                 return Ok(());
             }
@@ -942,14 +1131,19 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                     ));
                 }
 
+                // All-zero means "the destination mip's extent", not mip 0's:
+                // a copy into mip 3 of a 64-wide texture covers 8 texels, and
+                // using mip 0 both overstates the required size and writes past
+                // the subresource.
                 let extent = if region.image_extent.width == 0
                     && region.image_extent.height == 0
                     && region.image_extent.depth == 0
                 {
+                    let (w, h, d) = dst.mip_size(region.image_subresource.mip_level);
                     crate::types::Extent3D {
-                        width,
-                        height,
-                        depth: desc.depth.max(1),
+                        width: w.max(1),
+                        height: h.max(1),
+                        depth: d.max(1),
                     }
                 } else {
                     region.image_extent
@@ -1058,6 +1252,12 @@ fn replay(rec: &mut Recorder<'_>, command: &Command) -> RhiResult<()> {
                         Some(&src_box),
                     )
                 };
+                // The API keeps nothing; the cloned COM references inside the
+                // two locations are ours and must be released.
+                for mut view in [src_view, dst_view] {
+                    // SAFETY: the view is not used again after the copy.
+                    drop(unsafe { std::mem::ManuallyDrop::take(&mut view.pResource) });
+                }
             }
             rec.go(&dst_res, dst_handle, dst_home, D3D12_RESOURCE_STATE_COMMON);
             Ok(())
@@ -1337,12 +1537,6 @@ fn clear_rects(rects: &[Rect2D]) -> Option<Vec<RECT>> {
     )
 }
 
-/// A human name for the refusal messages, so the M4 refusal arm can point
-/// at the command family instead of spelling the same words again.
-fn discriminant(command: &Command) -> &'static str {
-    match command {
-        Command::BindComputePipeline(_) => "BindComputePipeline",
-        Command::BindComputeDescriptorSets { .. } => "BindComputeDescriptorSets",
-        _ => "the command",
-    }
-}
+// `discriminant` lived here to name the command family in the M4 refusal
+// message. The compute path is implemented now, so the refusal and its helper
+// are gone.

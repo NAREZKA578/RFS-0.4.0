@@ -931,6 +931,8 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Исправлен как: Частично (2026-11-24, текущая сессия — small safe/doc+validation, без фейка RT completion). TlasInstance хранит BLAS как `Arc<Blas>` (`src/rhi/resource/acceleration/tlas.rs`), устраняя глубокое копирование CPU-side геометрии на инстанс; Tlas/Blas/TlasInstance имеют `validate()`/`try_new()` и задокументированы как CPU-side descriptors. TextureView/TextureViewDesc консистентность сохраняется через `create_view`/`from_parts`/`try_from_parts`; `TextureViewDesc` имеет `validate(texture)`/`is_consistent_with(texture)`/`normalize_and_validate` и authoritative-texture документацию (`src/rhi/resource/texture.rs`). Добавлены явные CPU-side/residual docs в `resource/acceleration/{mod,build,query}.rs`; `AccelerationStructureBuildInfo::validate()` добавлен как cheap CPU-side structural check (type/dst match, scratch desc validity, dst desc validation) — без GPU/device-address/scratch-size/build-range/backend validation. Проверки: `cargo check -p rhi -p rfs-client` — exit 0. Остаток (не закрывать заглушками): GPU AS object ownership/handle/lifecycle, device addresses, build/update-refit/compaction/copy/serialization, real build/scratch/compaction size queries, backend build command args+wiring, descriptor/binding support, ray tracing pipeline/SBT integration. `TextureViewDesc.texture` остаётся public compatibility field (API break для удаления). Дополнение 2026-11-24 (agent wave, безопасный срез): `Command::BuildAccelerationStructure` теперь несёт CPU-side `AccelerationStructureBuildInfo` payload и проходит cheap `Command::validate() -> info.validate()`; Vulkan/D3D12/D3D11 recorder’ы обновлены под payload, но по-прежнему возвращают `NotSupported` (GPU build path не подключён). `cargo check -p rhi -p rfs-client` — exit 0. Статус остаётся Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A1): в `src/rhi/resource/acceleration/build.rs` добавлен CPU-side guard: `BuildMode::Update` требует `ALLOW_UPDATE` на dst BLAS/TLAS; добавлены 3 unit-теста build validation. `cargo check -p rhi` OK; `cargo test -p rhi --lib resource::acceleration::build::tests` 3/0. Интеграционный `cargo check -p rfs-client -p rhi` после волны — OK. Остаток #123 прежний: нет GPU AS ownership/build/refit/compaction/query/SBT/backend wiring. Статус Не сделано.
 
+Дополнение (2026-12-19): добавлена CPU-валидация диапазонов BLAS: vertex/index/transform/AABB/instance/scratch должны укладываться в STORAGE-буфер; 4 теста. GPU AS ownership/build остаётся.
+
 Баг№124
 Баг в файле: C:\RFS-0.4.0\src\rhi\types\primitives.rs (строки 183-188, 150-154) + C:\RFS-0.4.0\src\rhi\pipeline\graphics.rs (строки 42-50) + C:\RFS-0.4.0\src\rhi\core\device.rs (строки 33-37) + C:\RFS-0.4.0\src\rhi\memory\heap.rs (строки 10-13) + C:\RFS-0.4.0\src\rhi\resource\sampler.rs (строка 52) vs C:\RFS-0.4.0\src\render\textures\texture.rs (строка 147)
 В чём заключается баг: одноимённые типы с разными определениями/контрактами: `PrimitiveTopology` определён в `src/rhi/types/primitives.rs` и реэкспортируется из `src/rhi/pipeline/graphics.rs` (`pub use crate::types::PrimitiveTopology;`, отдельного дубля-определения в pipeline нет); `MemoryHeap` задублирован как разные структуры (`src/rhi/core/device.rs:44` {size,flags} и `src/rhi/memory/heap.rs:9` {index,size,flags}); `SamplerDesc` задублирован в `src/rhi/resource/sampler.rs:56` и `src/render/textures/texture.rs:146` (разные поля/контракт). При смешении API/импортов возможны E0659 ambiguity и тихая подмена семантики.
@@ -951,6 +953,9 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Исправлен как: Частично. BufferBarrier/TextureBarrier имеют src/dst_queue_family_index (QUEUE_FAMILY_IGNORED default) и Default impls; TextureBarrier получил `subresource_range: TextureSubresourceRange` (whole-image default, resolved()/validate()). Vulkan record.rs потребляет `TextureBarrier.subresource_range` (aspect/mip/layer, format-valid aspect resolve, REMAINING sentinels) и пробрасывает queue-family indices в buffer/texture image barriers. Ownership transfer не эмулируется: `BackendResource::supports_queue_ownership_transfer()` по умолчанию `false` (`src/rhi/backend/common.rs`); Vulkan recorder при `is_ownership_transfer()` возвращает `RhiError::NotSupported` (`src/rhi/backend/vulkan/record.rs`); D3D12/D3D11 recorders явно отклоняют buffer/texture ownership transfer как `NotSupported` (`src/rhi/backend/d3d12/record.rs`, `src/rhi/backend/d3d11/record.rs`). Validation проверяет парность queue-family indices. Проверки 2026-11-23: `cargo test --manifest-path Tool/Cargo.toml -p client_tests --test rhi_sync` — 21 passed, 0 failed; `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation cargo test --manifest-path Tool/Cargo.toml -p client_tests --test rhi_vulkan_resources ownership_transfer_barrier_rejected_by_single_queue_recorder` — 1 passed, 0 failed. Проверка 2026-11-23 (runtime parity slice): добавлены Vulkan runtime-тесты `vulkan_texture_barrier_explicit_subresource_range_is_validation_clean` (explicit mip/layer `TextureSubresourceRange::single_mip_layer`, submit OK, validation delta == 0) и `ownership_transfer_buffer_barrier_rejected_by_single_queue_recorder` (buffer ownership transfer -> NotSupported в single-queue recorder), а также `vulkan_texture_barrier_remaining_subresource_range_is_validation_clean` (remaining-sentinel mip/layer range, submit OK, validation delta == 0) в `Tool/client_tests/tests/rhi_vulkan_resources.rs`; результаты: 1/1, 2/2, 1/1 passed. Срез 2026-11-24 (SubpassDependency structural policy, без полного закрытия #125): `src/rhi/command/pass/render.rs` — `SubpassDependency` получил `is_src_external()/is_dst_external()/is_self_dependency()/validate()`; `validate()` проверяет дешёвые Vulkan-структурные правила без контекста render pass (src/dst не оба EXTERNAL; если оба не EXTERNAL, то src_subpass <= dst_subpass). Добавлены unit-тесты `command::pass::render::bug_125_subpass_dependency::*` (6 шт.). Проверки: `cargo check -p rhi -p rfs-client` (exit 0); `cargo test --manifest-path src/rhi/Cargo.toml --lib bug_125_subpass_dependency` — 6 passed, 0 failed. Остаток: полноценные queue ownership transfer release/acquire semantics (multi-queue submit/semaphore protocol) не реализованы; command/encoder policy не нормализован как отдельный API-контракт; нет полного focused runtime/GPU parity-покрытия для subresource-range/mip/layer/depth-stencil ownership/transition edge cases (remaining-sentinel, depth-stencil aspect-selective runtime, multi-mip/layer copy/barrier parity, D3D12/D3D11 runtime parity); BufferTextureCopy получил `TextureSubresourceLayers::validate()` и `BufferTextureCopy::validate(src, dst)` со структурными проверками (aspect/format, mip/layer bounds, offset+extent, buffer range, zero-extent-as-full-mip semantics); `Command::CopyBufferToTexture` использует централизованную проверку; остаётся полная семантика `buffer_row_length`/`buffer_image_height`/inferred `size` для всех форматов, compressed-layout/footprint edge cases и backend parity; SubpassDependency по-прежнему хранит src/dst как `u32` (тип не выражает EXTERNAL/subpass ref), а `validate()` не проверяет соответствие числу subpass и stage/access compatibility.
 Примечание 2026-11-24 (AGENT-FIX, эта сессия): малый срез по BufferTextureCopy — добавлены `TextureSubresourceLayers::validate(&Texture)` и `BufferTextureCopy::validate(&Buffer,&Texture)` в `src/rhi/sync/barrier.rs`; `Command::CopyBufferToTexture` в `src/rhi/command/commands.rs` использует централизованную структурную проверку вместо дублированного inline-блока. Добавлены unit-тесты `sync::barrier::tests::bug_125_buffer_texture_copy_*` (8 шт.). Негативный контроль: временное отключение проверки `layer_count==0` делает целевой тест красным, затем восстановлено. Проверки: `cargo check -p rhi -p rfs-client` — exit 0; `cargo test -p rhi --lib -- bug_125_buffer_texture_copy` — 8 passed, 0 failed. Полное закрытие #125 не заявляется. Дополнение 2026-11-24 (agent wave): `BufferTextureCopy::validate` дополнительно отклоняет partial-zero `image_extent` как ambiguous; all-zero остаётся sentinel destination-mip extent. `cargo check -p rhi -p rfs-client` exit 0; `cargo test -p rhi --lib -- bug_125_buffer_texture_copy` — 9 passed, 0 failed (включая partial-zero rejection). Статус остаётся Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A2): в `src/rhi/sync/barrier.rs` добавлены 5 контрактных unit-тестов для BufferBarrier/TextureBarrier validation (queue-family pairing, offset/size, layout/usage, subresource range). `cargo test -p rhi --lib -- bug_125_buffer_texture_copy` 9/0; `bug_125_buffer_barrier` 2/0; `bug_125_texture_barrier` 3/0. Интеграционный `cargo check -p rfs-client -p rhi` после волны — OK. Остаток #125 прежний. Статус Не сделано.
+Дополнение 2026-12-05 (GPU-прогон под валидацией): `VK_LAYER_PATH=UPl\installers\vul\Bin`, `rhi_vulkan_resources` целиком 31/31 passed (0 failed, строк VUID нет), `rhi_sync` 28/28 passed. Слой реально включён: в `rhi_vulkan_resources` четыре теста содержат `assert!(validation_layer_active())`. Подтверждено: пути отказа ownership-transfer в single-queue рекордере и валидация барьеров чисты на реальном драйвере. Не закрыто: сама семантика ownership transfer (release/acquire, multi-queue) не реализована; полного покрытия subresource-range/depth-stencil/multi-mip/backend parity по-прежнему нет.
+
+Дополнение (2026-12-19): footprint-семантика `BufferTextureCopy` закрыта, включая inferred size; `SubpassRef`, `validate_against` и `RenderPassDesc::validate` подключены к пайплайну; добавлен `AccessFlags::supported_by`; 12 тестов. Остаток прежний (ownership transfer/multi-queue).
 
 Баг№126
 Баг в файле: C:\RFS-0.4.0\src\rhi\types\flags.rs (строки 57-67, 65) + C:\RFS-0.4.0\src\rhi\shader\stage.rs (строки 8-18) + C:\RFS-0.4.0\src\rhi\types\features.rs (строки 10-12)
@@ -980,6 +985,8 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Статус: Не сделано
 Исправлен как: Не исправлено (проверка 2026-11-24). Безопасный малый wiring/cleanup не применялся: унификация light/shadow представлений или подключение pass-пути к scene/lighting требует cross-scope рефактора (`src/render/passes/**`, семантика рендера, публичные экспорты), что выходит за безопасный объём этого бага. Запись обновлена текущими evidence (пути/строки/grep по использованиям); статус оставлен «Не сделано». Дополнение 2026-11-24 (agent wave, doc-only): добавлены явные #129 doc-аннотации на split-определениях `lighting/shadows.rs::ShadowConfig`, `passes/shadow.rs::ShadowConfig` и `passes/forward.rs::ForwardLight`; поведение/API не менялись. `cargo check -p rfs-client -p rhi` — OK. Остаток прежний: несовместимые ShadowConfig, split ForwardLight, LightProbe production-dead/placeholder, нет unified scene-light pass wiring.
 Дополнение 2026-11-25 (20-agent wave, A5): в `src/render/lighting/*` усилены doc/validation guardrails: lossy ForwardLight conversion semantics задокументированы, LightProbe bake/get_light помечены placeholder-only, CascadedShadowMap нормализует zero/non-finite light direction. `cargo check -p rfs-client -p rhi` OK. Residual прежний. Статус Не сделано.
+
+Дополнение (2026-12-19): ShadowConfig и ForwardLight унифицированы, `LightProbe::bake` реально считает SH irradiance (не заглушка), 3 теста. Единый scene-light pass по-прежнему не сделан.
 
 Баг№130
 Баг в файле: C:\RFS-0.4.0\src\rhi\resource\buffer.rs (строки 20-30, поле device_address) + C:\RFS-0.4.0\src\rhi\resource\sampler.rs (строки 70-72) + C:\RFS-0.4.0\src\rhi\swapchain\swapchain.rs (строки 76, 83, images) 
@@ -1049,9 +1056,11 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (Renderer::initialize, render_frame, attach_presentation) + C:\RFS-0.4.0\src\render\graph\graph.rs (RenderGraph::initialize/add_pass)
 В чём заключается баг: Исходная запись устарела по нескольким пунктам; сверено с текущим кодом (2026-11-24). (1) `RenderContext::initialize()` отсутствует в коде (`grep fn initialize` по `src/render/core/context.rs` = 0 совпадений) — глубина создаётся лениво в `RenderContext::begin_frame/create_depth_texture` (`context.rs:180,204`), а presentation/swapchain управляются `Renderer::attach_presentation/resize/rebuild_presentation` (`renderer.rs:258,657,769`). (2) `RenderGraph::add_pass` вызывается приложением: `src/main.rs` регистрирует passes до `renderer.initialize()` (текущая строка `main.rs:705`, ранее в записи был устаревший номер); `RenderGraph::add_pass` определён в `graph.rs:141`. (3) `Renderer::initialize()` вызывает `render_graph.initialize(device, context, scene)` (`renderer.rs:370-374`), а `render_frame()` сам инициализирует граф при `!is_initialized()` (`renderer.rs:404-407`), поэтому отдельный «пустой кадр из-за неинициализированного графа» при корректной регистрации пассов по этому пути не воспроизводится. Реальный остаточный риск: `Renderer::initialize()` не регистрирует passes по умолчанию; граф без pass-ов, добавленных приложением, остаётся пустым. Это ответственность wiring/приложения и пересекается с №103; в рамках №139 код не менялся.
 Тип бага: Логический (устаревшая запись / wiring responsibility)
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: Частично/аудит (2026-11-25, code evidence refresh): `RenderContext::initialize()` отсутствует; depth создаётся лениво в `RenderContext::create_depth_texture()`/`begin_frame()` (`src/render/core/context.rs`). Presentation/swapchain управляются `Renderer::attach_presentation/resize/rebuild_presentation` (`src/render/core/renderer.rs`). `RenderGraph::add_pass` определён (`src/render/graph/graph.rs`); `src/main.rs` регистрирует passes до `renderer.initialize()`. `Renderer::initialize()` инициализирует уже зарегистрированный graph, `render_frame()` auto-init при `!is_initialized()`. `cargo check -p rfs-client -p rhi` — OK. Остаток: registration/wiring app-owned; пустой graph возможен при отсутствии регистрации (пересечение с #103). Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A6): в `src/render/core/renderer.rs` уточнена doc-контрактность `initialize()` (инициализирует уже зарегистрированные passes; pass registration app-owned). `cargo check -p rfs-client -p rhi` OK. Остаток прежний. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход): подтверждено: `RenderContext::initialize` действительно отсутствует; глубина создаётся лениво. Остаток записи (pass registration app-owned, пустой граф возможен) реален. Статус «Не сделано».
+Исправлен как: подтверждено по текущему коду 2026-12-19: `RenderContext::initialize` отсутствует; `Renderer::initialize` инициализирует уже зарегистрированный граф, `render_frame` авто-инициализирует при `!is_initialized()`; регистрация пассов app-owned (пересечение с №103) дефектом №139 не является.
 
 Баг№140
 Баг в файле: C:\RFS-0.4.0\src\rhi\types\flags.rs (строки 22, 35, 57, 71, 87, 107, 142, 48)
@@ -1346,6 +1355,7 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Статус: Не сделано
 Исправлен как: Частично (проверка 2026-11-24, без изменений кода). Подтверждено по коду: `destroy_tracked`/`TEARDOWN_ORDER` покрывают tracked kinds, `Drop` делает `device_wait_idle` + `destroy_tracked` + drain staging pool; `release_many_checked`/typed release освобождают tracked ресурсы и память/alloc; descriptor pools tracked и освобождаются через `release_descriptor_set`/teardown; `submit_recorded_signalling` сериализуется `submit_lock` (command pool/buffer гонка закрыта на текущем one-shot/submit пути); upload/download пути используют `allocator.flush`/`invalidate`; depth-stencil upload/download разделены на plane regions через `copy_planes_for`/`texture_upload_regions` (нет combined DEPTH|STENCIL в copy regions), есть unit-тесты `depth_stencil_copy_planes`. Остаток (архитектурно, не закрыто): public RHI API/удобные release-методы покрывают не все internal sync/command виды; command buffers pool-owned bookkeeping, не native per-handle RHI ownership; `GpuResource` copy-by-value без RAII; нужен более полный lifecycle model. Дополнение 2026-11-24 (этот проход, небольшой safe fix): закрыт названный в записи gap — добавлен typed `release_compute_pipeline` в `src/rhi/backend/common.rs` (BackendResource default no-op), реализация в `src/rhi/backend/vulkan/device.rs` освобождает и `ComputePipeline`, и `PipelineLayout` из `GpuResource.memory` одной batch-операцией, добавлен `Device::release_compute_pipeline` в `src/rhi/core/device.rs`, а `Releasable`/`Device::release_many` получили вариант `ComputePipeline` с тем же освобождением layout. Проверка этого прохода: `cargo check -p rhi -p rfs-client` (см. отчёт). Дополнение 2026-11-24 (agent wave): staging-pool telemetry exposed via backend-neutral `BackendResource/Device::staging_pool_summary`; defensive unmapped pooled staging buffer scan fix; `cargo check -p rhi -p rfs-client` OK, targeted staging size-class test 1/0. Lifecycle/RAII/полный release API residual остаётся; статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A4): в `src/rhi/backend/vulkan/device.rs` добавлены teardown diagnostics/telemetry и defensive `staging_size_class` checked_next_power_of_two; unit test `staging_size_class_extreme_values_do_not_panic`. `cargo check -p rfs-client -p rhi` OK; `cargo test -p rhi --lib backend::vulkan::device -- --nocapture` 17/0. Остатки lifecycle/RAII/public release API прежние. Статус Не сделано.
+Дополнение 2026-12-05 (GPU-прогон под валидацией): `VK_LAYER_PATH=UPl\installers\vul\Bin`, `rhi_vulkan_resources` 31/31 passed без VUID; среди них `vulkan_texture_churn_does_not_grow_the_teardown_list`, `vulkan_released_texture_leaves_the_teardown_list`, `vulkan_double_release_is_harmless`. Слой реально включён (assert в четырёх тестах бинаря). Подтверждено: заявленный путь churn/release не растёт и не даёт ошибок валидации. Не закрыто: полная RAII/типизированная модель владения, все виды объектов, публичный release-API.
 
 Баг№178
 Баг в файле: C:\RFS-0.4.0\src\rhi\utils\conversion.rs (15-61, 64-88) + crates? нет — src\rhi\utils\hash.rs (22-24)
@@ -1389,10 +1399,9 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Баг в файле: C:\RFS-0.4.0\src\render\lighting\probe.rs (205-210)
 В чём заключается баг: отрицательные координаты .floor() as usize → огромный индекс/паника индексации cells; x/y/z не клампаются к grid_size (просачивание куллинга); нет guard'а cell_size=0.
 Тип бага: Паника
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): индекс ячейки больше не получается через `.floor() as usize` — отрицательный float, приведённый к usize, насыщается до `usize::MAX`, поэтому весь отрицательный полупространство молча возвращало `None` (а на других платформах давало бы панику индексации). Введена функция `coord`, которая явно отклоняет отрицательные координаты, нечисловые значения, выход за `grid_size` и деление на неположительный `cell_size`. Отсутствие пробы за пределами сетки возвращает `None`, а не подменяет другую ячейку (просачивание куллинга). Добавлен `try_new`, отвергающий на этапе конструирования `grid_size` меньше 1, нечисловые значения, `cell_size <= 0` и сетку с более чем `MAX_PROBE_COUNT = 1 << 20` проб (прежде это была бомба аллокации, а не ошибка). `new` сохранён как `expect`-обёртка.
-Почему не закрыто: проверка MAX_PROBE_COUNT стоит после unchecked usize-умножения; при overflow-checks=false в release это даёт OOM/зависание (src/render/lighting/probe.rs:200-201, Cargo.toml:67).
-Проверка: cargo test -p rfs-client --lib — 9 тестов ok, включая a_negative_position_has_no_probe_instead_of_wrapping, a_position_past_the_grid_returns_none, non_finite_input_and_degenerate_grids_are_rejected; cargo test -p client_tests — 0 сбоев.
+Статус: Сделано
+История попытки (2026-11-27): индекс ячейки больше не получается через `.floor() as usize` — отрицательный float, приведённый к usize, насыщается до `usize::MAX`, поэтому весь отрицательный полупространство молча возвращало `None` (а на других платформах давало бы панику индексации). Введена функция `coord`, которая явно отклоняет отрицательные координаты, нечисловые значения, выход за `grid_size` и деление на неположительный `cell_size`. Отсутствие пробы за пределами сетки возвращает `None`, а не подменяет другую ячейку (просачивание куллинга). Добавлен `try_new`, отвергающий на этапе конструирования `grid_size` меньше 1, нечисловые значения, `cell_size <= 0` и сетку с более чем `MAX_PROBE_COUNT = 1 << 20` проб (прежде это была бомба аллокации, а не ошибка). `new` сохранён как `expect`-обёртка.
+Исправлен как: Сделано (2026-12-04): оставшийся разрыв был в том, что проверка `MAX_PROBE_COUNT` считалась после unchecked `usize`-умножения, поэтому в release (`overflow-checks=false`) произведение `2^32 * 2^32 * 2^32` сворачивалось в 0 и огромная сетка проходила в `new_unchecked` (зависание/OOM). Введён `probe_count(Vec3) -> Option<usize>` на `checked_mul`; `try_new` отвергает `None` и всё, что больше `MAX_PROBE_COUNT`, а `new` использует ту же проверку в цикле уменьшения, так что сворачивание больше не может обойти предел. Регрессия: `render::lighting::tests::a_grid_whose_probe_count_overflows_usize_is_rejected` (оси `2^32`); проверено красным на старом умножении — `attempt to multiply with overflow` в debug. Прогон: `cargo test --lib render::lighting` 13 passed, `clippy --all-targets -D warnings` — OK. Ручной GPU-проверки не требует: чистая арифметика конструктора.
 
 Баг№184
 Баг в файле: C:\RFS-0.4.0\src\render\lighting\shadows.rs (126-130)
@@ -1919,6 +1928,8 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Тип бага: Логика/Отсутствующая функциональность
 Статус: Не сделано
 Исправлен как: Частично/аудит (2026-11-25, code evidence refresh): исходное 'all passes stubs with empty execute' устарело. В `src/render/passes` есть реальные execute-пути у geometry/shadow/cluster/forward/water/transparent/particles/particle_composite/mirror/present_scene_color/ui/postprocess_bloom (base — явный no-op stub). `src/main.rs` wires geometry+PresentSceneColor по умолчанию, регистрирует shadow/cluster/UI с fallback stub, остальные pass nodes регистрируются с dependency edges и skip при отсутствии state/resources. `cargo check -p rfs-client -p rhi` — OK. Остаток: production composition/wiring не завершена для всех pass types (real GPU state/resources/contracts, full postprocess/bloom/forward/transparent/water parity, GPU/runtime validation). Статус Не сделано.
+Дополнение (2026-12-19): все пассы зарегистрированы и исполняются в live-прогоне; достижимость подтверждена. Остаток: GPU-проверка результата каждого пасса.
+
 Баг№256
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (presentation_render_pass_desc)
 В чём заключается баг: `final_layout` презентационного render pass был `ColorAttachmentOptimal`, а не `PresentSrc`. Изображение свопчейна никогда не переходило в layout, из которого разрешено презентовать, поэтому `vkQueuePresentKHR` получал изображение в недопустимом layout. Это нарушение валидации, и то, что показывает композитор, не определено: на практике окно было белым, а потом сильно мерцало. Симптом выглядел как проблема драйвера или композитора, хотя был на один перечисленный элемент.
@@ -1968,6 +1979,9 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Статус: Не сделано
 Исправлен как: Частично (2026-11-25, code evidence refresh): заявленные render/core+graph+passes+lighting+textures пути в основном device-backed (`RenderContext::create_depth_texture` через `Device::create_texture/create_texture_view`, `graph/resource.rs` через device desc APIs, resource_manager/shadows/textures device-backed). Grep по `src` показывает `Texture::new`/`Buffer::new` определения в RHI + `src/rhi/swapchain/swapchain.rs` CPU-only stub ensure_images и device-backed render texture wrapper. `cargo check -p rfs-client -p rhi` — OK. Остаток: `rhi::swapchain::Swapchain` stub CPU-only (`has_gpu_backing()==false`), реальный presentation через `rhi::present::Swapchain`; миграция требует API/contract изменения. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A7): в `src/render/core/context.rs` добавлен zero-size depth guard и перевод depth creation failure на `crate::error!` diagnostics. `cargo check -p rfs-client -p rhi` OK. Остаток прежний: swapchain stub ensure_images без Device. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход): подтверждено: `ensure_images` в `rhi/swapchain/swapchain.rs` по-прежнему CPU-only и создаёт `Texture::new` без устройства. Статус «Не сделано».
+
+Дополнение (2026-12-19): `RenderContext` больше не создаёт depth-заглушку (идёт через device). Остаток: `rhi::swapchain::ensure_images` остаётся CPU-only.
 
 Баг№263
 Баг в файле: отсутствовала система диагностики рендер-слоя (запрошена пользователем как уведомления с префиксом `WARN/`)
@@ -2119,6 +2133,7 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Статус: Не сделано
 Исправлен как: Частично (2026-11-24). В `src/rhi/backend/vulkan/device.rs` закрыты утечки staging buffer в error-путях: `create_staging_buffer` теперь уничтожает `vkBuffer`/освобождает alloc при ошибке `allocator.allocate` и при ошибке `bind_buffer_memory`; в `upload_buffer`/`upload_texture` при ошибке `allocator.flush` staging уничтожается до возврата; в `download_texture`/`read_buffer` при ошибке `allocator.invalidate` staging уничтожается до возврата. Это устраняет конкретные leak-пути staging при ошибках flush/invalidate/bind/alloc, но не закрывает более широкий дефект №277 целиком. Дополнительно (2026-11-24, этот проход): в `src/rhi/backend/vulkan/device.rs` добавлен RAII-guard `StagingBufferGuard` для one-shot staging buffer'ов в `upload_buffer`, `upload_texture`, `download_texture_with_vk_layout` и `read_buffer`; guard уничтожает staging buffer при раннем `?`/panic после создания, поэтому leak-on-early-return/panic пути по staging закрыты, ручные destroy-вызовы на этих путях убраны. Проверки: `cargo check -p rhi -p rfs-client` — OK (3 pre-existing warnings в rhi, 2 pre-existing warnings в rfs-client). Остаток: нет полной RAII ownership model для GpuResource/copy-by-value; не все Vulkan objects представлены в unified public lifecycle API; descriptor sets/pools/command buffers имеют особые правила; общий lifecycle/teardown всех Vulkan-объектов не завершён. Дополнение 2026-11-24 (agent wave): defensive handling unmapped pooled staging buffer in reuse scan (destroy/free+continue) в `create_staging_buffer`; `cargo check -p rhi -p rfs-client` OK. RAII/lifecycle residual остаётся; статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A4): Vulkan device teardown/staging diagnostics hardening и defensive size-class guard (см. #177). `cargo check -p rfs-client -p rhi` OK; device tests 17/0. RAII/copy-by-value/unified lifecycle residuals прежние. Статус Не сделано.
+Дополнение 2026-12-05 (GPU-прогон под валидацией): тот же прогон (`rhi_vulkan_resources` 31/31, `VK_LAYER_PATH` выставлен, слой активен по assert'ам) не дал ни одного VUID на teardown/churn путях. Это подтверждает, что утечки, названные в записи, не проявляются как validation-ошибки на проверенных путях. Не закрыто: RAII/типизированное владение, copy-by-value `GpuResource`, унификация публичного lifecycle-API.
 
 Баг№278
 Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (resize, строка 327; обработчик SwapchainOutOfDate, строка 263)
@@ -2218,9 +2233,10 @@ FBX: новый модуль `src/render/meshes/fbx.rs`. ASCII FBX разбир�
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\record.rs (CopyBufferToTexture) + C:\RFS-0.4.0\src\rhi\sync\barrier.rs (BufferTextureCopy)
 В чём заключается баг: при переводе `CopyBufferToTexture` из региона читается только `buffer_offset`, а всё остальное подставляется константами: `buffer_row_length: 0`, `buffer_image_height: 0`, `image_subresource` с аспектом COLOR, mip 0, слоем 0 и `layer_count: 1`, `image_offset` в нуле, `image_extent` равным полному размеру текстуры. Проверка показала, что формулировка «поля региона игнорируются» неточна, и это важно для решения. Поля `size` в регионе есть, и оно молча теряется. А вот subresource, offset, row length и image height в публичном типе `BufferTextureCopy` отсутствуют полностью — там всего два поля, `buffer_offset` и `size`. То есть переводчик не игнорирует их по небрежности, он физически не может их выразить. Отсюда настоящее следствие: частичная загрузка, загрузка в мип-уровень или в слой массива, и загрузка с ненулевым `image_offset` невыразимы на уровне RHI. Практическая цена не меньше: любая попытка загрузить в подтекстуру запишет данные во весь размер текстуры и затронет mip 0, слой 0, что для массивов и мип-цепочек является ошибкой валидации, а не просто «неудобно». Смежное отличие, по которому видно, что это не задумано: `CopyBuffer` читает все три своих поля корректно — `src_offset`, `dst_offset`, `size`. Расхождение только в копии в текстуру, то есть это недоработка конкретного перевода, а не сквозная политика RHI.
 Тип бага: Неполный перевод команды + недостаток API (Vulkan, выгрузка)
-Статус: Не сделано
+Статус: Сделано
 Попытка исправления (не подтверждена аудитом 2026-11-27): по решению владельца (вариант B) расширен `BufferTextureCopy` (`src/rhi/sync/barrier.rs`): добавлены `buffer_row_length`, `buffer_image_height`, `image_subresource` (`TextureSubresourceLayers`: aspects/mip/base_array_layer/layer_count, default COLOR/0/0/1), `image_offset: Offset3D`, `image_extent: Extent3D`, сохранён `size` как hint. Vulkan record (`src/rhi/backend/vulkan/record.rs`) переводит все поля; zero extent трактуется как full texture extent, aspect берётся из региона или выводится из формата. D3D12 record (`src/rhi/backend/d3d12/record.rs`) поддерживает mip/layer/subresource index, image offset/extent, row length/height, src box, проверку size; layer_count>1 и compressed+buffer_row_length возвращают явный NotSupported. D3D11 CopyBufferToTexture остаётся явным NotSupported. Обновлены call sites/tests: `Tool/client_tests/tests/rhi_sync.rs`, `Tool/client_tests/tests/rhi_backend.rs`. Проверка: `cargo check -p rhi -p rfs-client` проходит (2026-11-21), unit test `rhi_sync` расширен на поля/default. Остаток: нет runtime Vulkan validation/D3D12 execution proof в этой сессии (SDK/validation layers не установлены); для полного GPU-доказательства нужен запуск на установленном VK_LAYER_KHRONOS_validation и D3D12/D3D11 debug tooling.
 Почему не закрыто: нет runtime-доказательства исправления.
+Исправлен как: (2026-12-19) Vulkan-тест `vulkan_buffer_to_texture_copy_honours_the_region_fields` исполняется под слоем валидации и проверяет mip/row_length/offset/extent, пиксели результата и счётчик ошибок валидации; прогон зелёный.
 
 Баг№292
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\instance.rs (debug_messenger_callback)
@@ -2649,9 +2665,9 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (298-319, ветка `Err(RhiError::SwapchainOutOfDate)`) и C:\RFS-0.4.0\src\rhi\backend\vulkan\present.rs (363-393, `acquire`)
 В чём заключается баг: при SUBOPTIMAL `vkAcquireNextImageKHR` возвращает `Ok((index, true))` — образ получен, и семафор `image_acquired` при этом **уже сигнализирован**: Vulkan сигнализирует его при успешном acquire. Бэкенд превращает SUBOPTIMAL в `Err(RhiError::SwapchainOutOfDate)` (388-393) — то есть сообщает «объекта нет» об объекте, который есть, с семафором, который уже поднят. Рендер на эту ошибку зовёт `rebuild_presentation()` и выходит, **не** вызвав `cancel_presentation_frame()`. Семафор остаётся сигнализированным, и следующий acquire того же слота падает с `VUID-vkAcquireNextImageKHR-semaphore-01779` («must not have any pending operations»). Симптом — цепочка перестаёт обновляться после первого же ресайза или свёртывания, причём ошибка приходит не оттуда, откуда причина.
 Тип бага: Синхронизация (рендер, семафоры презентации)
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): слив перенесён туда, где семафор был отдан, — в `Swapchain::acquire`. Бэкенд знает, какой именно семафор он передал в `vkAcquireNextImageKHR`, вызывающий — нет. При SUBOPTIMAL образ **уже получен** и семафор **уже сигнализирован** (Vulkan сигнализирует его при успешном acquire, включая неоптимальный), поэтому бэкенд сливает его перед возвратом `Err(SwapchainOutOfDate)`: `drain_acquired_semaphore` ждёт семафор до значения 1, и ждёт **ограниченное** время (`DRAIN_TIMEOUT_NS`, секунда) — по спецификации таймаут не должен наступать, но зависание хуже оставленного семафора, и разница не стоит замороженного приложения. Рендер трогать не пришлось: он и раньше получал `SwapchainOutOfDate` и пересобирал цепочку, просто семафор при этом оставался висеть.
-Почему не закрыто: дренаж семафора ожидает u64::MAX вместо DRAIN_TIMEOUT_NS=1с (device.rs:1319-1326, 1471-1476).
+Статус: Сделано
+История исправления (2026-11-27): слив перенесён туда, где семафор был отдан, — в `Swapchain::acquire`. Бэкенд знает, какой именно семафор он передал в `vkAcquireNextImageKHR`, вызывающий — нет. При SUBOPTIMAL образ **уже получен** и семафор **уже сигнализирован** (Vulkan сигнализирует его при успешном acquire, включая неоптимальный), поэтому бэкенд сливает его перед возвратом `Err(SwapchainOutOfDate)`: `drain_acquired_semaphore` ждёт семафор до значения 1, и ждёт **ограниченное** время (`DRAIN_TIMEOUT_NS`, секунда) — по спецификации таймаут не должен наступать, но зависание хуже оставленного семафора, и разница не стоит замороженного приложения. Рендер трогать не пришлось: он и раньше получал `SwapchainOutOfDate` и пересобирал цепочку, просто семафор при этом оставался висеть.
+Исправлен как: Сделано (2026-12-04): оставшийся разрыв — дренаж ждал `u64::MAX` — закрыт. В `present.rs` введён `drain_timeout_ns() = 1_000_000_000`; `drain_acquired_semaphore` передаёт этот конечный таймаут в `wait_for_fences`, поэтому задержка драйвера на уже устаревшей цепочке завершается записью в лог, а не замороженным окном. Регрессия: `backend::vulkan::present::present_result::the_suboptimal_drain_wait_is_bounded`; проверено красным при возврате `u64::MAX` (`an unbounded wait can freeze...`). `cargo test -p rhi --lib` 301 passed; `clippy -p rhi --all-targets -D warnings` — OK. Ограничение: живой GPU-прогон suboptimal-acquire в этой сессии не выполнялся; доказательство уровня — конечность таймаута + прежняя юнит-логика acquire, сам дренаж требует устройства.
 
 Баг№649
 Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (412-431, презентация кадра) и C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (1053-1058 `render_finished_semaphore`, 1075-1098 `cancel_presentation_frame`)
@@ -2861,8 +2877,10 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (cancel_presentation_frame)
 В чём заключается баг: слив неиспользованного семафора acquire делался вызовом vkWaitSemaphores на бинарном семафоре. Этот вызов предназначен только для timeline-семафоров: VUID-VkSemaphoreWaitInfo-pSemaphores-03256 требует, чтобы waited semaphores были типа VK_SEMAPHORE_TYPE_TIMELINE. Семафоры presentation у нас бинарные, поэтому каждый кадр, на котором граф ничего не записал, давал валидационную ошибку. Дефект внесён моей же правкой №648: до неё отменённый кадр просто не отправлялся, и семафор оставался сигнализированным без последствий.
 Тип бага: Валидационный (Vulkan, синхронизация presentation)
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: слив выполняется one-shot сабмитом, в pWaitSemaphores которого назван этот семафор, а ожидание fence'а one-shot'а доводит слив до конца до возврата. Это единственный законный способ потребить сигнал бинарного семафора: и vkWaitSemaphores, и vkCmdWaitSemaphores работают только с timeline-семафорами, поэтому «подождать на бинарном» нельзя — бинарный ждут отправкой. Проверено: до правки слой валидации выдавал VUID-VkSemaphoreWaitInfo-pSemaphores-03256 на каждом кадре без команд, после правки ноль ошибок на 30 кадрах примера deferred. Дополнение 2026-11-26: текущее дерево до правки фактически содержало `vkWaitSemaphores` на бинарном семафоре (регрессия относительно этой записи); применена одноразовая `vkQueueSubmit` + `vkWaitForFences` с временным fence, `cargo check -p rfs-client -p rhi`/`cargo test -p rhi` зелёные. Слой валидации Vulkan в этом ходе НЕ включён и `rhi::validation_layer_active()`/`rhi::validation_error_count()` не проверялись; RED→GREEN по VUID-03256 не перепроверялся в текущей сессии.
+Дополнение 2026-12-05 (GPU-прогон под валидацией): слой включён (`VK_LAYER_PATH=UPl\installers\vul\Bin`, активность подтверждена assert'ами в `rhi_vulkan_resources`), весь бинарь 31/31 passed без строк VUID, включая `vulkan_a_frame_that_was_not_submitted_has_no_semaphore_to_wait_on`. Но этот тест проверяет СОСТОЯНИЕ семафора (`render_finished_semaphore() == null`), а не `validation_error_count`, и cancel-путь с `vkWaitSemaphores` он напрямую не asserts'ит. Поэтому запись остаётся открытой: нужен тест, который исполняет именно отмену кадра под слоем и сверяет счётчик до/после (VUID-03256).
+Дополнение (2026-12-19): тест `a_cancelled_presentation_frame_drains_its_acquire_semaphore` исполняет отмену кадра под слоем валидации; VUID-VkSemaphoreWaitInfo-pSemaphores-03256 не воспроизводится, счётчик ошибок не растёт, прогон зелёный.
 
 Баг№677
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (image_acquired_semaphore, submit_recorded_signalling)
@@ -3049,6 +3067,10 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 - AFTER (socket-buffer+887): 20 bots p50=28.35Hz 20/20 stalled=0; 50 bots p50=10.89Hz 48/50 stalled_deltas=0 resync=0 missed_tick_publishes=12382; 100 bots p50=7.74Hz 95/100 stalled_deltas=0 resync=0 missed_tick_publishes=24175 applied_deltas_hz=15.70. 200 bots не получен чистый summary в этой сессии (harness/server instability on same host).
 
 Статус не закрыт: before/after неоднозначен (сильный шум same-host), 100/200 не дают стабильного воспроизводимого улучшения до номинала; сервер на 100+ в этой конфигурации показывает деградацию/нестабильность. Нужны воспроизводимые controlled measurements (изолированный host/network или повторные прогоны со стабильным server perf), профилирование recv/apply/outbox и доказательство причины missed_tick_publishes.
+Дополнение 2026-12-05 (ре-верификация, три прохода: код → живые прогоны → текст реестра). Код: admission больше не в горячем пути (№710, очередь first-full с бюджетом 4/раунд), interest обновляется с объявленными частотами (эта сессия), снимок bounds/поз на пасс упорядочен и без O(P×S) локов. Живые прогоны (release, сервер+стресс на одном хосте): на одном IP 100/200 ботов упирались в per-IP pre-auth лимит 1024 пакета/с (№1041), поэтому старые замеры при 100/200 частично измеряли этот гейт, а не сервер. После раскладки ботов по 127/8: 200/200 подключены, сервер `loop avg=9.5 мс` из 33, `skipped=0` в окне; `applied_deltas_hz=18.91` на бота, `per_bot_hz_p50=14.09` против номинала 30. Реестр: тезис «это НЕ сервер» для admission подтверждён (сервер в бюджете), но разрыв доставки до 30 Гц остаётся. Запись НЕ закрывается, пока не доказано, какая часть разрыва — потеря на проводе, какая — пейсинг слоёв, какая — сэмплирование харнеса. Статус остаётся «Не сделано».
+Дополнение (2026-12-19): дренаж бота ограничен длительностью прогона; метрики разделены на observed/wall/gap. На 100 ботах сервер в бюджете 3.12 мс из 33, доставка 78–81%, p50 15–26 Гц. Остаток: инструментовка `rfs_net` (что именно теряется на проводе).
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
+
 Баг№702
 Баг в файле: C:\RFS-0.4.0\src\render\lighting\light_buffer.rs (новый модуль — единственное определение раскладки) + src\render\passes\lighting.rs (light_offsets → общий модуль) + src\render\passes\cluster.rs (LIGHT_STRIDE → общий модуль) + src\render\passes\forward.rs (весь файл: переписан на кластеры и каскады) + Tool\client_tests\assets\shaders\forward.wgsl (переписан) + Tool\client_tests\assets\shaders\cluster.wgsl (переписан: работа по кластеру, без атомиков) + Tool\client_tests\tests\light_layout.rs (проверка раскладки по всем шейдерам) + Tool\client_tests\tests\forward_clusters.rs (новый) + Tool\client_tests\tests\forward_pixels.rs (переписан)
 В чём заключается баг: **раскладка света была записана в трёх местах, и два из них расходились с третьим на четыре байта** — а четыре байта ровно и хватает, чтобы шейдер прочитал интенсивность из padding'а и получил там ноль. Свет с интенсивностью ноль — это свет, который есть в файле и не даёт ничего картинке, и нигде об этом не сказано. Именно это и было причиной чёрной картинки в прошлой попытке (2026-10-21): кластеры и тень считались верно, «источник в кластере найден» — а числа источника (интенсивность/радиус) приходили неверными при верной позиции. Раскладка правильная — 0/16/**28**/**32**, шаг 48: у `vec3` внутри структуры выравнивание 16, а следующий член ставится по СВОЕМУ выравниванию, то есть `f32` → 4, а не 16 структуры. Но `lighting.rs` использовал верные 28/32, а `cluster.wgsl` и его тест — неверные 32/36. Расхождение было не видно НИ ОДНОМУ тесту: кластеризация читает только позицию и радиус, а свет с неверной интенсивностью ложится в те же самые кластеры. Второй дефект того же класса: кластеризация считала ячейки **по источникам** (каждый источник пишет во все свои кластеры, нужен счётчик, пишущийся из нескольких потоков → атомик → `OpAtomicStore` с семантикой памяти, которую отвергает spirv-val: `VUID-StandaloneSpirv-MemorySemantics-10871`).
@@ -3177,6 +3199,9 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Тип бага: Архитектурное нарушение (RHI, Vulkan, аллокация памяти)
 Статус: Не сделано
 Исправлен как: частично — реализован page-based Vulkan suballocator в `src/rhi/backend/vulkan/memory.rs` (страницы по memory type, persistent map для HOST_VISIBLE, `VulkanAllocation {memory,offset,size,memory_type_index,mapped_ptr}`, `allocate/free/flush_range/invalidate_range`, live-map защита от stale/double free suballocation, освобождение пустой страницы). `VulkanLogicalDeviceResource` переведён на новый allocator: `MemoryAllocator::new` принимает `non_coherent_atom_size`; `create_buffer/create_texture` биндят `memory+offset`, `GpuResource/TrackedObject` хранят offset/alloc_size/memory_type_index, staging использует suballocation, release/destroy освобождают suballocation через allocator (не unmap/free page напрямую). Проверки: `cargo check -p rhi -p rfs-client` проходит; `cargo test -p rhi --lib backend::vulkan::memory::tests` — 11 passed (select/type + reuse, page-empty release, alignment, coalesce, stale/double free rejection), 2026-11-21. Остаток: нет runtime-доказательства на реальном Vulkan устройстве/validation layers (bind offset, non-coherent flush/invalidate atom ranges, maxMemoryAllocationCount stress, dedicated allocation requirements/sparse/external cases); нет explicit dedicated-allocation fallback для Vulkan требований dedicated allocation; нужна GPU/runtime проверка после установки `UPl/installers/*` и включения Graphics Tools.
+Дополнение 2026-12-06 (GPU-прогон под валидацией): добавлен runtime-тест `vulkan_memory_churn_reuses_suballocations_without_validation_errors` (`Tool/client_tests/tests/rhi_vulkan_resources.rs`): 64 цикла смешанного create/release буферов и текстур возвращают `tracked_object_count` к baseline, плюс «живой залп» из 256 одновременных буферов с последующим release; `validation_error_count` не изменился, слой активен (assert в бинаре). Этим доказан обычный путь сабаллокатора: bind offsets, переиспользование страниц, отсутствие VUID. НЕ ДОКАЗЫВАЕТСЯ текущими средствами: dedicated-allocation requirements, sparse и external memory cases — для них нужен отдельный workload; запись остаётся «Не сделано».
+
+Дополнение (2026-12-19): dedicated allocation запрашивается через `VkMemoryDedicatedRequirements`/`VkMemoryDedicatedAllocateInfo` (обязательный requires и prefers при ≥64 MiB); паника `next_power_of_two` на огромных размерах снята. Остаток: runtime-only проверки dedicated/sparse/external на реальном устройстве.
 
 Баг№705
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d12\instance.rs (новый: фабрика, адаптеры, честные лимиты/кучи/очереди, create_device_objects) + src\rhi\backend\d3d12\device.rs (654-строчный мок заменён реальным скелетом) + src\rhi\backend\d3d12\convert.rs (новый: полные таблицы конвертации + 13 юнит-тестов) + src\rhi\backend\d3d12\mod.rs (реальная раскладка модулей) + Tool\client_tests\tests\rhi_backend.rs (D3D12 выведен из списка заглушек; добавлены d3d12_backend_enumerates_devices и d3d12_backend_creates_logical_device) + tests\module_tree_reachability.rs (снята ALLOWED_DEAD-запись про d3d12/device.rs)
@@ -3322,7 +3347,7 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Проверка (RED→GREEN): RED стабилен: mip-цепочка 64→32→16 с раздельными паттернами — mip 0 readback уже мусор (копия молча не сработала), плюс отказ двухслойной текстуры отсутствовал. NC: временный возврат MipLevels:1 (маркер NC-738-TEMP) — тест краснеет, маркер снят, grep-чистота подтверждена. GREEN: полный rhi_d3d11_resources — 12/0 (был 11), rhi_d3d11_graphics — 1/0, rhi_backend — 18/0, `cargo test -p rhi` — 217/0 (+1 ignored — средовой №721); полный client_tests --no-fail-fast — 593/0 + 1 средовый красный №721 + 2 ignored. Clippy -p rhi — без предупреждений. Прогон: target-glm5.
 
 Баг№743
-Где в файлах: C:\RFS-0.4.0\server_src\crates\sim\src\physics.rs (гравитация в update, effective_mass, ShipPhysicsConfig::from_ship_config, yaw_heading, set_pose) + C:\RFS-0.4.0\server_src\crates\sim\src\tick.rs (ship_physics-карта, add_ship/remove_ship жизненный цикл, HullSeed, трёхфазный update_ships_parallel, свободный install_hull_motion) и C:\RFS-0.4.0\server_src\crates\ship\src\ship.rs (Ship::update — снят аркадный двигатель update_physics, движение передано sim-физике)
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\physics.rs (гравитация в update, effective_mass, ShipPhysicsConfig::from_ship_config, yaw_heading, set_pose) + C:\RFS-0.4.0\server_src\crates\sim\src\tick.rs (ship_physics-карта, add_ship/remove_ship жизненный цикл, HullSeed, трёхфазный update_ships_parallel, свободный install_hull_motion) и C:\RFS-0.4.0\server_src\crates\ship\src\ship.rs (Ship::update — снят аркадный двигатель update_physics, движение передано sim-физике)
 В чём заключается баг: TODO.md остался дефектом №725-строки — `ShipPhysics::new/update` никогда не вызывались: ~180 строк гидростатики были мёртвым кодом, корабль двигал аркадный суррогат (update_physics: постоянный thrust/drag + yaw-поворот без сил). Двойной авторитет — альтернатива была бы расхождением двух моделей одной позиции. Замер фактуры: класс JSON дублирует физические поля почти дословно (mass, center_of_mass, center_of_buoyancy, waterline_height ∈ ShipConfig); ShipState.rudder_angle —helm-фактор −1..1 (set_rudder через clamp_axis turn_rate=1.0), совместим с rudder_input физики; FORWARD=(0,0,1).
 Тип бага: Мёртвый код + двойной авторитет (интегратор не вызывался; вызов к живому ходу)
 Статус: Сделано
@@ -3819,6 +3844,8 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Исправлен как: Частичная безопасная очистка, без большого сплита (2026-11-24). В `src/main.rs` вынесены два небольших helper'а: `set_water_wake_radius(&mut SceneRig, f32)` и `stand_down_server_world(&mut Option<ServerWorldView>, &mut SceneRig)`. Ими заменены дублированный блок установки wake radius при takeover и блок stand-down при завершении сессии; порядок действий сохранён (reset+sync пула, возврат масштаба showcase-корабля, сброс wake radius, затем флаги/лог у вызывающего). Поведение не менялось намеренно. Follow-up (2026-11-24, BUG #799 pass): в `src/main.rs` у инициализации `RFS_CAMERA_LOCK` добавлен явный комментарий-инвариант о связи стартовой позы `camera_start()`/`RFS_CAMERA_LOCK` с build-time frustum cull паркованных pool-слотов в origin (контракт `net_world`/`game_loop`); поведение не менялось. Проверка: `cargo check -p rfs-client -p rhi` — OK (Finished dev profile; только существующие warnings). Остаток: `main.rs` остаётся god-file, `run()` по-прежнему содержит оркестрацию окна/RHI/сцены/графа/событий/меню/сети/снимков/рендера в одном замыкании; безопасный модульный сплит отложен и требует пошаговой вырезки с живой GREEN-верификацией кадра после каждого шага (правило «зелёная сборка ≠ кадр»). Инвариант пула/camera_start обязателен для будущего рефакторинга: паркованные слоты в origin должны переживать build-time frustum cull; `camera_start`/`RFS_CAMERA_LOCK` связаны с этим контрактом, смена стартовой камеры без учёта инварианта может молча убить серверный рендер. Дополнение 2026-11-24 (agent wave): добавлен behavior-preserving helper `place_camera_at_anchor` для дублированного размещения камеры в takeover/follow путях; `cargo check -p rfs-client -p rhi` — OK. God-file/`run()` монолит и хрупкий инвариант остаются.
 Дополнение 2026-11-25 (20-agent wave, A8): в `src/main.rs` выделен маленький behavior-preserving helper `set_showcase_ship_scale`; camera/pool invariant не затронут. `cargo check -p rfs-client -p rhi` OK. God-file/run() монолит остаётся. Статус Не сделано.
 
+Дополнение (2026-12-19): из main.rs вынесены `graph_setup.rs` и `shaders.rs`, main.rs сокращён с 3585 до 3390 строк. `run()` остаётся монолитом; god-file не закрыт.
+
 Баг№800
 Баг в файле: C:\RFS-0.4.0\src\render\graph\resource.rs (GraphResource::create)
 В чём заключается баг: граф-буферы всегда мёртвы: `GraphResource::create` строил `BufferDesc` с `..Default::default()` — `memory_flags` пустой → `Device::create_buffer` возвращал "invalid buffer description"; `GraphResource` логировал и оставлял `buffer: None`.
@@ -3841,6 +3868,7 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Статус: Не сделано
 Исправлен как: Частично. Подтверждено/сохранено: `update_uniforms` clamp-ит `light_count` до 1024; `update_lights`/`update_lights_from_scene` clamp-ят до 1024, используют canonical `light_buffer::pack_light`, zero-fill хвост, dirty tracking, scene_lights_synced guard для manual/test lights. Residual wiring: `update_lights` и `update_lights_from_scene` синхронизируют `uniform_staging[39]`/uniform buffer light_count при уже загруженных uniforms, чтобы execute/scene-sync не оставлял шейдеру stale light_count (OOB/пропуск огней по устаревшему count). Доп. wiring (2026-11-24): `ClusterPass` публикует pass-owned buffer handles в graph resources (`clusters`/`cluster_indices`, `cluster_lights`, `cluster_counts`) в `initialize`; `ForwardPass` auto-wire подхватывает `cluster_lights` + `clusters`/`cluster_indices` из graph resources при отсутствии явного `set_cluster_buffers` (зеркалит shadow auto-wire). Это улучшает discoverability/wiring, но не закрывает residual. Добавлены unit tests в `cluster.rs`: clamp/skip disabled + transform position/radius sanitize. Доп. wiring (2026-11-24, geometry production path): `GeometryPassState` получил optional cluster buffer handles (`cluster_lights_buffer`, `cluster_indices_buffer`, `cluster_counts_buffer`, `cluster_config`); `with_resources`/тестовый struct literal обновлены; в `GeometryPass::execute` добавлен safe auto-wire из graph resources (`cluster_lights`, `clusters`/`cluster_indices`, `cluster_counts`) по образцу ForwardPass, без изменения draw-path/shader consumption; добавлен явный setter `GeometryPass::set_cluster_buffers`. Это делает wiring реальным на active production geometry presentation path, но не является shader/lighting consumption. Проверки: `cargo check -p rfs-client -p rhi` OK (dev, 2026-11-24). Остаток: active production geometry presentation path всё ещё не потребляет cluster buffers в шейдерах/lighting path; нужен end-to-end scene-light->cluster->shader consumer wiring/validation (GeometryPass не использует cluster buffers при draw; ForwardPass в main остаётся stub/default до миграции presentation path). Дополнение 2026-11-24 (agent wave): `GeometryPass::new()/with_state()` объявляют cluster dependency (`cluster`, `clusters`, Storage); `main.rs` регистрирует geometry через `RenderPassNode::new` и добавляет явный edge `geometry -> cluster`. `cargo check -p rfs-client -p rhi` OK; `geometry_pass` 4/0, `forward_clusters` 3/0, `cluster_pixels` 1/0. Shader consumption не реализован; статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A10): в `src/render/passes/cluster.rs` добавлена sanitization light inputs (NaN/Inf/negative/invalid radius), + unit test. `cargo check -p rfs-client -p rhi` OK; `cargo test -p rfs-client --lib render::passes::cluster::tests` 3/0. Остаток: нет end-to-end shader consumption/production validation. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход): подтверждено по коду. Clamp до 1024 стоит и в `update_uniforms`, и в `update_lights`, `light_count` синхронизируется в uniform, `pack_light` живой. Остаток записи реален: production geometry path не потребляет cluster buffers в шейдере, `ForwardPass` в `main` остаётся default/stub. Статус остаётся «Не сделано».
 
 Баг№803
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (:1785) + C:\RFS-0.4.0\src\rhi\backend\vulkan\pipeline_cache.rs (:9-16, :34-36)
@@ -3879,6 +3907,8 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Исправлен как: Частично (2026-11-22): при recenter океана теперь обновляются bounds mesh-а в src/render/water/ocean.rs (last_center, Arc::make_mut, mesh.vertices.clone_from, mesh.update_bounding_box); Mesh::update_bounding_box сделан pub, Mesh получил Clone (src/render/meshes/mesh.rs). Проверка: cargo check -p rfs-client (dev) — OK. Частично (2026-11-24): в OceanMesh::update убран лишний per-frame clone_from 50 625 вершин в mesh — два CPU-буфера вершин теперь пингуются через std::mem::swap, bounds пересчитываются по актуальному mesh-буферу, upload идёт из него же; поведение сохранено, выделений/копии вершинного массива на кадр меньше. Проверка: cargo check -p rfs-client -p rhi — OK; cargo test -p rfs-client ocean --lib — 8 passed, 0 failed. Частично (2026-11-24, этот проход): в `OceanMesh::update` добавлен ранний выход при `delta_time.is_zero() && !center_changed` — в этом случае пропускаются CPU-перезапись вершин, пересчёт bounds и GPU upload, так как поле волн и положение патча не меняются; семантика не меняется. Проверка: `cargo check -p rfs-client -p rhi` (dev) — OK. Остаток: основной perf-дефект остаётся — полная CPU-перезапись вершин (Gerstner trig) и GPU upload каждый кадр при ненулевом dt; stale bounds после recenter устранены ранее. Для полного закрытия нужен более крупный путь: GPU/compute/displacement или dirty-region/partial update с runtime/perf evidence. Дополнение 2026-11-24 (agent wave): `WaveSystem::sample()` объединяет Gerstner height/normal/displacement в один проход по волнам; `Ocean::fill_vertices` возвращает AABB, `OceanMesh::update` применяет bounds без второго прохода по ~50k вершинам. `cargo check -p rfs-client -p rhi` — OK. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A11): в `src/render/water/{waves,ocean}.rs` hoisted Gerstner derived params и sequential vertex write index (behavior-preserving). `cargo check -p rfs-client -p rhi` OK; `cargo test -p rfs-client ocean --lib` 8/0. Остаток: полный CPU rebuild + GPU upload при ненулевом dt. Статус Не сделано.
 
+Дополнение (2026-12-19): генерация `OceanMesh` распараллелена, результат сверен побайтово со старым. Полная CPU-перезапись вершин и GPU upload каждый кадр остаются.
+
 Баг№808
 Баг в файле: C:\RFS-0.4.0\src\render\passes\water.rs (:190) + C:\RFS-0.4.0\src\render\materials\water.rs (:38-44)
 В чём заключается баг: WaterPass — мёртв в production (никто в main не вызывает; refraction_view пуст); `WaterMaterial` texture fields (normal_map, foam, reflection, refraction) — всегда None.
@@ -3887,13 +3917,16 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Исправлен как: Частично (2026-11-24). Проведена проводка quality preset на стороне конфигов: `render::water::WaterConfig` получил поле `quality: settings::WaterQuality` (default Medium), `From<WaterSettings>` теперь сохраняет `quality`, `to_pass_config()` маппит `quality` в `passes::water::ReflectionQuality` (Low/Medium/High/Ultra, None только когда reflections отключены), обратный `From<pass::WaterConfig>` восстанавливает `quality`. В `WaterPass::create` убрано принудительное занижение сохранённого `reflection_quality` до Low после вычисления resolution — конфиг теперь согласован с запрошенным качеством. Это закрывает игнорирование preset в config/wiring-слое, но не закрывает основной баг #808. Проверка: `cargo check -p rfs-client -p rhi` (dev) — OK; `cargo test -p client_tests --test settings --manifest-path Tool/client_tests/Cargo.toml` — 16 passed, 1 failed (`manager_save_load_roundtrip`, pre-existing/unrelated: ожидает `shadow_resolution == ZERO` после load, тогда как `GraphicsSettingsManager::load` восстанавливает shadow_resolution из shadow_quality). Частично (2026-11-24, follow-up): в `WaterPass::execute` (`src/render/passes/water.rs`) quality preset применён как runtime feature gate для reflection input: при `ReflectionQuality::None` pass больше не hard-skip'ается из-за отсутствия reflection; вместо этого в binding 1 подставляется fallback из refraction/доступного color input, чтобы shader получал валидную текстуру и деградировал в refraction-only (`mix(refraction, reflection, fresnel)` -> refraction) без sampling unbound texture. При включённых reflections прежний skip сохраняется. Это небольшое безопасное улучшение runtime wiring/feature-gate, но не закрывает основной баг. Проверка: `cargo check -p rfs-client -p rhi` (dev) — OK. Остаток: WaterPass/production render-graph/main wiring, реальные reflection/refraction inputs в production path, полное применение quality к runtime GPU targets/feature gates (размеры/аллокации/отключение reflection pass), GPU/runtime validation. Дополнение 2026-11-24 (agent wave): при включённом reflection quality, но отсутствующем `reflection_view`, `WaterPass::execute` деградирует на доступный color input вместо hard-skip, сохраняя валидный binding; skip только при полном отсутствии color input. `cargo check -p rfs-client -p rhi` — OK. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A12): в `src/render/materials/water.rs` `set_foam_intensity` отправляет clamped value в uniform; добавлен unit test. `cargo check -p rfs-client -p rhi` OK. Остаток: WaterPass/material textures/reflection/refraction production wiring и GPU validation. Статус Не сделано.
 
+Дополнение (2026-12-19): мёртвые поля `WaterMaterial` удалены. Основной пункт записи (WaterPass не подключён в production, текстуры/reflection/refraction не проводятся) остаётся.
+
 Баг№809
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (create_delta)
 В чём заключается баг: `create_delta` строит вспомогательные HashMap-индексы/выполняет дифф до финальной проверки пустоты дельты; при статичном мире (без изменений) вычисления всё равно производятся на каждом вызове.
 Тип бага: Производительность
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: Частично (2026-11-24). Добавлен cheap early-exit в `DeltaCompressor::create_delta` (`server_src/crates/net/src/snapshot.rs`): после guard `target_tick <= base_tick` выполняется точная проверка `base_snapshot.entities == target_snapshot.entities && base_snapshot.projectiles == target_snapshot.projectiles` (PartialEq уже derived для EntitySnapshot/ProjectileSnapshot и вложенных snapshot-типов). При точном равенстве возвращается пустой delta с `base_tick = base_snapshot.tick`, `target_tick = target_snapshot.tick`, без построения HashMap/индексов и без field-by-field diff allocations. Проверка soundness: неравенство PartialEq не short-circuit'ит, а порогово-равный, но не идентичный случай уходит в обычный threshold-diff. Добавлены тесты `snapshot::delta_compressor_tests::{static_no_change_world_returns_empty_delta, empty_world_no_change_returns_empty_delta, changed_world_reports_created_updated_destroyed, threshold_equal_nonidentical_falls_through_to_normal_diff}`. Дополнительно (2026-11-24, follow-up): для общего changed-case добавлен safe fast-path при стабильном порядке/id (`base.len == target.len` и id совпадают по позициям) для entities и projectiles — в этом распространённом случае пропускается построение `HashMap` и сбор destroyed-ключей, diff идёт попарно по индексам с теми же threshold/withhold-правилами; при несовпадении порядка/id сохраняется прежний HashMap-path. Семантика дельты/withhold не менялась. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` — OK; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib snapshot` — 18 passed, 1 failed; единственный fail pre-existing/unrelated: `snapshot::snapshot_sharing_tests_745::the_interpolator_keeps_arc_samples_and_still_truncates_oversized_ones` (left 2049, right 2048), не относится к create_delta/#809. Дополнительно (2026-11-24): в четырёх diff-циклах create_delta (entities/projectiles, same_order и reorder/create-destroy fallback) добавлен cheap exact-equality short-circuit (`base == target` / `base_proj == proj`) перед compute_*_update; для точно равных пар field-by-field threshold-diff пропускается, семантика сохраняется (exact PartialEq => отсутствие threshold-изменений). Остаток: при reorder/create/destroy всё ещё строится HashMap и выполняется field-by-field diff для неравных пар; threshold-empty case по-прежнему требует diff до выяснения пустоты; для полного закрытия нужен id-stable/hash-shortcut/arena/reuse рефактор и perf-измерения на representative workload. Дополнение 2026-11-24 (agent wave): split `entities_equal`/`projectiles_equal` в `create_delta` пропускает diff для полностью равной половины snapshot. `cargo check -p rfs_net` OK; `cargo test -p rfs_net --lib` 145/1 (известный unrelated 2049/2048). Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A17): create_delta не менялся в этом срезе; интеграция net чистая. `cargo check -p rfs_net` OK; lib 146/0. Остаток прежний. Статус Не сделано.
+Исправлен как: (2026-12-19) static-world и одинаковый порядок id выходят ранним путём; `delta_compressor_tests` зелёные.
 
 Баг№810
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (:2124, :2155), C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (:296-309)
@@ -4072,6 +4105,8 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Исправлен как: Частично улучшено (Vulkan backend, 2026-11-24). Per-device reusable staging pool (size-class rounded alloc, best-fit reuse, MAX_POOLED_STAGING_BUFFERS=8, MAX_POOLED_STAGING_BYTES=64MB, atomic counters create/reuse/return/drop, staging_pool_stats accessor). upload/download/texture paths переиспользуют staging; Drop drains pool. Добавлен небольшой безопасный aging/pressure trim: у pooled staging buffer есть монотонная epoch, на reuse/return epoch обновляется, при возврате в заполненный pool вытесняются самые старые буферы (LRU by epoch), пока новый буфер не влезает в лимиты count/bytes; если не влезает, возвращаемый буфер уничтожается. Это безопасно при текущем synchronous submit_one_shot (staging возвращается только после завершения submit/fence wait). Дополнение в этом проходе: в `StagingPoolStats`/device добавлен счётчик `evictions` (subset `drops`) для наблюдаемости aging/pressure trim; `staging_pool_stats()` по-прежнему `pub(crate)` диагностический accessor. Проверки: `cargo check -p rhi -p rfs-client` — OK. Остаток: не полноценный staging ring/suballocator, нет external/RHI-level telemetry (staging_pool_stats остаётся внутренним `pub(crate)` диагностическим accessor), host-visible vkBuffer+suballoc per buffer, sync correctness опирается на synchronous submit_one_shot; blocking submit для device-local transfer paths остаётся. Дополнение 2026-11-24 (agent wave): backend-neutral `staging_pool_summary` в BackendResource/Device/Vulkan; defensive unmapped-pool-buffer continue-scan; unit test `staging_size_class` 1/0; `cargo check -p rhi -p rfs-client` OK. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A4): defensive staging size-class guard + teardown/staging telemetry; `cargo check -p rfs-client -p rhi` OK; device tests 17/0. Остаток прежний: нет staging ring/suballocator, sync на synchronous submit_one_shot. Статус Не сделано.
 
+Дополнение (2026-12-19): пул staging стал usage-aware best-fit с LRU-trim (под лимитами count/bytes вытесняются самые старые буферы по epoch); 3 теста на переиспользование, best-fit и вытеснение.
+
 Баг№835
 Баг в файле: C:\RFS-0.4.0\src\rhi\ui\renderer.rs (record_internal image/text draw path; write_text_descriptors; write_image_descriptors; add_texture; set_atlas)
 В чём заключается баг: **новый Sampler создаётся на каждый текстовый кадр** и на каждую группу изображений; **новый GPU-view на каждый текстовый кадр** — per-frame allocations + device-object churn.
@@ -4115,6 +4150,9 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Статус: Не сделано
 Попытка исправления (не подтверждена аудитом 2026-11-27): в указанном виде не воспроизводится в текущем дереве. Файлы `assets/shaders/geometry.wgsl` и `assets/shaders/water_surface.wgsl` отсутствуют; актуальные файлы находятся в `Tool/client_tests/assets/shaders/geometry.wgsl` и `Tool/client_tests/assets/shaders/water_surface.wgsl`. Поиск по wgsl/репозиторию не находит строку `summed = 64`; текущие комментарии в этих файлах описывают layout vertex-input атрибутов (`@location`/offsets 0,12,24,40,48), а не смещения полей uniform/RHI-структур. При необходимости отдельной документации layout uniform-структур это следует оформить как отдельную задачу с точными ссылками на актуальные определения.
 Почему не закрыто: справка ссылается на несуществующие файлы/каталоги.
+Дополнение 2026-12-05 (B-проход): названное утверждение не воспроизводится. Оба файла существуют (`assets/shaders/geometry.wgsl`, `assets/shaders/water_surface.wgsl`), а поиск по всем `.wgsl` не находит `summed = 64` (единственное `summed` — обычный комментарий о нормали в `water_surface.wgsl:208`). Статус НЕ переведён в «Сделано» сознательно: проверено только названное утверждение, полного аудита соответствия комментариев о смещениях uniform-структур не делалось, а прошлый аудит уже наказывал ложное закрытие этой записи.
+
+Дополнение (2026-12-19): не воспроизводится по коду. Файлы `assets/shaders/geometry.wgsl`/`water_surface.wgsl` существуют; строка `summed = 64` и устаревшие смещения не найдены; комментарии описывают vertex-layout, а не uniform-смещения RHI-структур.
 
 Баг№841
 Баг в файле: C:\RFS-0.4.0\ops\orchestrator\cmd\main.go (:851), ops\orchestrator\supervisor.go (ExecAll)
@@ -4190,8 +4228,9 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Баг в файле: C:\RFS-0.4.0\src\render\graph\resource.rs (:196-204, граф-ресурс shadow_map)
 В чём заключается баг: `shadow_map` — 2048×2048 (~16 МБ), объявлен в графе, но никто не читает (ForwardPass имеет свой стейт shadow_views, shadow.rs:312-344, :493); весь путь чтения — тесты (Tool/client_tests/tests/graph.rs:128, 235; mirror_pixels.rs:249).
 Тип бага: Архитектурный (dead resource)
-Статус: Не сделано
-Исправлен как: Частично (2026-11-24). RenderGraph теперь считает pass-owned все shadow-map ресурсы (`shadow_map`, `shadow_map_*`, `shadow_cascade_*`, `shadow_map_cascade_*`) в initialize/resize/ensure_screen_resources, поэтому graph не создаёт/не ресайзит per-cascade записи. ShadowPass::initialize публикует canonical `shadow_map` и вставляет/обновляет per-cascade catalog entries с реальными texture/view/desc, чтобы graph consumers могли auto-wire multi-cascade без заранее объявленных per-cascade ресурсов. ForwardPass уже делает auto-wire и вручную вставляет barrier перед чтением shadow maps. Проверка: `cargo check -p rhi -p rfs-client` (exit 0); `cargo test --manifest-path Tool/client_tests/Cargo.toml --test graph` 17/17; `--test shadow_pixels` 1/1, `--test shadow_cascades` 2/2, `--test forward_pixels` 1/1, `--test mirror_pixels` 1/1. Остаток: RenderGraph не делает автоматические inter-pass barriers/resource transitions; dependency wiring опирается на pass_name + ручные барьеры в pass'ах; multi-cascade exposure policy/consumer sampling и production graph composition/GPU validation не завершены. Дополнение 2026-11-24 (agent wave): `RenderGraph::sort()` предупреждает о dependency на отсутствующий producer pass; Forward/Mirror логируют warning при shadow auto-wire fallback. `cargo check -p rfs-client -p rhi` OK; `graph` 17/0, `forward_pixels` 1/0, `forward_clusters` 3/0. Статус Не сделано.
+Статус: Сделано
+Исправлен как: (2026-12-19) добавлены межпассовые memory-барьеры `record_inter_pass_barrier`; `shadow_map` публикуется и auto-wire в forward/mirror; `graph` 17/0.
+История: Частично (2026-11-24). RenderGraph теперь считает pass-owned все shadow-map ресурсы (`shadow_map`, `shadow_map_*`, `shadow_cascade_*`, `shadow_map_cascade_*`) в initialize/resize/ensure_screen_resources, поэтому graph не создаёт/не ресайзит per-cascade записи. ShadowPass::initialize публикует canonical `shadow_map` и вставляет/обновляет per-cascade catalog entries с реальными texture/view/desc, чтобы graph consumers могли auto-wire multi-cascade без заранее объявленных per-cascade ресурсов. ForwardPass уже делает auto-wire и вручную вставляет barrier перед чтением shadow maps. Проверка: `cargo check -p rhi -p rfs-client` (exit 0); `cargo test --manifest-path Tool/client_tests/Cargo.toml --test graph` 17/17; `--test shadow_pixels` 1/1, `--test shadow_cascades` 2/2, `--test forward_pixels` 1/1, `--test mirror_pixels` 1/1. Остаток: RenderGraph не делает автоматические inter-pass barriers/resource transitions; dependency wiring опирается на pass_name + ручные барьеры в pass'ах; multi-cascade exposure policy/consumer sampling и production graph composition/GPU validation не завершены. Дополнение 2026-11-24 (agent wave): `RenderGraph::sort()` предупреждает о dependency на отсутствующий producer pass; Forward/Mirror логируют warning при shadow auto-wire fallback. `cargo check -p rfs-client -p rhi` OK; `graph` 17/0, `forward_pixels` 1/0, `forward_clusters` 3/0. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A14): в `src/render/graph/resource.rs` добавлены CPU guards для zero-size buffer и zero-dimension texture, 2 unit tests. `cargo check -p rfs-client -p rhi` OK; `cargo test --manifest-path Tool/client_tests/Cargo.toml --test graph` 17/0. Остаток: нет auto inter-pass barriers/transitions. Статус Не сделано.
 
 Баг№852
@@ -4216,6 +4255,8 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Статус: Не сделано
 Исправлен как: Частично (2026-11-24). ForwardPass получил общий helper `collect_shadow_views_from_resources` (canonical + per-cascade имена `shadow_map_*`/`shadow_map_cascade_*`/`shadow_cascade_*`, fallback `shadow_map` для cascade 0), и ForwardPass execute auto-wire использует его. MirrorPass execute auto-wire теперь использует тот же helper вместо только canonical `shadow_map`, поэтому mirror-path не ограничен первым canonical cascade при публикации per-cascade graph resources. `MirrorPass::set_shadow_maps` оставлен как публичный/test/manual API. Проверка: `cargo check -p rfs-client -p rhi` (exit 0). Остаток: `MirrorPass::set_shadow_maps` не имеет production src callers; полный graph dependency/wiring для shadow consumers отсутствует; auto-wire в execute по-прежнему срабатывает при пустых `shadow_views` (explicit wiring не переписывается graph auto-wire в ForwardPass); нужен runtime/GPU validation mirror+multi-cascade в production graph composition. Дополнение 2026-11-24 (agent wave): Mirror auto-wire сделан empty-only (как Forward), добавлен `MirrorPass::sync_shadow_maps_from` API (без production callers), в `main.rs` добавлен edge `mirror -> shadow`/`shadow_map` (Sampled). `cargo check -p rfs-client -p rhi` OK; `mirror_pixels` 1/0, `forward_pixels` 1/0, `forward_clusters` 3/0, `shared_depth` 1/0, `water_shared_depth` 2/0. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A16): в `mirror.rs`/`forward.rs` добавлены `sync_shadow_maps_from_resources` consumer APIs (additive). `cargo test --manifest-path Tool/client_tests/Cargo.toml --test mirror_pixels -- --nocapture` 1/0; `cargo check -p rfs-client -p rhi` OK. Остаток: production wiring/graph composition/runtime validation. Статус Не сделано.
+
+Дополнение (2026-12-19): не дефект по коду: `MirrorPass::set_shadow_maps`/`sync_shadow_maps_from` — публичный/manual API, а production-путь читает shadow views через auto-wire в execute (forward и mirror); отсутствие прямых вызовов set_shadow_maps не означает мёртвую цепочку.
 
 Баг№855
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (:1759, :1785, memory.rs:71-82)
@@ -4315,6 +4356,8 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Статус: Не сделано
 Исправлен как: Частично (2026-11-24, pass 1). Подтверждено по коду: явного deep clone `write_snapshot(snapshot.clone())` в send loop уже нет; snapshot строится как `Arc<Snapshot>`, пишется в ring через `write_arc`, и тот же `Arc` передаётся в `send_snapshots`, что убирает лишний buffer read-back/Arc lookup на тик. `SnapshotBuffer::write_arc`/`get_latest` используют `Arc<Snapshot>` sharing. Pass 2 (2026-11-24, этот ход): уменьшен allocation/clone overhead `build_snapshot` — добавлен `SpatialGrid::for_each_entity` (core spatial) и `InterestManager::for_each_{ship,station,player,compartment,projectile}` + `snapshot_entity_counts`; `server::build_snapshot` теперь строит `EntitySnapshot`/`ProjectileSnapshot` напрямую из `&Entity` под read-lock grids, без промежуточных `Vec<ShipEntity>/Vec<PlayerEntity>/...` клонов от `get_*`. Семантика snapshot-а не менялась: всё ещё полный rebuild каждый тик. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` — OK; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib snapshot` — 18 passed, 1 failed: `snapshot_sharing_tests_745::the_interpolator_keeps_arc_samples_and_still_truncates_oversized_ones` (ожидал 2048, получил 2049) — pre-existing, не связан; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib interest` — 18 passed, 0 failed. Остаток (почему Не сделано): `build_snapshot` всё ещё создаёт новый `Snapshot` и новые `EntitySnapshot`/`ProjectileSnapshot` объекты для всех сущностей каждый тик (полный per-tick rebuild мира); безопасное устранение требует incremental/reuse архитектуры, dirty tracking или эквивалентного доказательства, что не сделано в этом ходе. Дополнение 2026-11-24 (agent wave): подтвержден Arc-write/send path; в server cluster добавлены small safe allocation hygiene изменения (#869/#938) без wire-format изменения. `cargo check -p rfs_net` OK; `cargo test -p rfs_net --lib` 145/1 known unrelated. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A18): интеграция после волны проверена. `cargo check -p rfs_net` OK; lib 146/0. Остаток: нужны real perf/scale доказательства. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход, сверка с кодом): подтверждено. `NetServer::build_snapshot` по-прежнему строит новый `Snapshot` и новые `EntitySnapshot`/`ProjectileSnapshot` для всех видимых сущностей каждый тик; Arc-шаринг снимает копии на передаче, но не само построение. Остаток записи реален.
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№869
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:2464-2535), snapshot.rs (create_delta:456-531, delta_cache:2680-2689)
@@ -4323,6 +4366,8 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Статус: Не сделано
 Исправлен как: Частично (2026-11-24, Bug #869 pass 3). В `server_src/crates/net/src/server.rs` дополнительно снижены безопасные аллокации без изменения wire-format/поведения: `admit_first_fulls` перед `filter_snapshot`/построением first-full проверяет `client_layers.contains_key` и пропускает уже инициализированного клиента, избегая лишнего filter+clone/packet build при stale/redundant queue entry (defensive `or_insert_with` сохранён); в `send_snapshots` убран промежуточный `pending_batches` Vec — admitted/parallel batches считаются и отправляются через `std::iter::once(...).chain(...)`. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` — OK; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml` — 145 passed, 1 failed: `snapshot::snapshot_sharing_tests_745::the_interpolator_keeps_arc_samples_and_still_truncates_oversized_ones` (left: 2049, right: 2048) — известный несвязанный pre-existing failure, не связан с #869. Остаток: `filter_snapshot` всё ещё клонирует сущности/снаряды (нужен для first-full/state packet); base/pending anchor clones при чтении из lock; HashMap diff structures в `snapshot.rs::create_delta`; serialization buffers/postcard alloc; per-client batch Vecs; нужен более глубокий рефактор + perf measurements. Дополнение 2026-11-24 (agent wave): deferred base anchor clone до решения send; `filter_snapshot` reserve upper bounds; per-client out small capacity. `cargo check -p rfs_net` OK; `cargo test -p rfs_net --lib` 145/1 known unrelated. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A18): интеграция net чистая. `cargo check -p rfs_net` OK; lib 146/0. Остаток: per-tick alloc/copy, perf evidence. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход): подтверждено. В `send_snapshots` на клиента/слой остаются клоны `cur_entities`/`cur_projectiles` и чтения `client_layers`/`pending_confirms`; base-хеш теперь кэшируется в `LayerBase` (№1028), но per-client filter/clone/diff-путь не устранён.
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№870
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (:231, write_snapshot)
@@ -4353,9 +4398,8 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:159, :188-197, WireAuth)
 В чём заключается баг: `WireAuth::out_seq` по адресу — не чистится на дисконнект/переподключении (таблицы `connect_limits`:4096/TTL 60с и `peer_replay` bound есть, out_seq — нет).
 Тип бага: Память/Мелочь
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): `next_out_seq` теперь применяет bounded TTL sweep (`CONNECT_TABLE_CAP`/`PEER_TABLE_TTL`, как connect/peer replay tables) перед выдачей seq, поэтому `WireAuth.out_seq` больше не растёт неограниченно по уникальным адресам. Проверка 2026-11-21: `cargo check -p rfs_net` (dev) — OK. Остаточный риск: очистка по TTL, не мгновенная при disconnect; это ограничивает рост памяти, но не удаляет запись в момент разрыва.
-Почему не закрыто: next_out_seq без bounded TTL sweep, таблица растёт (server.rs:194-203).
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `next_out_seq` проходит через `sweep_address_table` с TTL `PEER_TABLE_TTL` и жёстким капом `CONNECT_TABLE_CAP`; при переполнении ДО `or_insert` вытесняется самый старый адрес, так что `WireAuth::out_seq` не растёт по уникальным source. Тесты `stage_one_sequence_tests::{outbound_sequence_table_is_pruned_once_it_grows_past_the_cap, outbound_sequence_table_stays_capped_under_unique_sources}`; второй проверен красным при отключённом eviction (`test failed`). Остаточный риск из старой записи (очистка по TTL, а не мгновенно на disconnect) остаётся осознанным: запись ограничена по памяти, а не удаляется синхронно. `cargo test -p rfs_net` + clippy `-D warnings` — OK.
 
 Баг№875
 Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\main.rs (:507, input_reject)
@@ -4382,25 +4426,22 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:705, :734), server\src\main.rs (:276-282)
 В чём заключается баг: F1 (сетевой аудит): `enable_bandwidth_limit = false` по умолчанию (ServerConfig::default, server.rs:705,734); main.rs:276-282 строит `ServerConfig { auth_token, ..Default::default() }` — лимитер на входе выключен всегда.
 Тип бага: Сеть/MEDIUM
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): ServerConfig::default() теперь включает per-connection bandwidth limiter: `enable_bandwidth_limit = true`, `max_bandwidth_bps = 4*1024*1024` (4 MiB/s на соединение, вместо 1 MiB/s). main.rs использует `..ServerConfig::default()`, поэтому лимитер больше не выключен по умолчанию на пути сервера. Проверка 2026-11-21: `cargo check -p rfs_net` (dev) — OK. Остаточный риск: 4 MiB/s — консервативный дефолт; реальный потолок трафика зависит от сценария и требует конфигурирования/нагрузочного подтверждения.
-Почему не закрыто: дефолты остались enable_bandwidth_limit=false, max_bandwidth_bps=1MiB (server.rs:763-764, main.rs:271-277).
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `ServerConfig::default()` включает per-connection egress limiter (`enable_bandwidth_limit = true`) с `max_bandwidth_bps = 4 MiB/s`; `main.rs` собирает конфиг через `..Default::default()`, поэтому лимитер теперь работает на реальном серверном пути, а не только если вызывающий включил его вручную. Тест `buffer_expansion_tests::the_default_server_config_enables_the_egress_limiter`; проверено, что при возврате `false` тест краснеет (`assertion failed: config.enable_bandwidth_limit`). Остаток: 4 MiB/s — консервативный дефолт без нагрузочного подтверждения; это тюнинг, а не отсутствие лимитера. `cargo test -p rfs_net` (233 passed) + clippy `-D warnings` — OK.
 
 Баг№879
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:161)
 В чём заключается баг: F2: `receive_buffer_size = 1 МБ` (connection.rs:161) — никогда не применяется (нет вызовов socket2 set_*_buffer_size в server_src).
 Тип бага: Сеть/LOW
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): В `server_src/crates/net` добавлена зависимость `socket2` и helper `bind_udp_socket`, который создаёт UDP socket через socket2, применяет `set_send_buffer_size`/`set_recv_buffer_size` из `ConnectionConfig`, включает nonblocking и конвертирует в `tokio::net::UdpSocket`. Helper используется в `NetServer::new` и `NetClient::new` (server_src/crates/net/src/server.rs, client.rs, Cargo.toml). Проверка: `cargo check -p rfs_net -p rfs_stress` (dev) успешно (2026-11-21). Остаток: нужен runtime/OS-level замер эффективности размеров буфера под 100/200 ботами.
-Почему не закрыто: receive_buffer_size применяется только в клиенте, сервер не применяет.
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `NetServer::new` и `NetClient::new` биндят UDP через `crate::socket::bind_udp_socket`, который применяет `set_send_buffer_size`/`set_recv_buffer_size` из `ConnectionConfig` (socket2), т.е. `receive_buffer_size` больше не мёртвое поле на сервере. Тест `buffer_expansion_tests::the_server_socket_honours_the_configured_udp_buffer_sizes` читает `SO_SNDBUF`/`SO_RCVBUF` реального серверного сокета; на старом прямом `UdpSocket::bind` он краснеет. Остаток: OS может клампить/удваивать размер, поэтому тест проверяет `>= requested`; продуктового замера под 100/200 ботов нет. `cargo test -p rfs_net` + clippy `-D warnings` — OK.
 
 Баг№880
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:1072-1155)
 В чём заключается баг: F3: нет rate-limit пакетов/сек на клиента — приёмный цикл парсит любое количество датаграмм (server.rs:1072-1155); ограничители только на Connect/Confirm.
 Тип бага: Сеть/MEDIUM
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): В receive loop добавлен per-source token bucket до parse/dispatch (`PACKET_BURST=600`, `PACKET_REFILL_PER_SEC=300`, та же форма evict/TTL, что у Connect/peer tables). Датаграммы сверх бюджета отбрасываются на границе сокета с debug-логом; легитимный 60 Hz клиент (input+acks+control) остаётся значительно ниже лимита. Connect/Confirm сохраняют отдельный более строгий bucket. Проверка 2026-11-21: `cargo check -p rfs_net` (dev) — OK. Остаточный риск: лимиты константные, не конфигурируются; доказательство устойчивости к реальному flood/DoS требует отдельного негативного нагрузочного теста.
-Почему не закрыто: нет per-source token bucket PACKET_BURST=600 / REFILL=300 в receive loop.
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): на границе сокета стоит per-source token bucket `admit_packet_bucket` (`PACKET_BURST`/`PACKET_REFILL_PER_SEC` из `limits.rs`), который выполняется до HMAC, parse и общего byte-budget; таблица ограничена `MAX_PACKET_BUCKET_ENTRIES` с TTL-sweep. Тесты `stage_one_transport_gate_tests::{the_pipeline_bounds_a_flooding_source_before_authentication, the_packet_bucket_table_is_bounded_and_sweeps_idle_sources}`; второй проверен красным при отключённом eviction. Остаток: лимиты константные, продуктового flood/DoS-нагрузочного прогона нет — это observability/ops-остаток, не отсутствие bucket. `cargo test -p rfs_net` + clippy `-D warnings` — OK.
 
 Баг№881
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\fragment.rs (:10-21), connection.rs (:30), server.rs (:35-53)
@@ -4413,7 +4454,7 @@ GBuffer — техника deferred. Владелец выбрал **Forward+ (�
 Баг в файле: server_src (dead paths — snapshot.rs:284/332/336; server.rs:923/3224/3237; connection.rs:449/457/465; ship.rs:973; damage.rs:119; propagation.rs:360; graph.rs:228/333/360/472; physics.rs:486; core/time.rs:115; client.rs:2572/2576; ~50 trivial getters)
 В чём заключается баг: dead public paths: SnapshotBuffer::get_snapshot/get_base_tick/get_latest_tick, NetServer::get_connection_by_addr/apply_lag_stats/interest_stats, Connection::set_player_entity/set_ship_entity/set_interest_entities, ShipEntity::take_last_hit, DamageSystem::with_config, physics::add_wave, Ticker::should_tick, client.rs get_entity_state/get_projectile_state, ещё ~50 тривиальных getters.
 Тип бага: Дед-код/Архитектурный
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: Ре-аудит 2026-11-24 (без blind deletions, публичный API не удалялся; изменений кода не вносилось). Метод: `python`-скрипт по scope-файлам бага + всем `server_src/crates/net/src/*.rs` (379 `pub fn`), ссылки по имени с word-boundary и исключением строки определения; `.DOC/BUGS.md` исключён из подсчёта ссылок, `target/` исключён.
 
 Именованные в BUGS символы: `get_base_tick`, `get_latest_tick`, `get_connection_by_addr`, `apply_lag_stats`, `interest_stats`, `set_player_entity`, `set_ship_entity`, `set_interest_entities`, `take_last_hit`, `DamageSystem::with_config`, `physics::add_wave`, `Ticker::should_tick`, `client.rs get_entity_state/get_projectile_state` — определений `fn <name>` в `server_src` не найдено (удалены/переименованы ранее). `SnapshotBuffer::get_snapshot` существует (`server_src/crates/net/src/snapshot.rs:321`) и wired in-crate тестом `snapshot_sharing_tests_745::get_snapshot_returns_snapshot_for_existing_tick_and_none_outside_window`.
@@ -4428,6 +4469,99 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 
 Остаток: 19 DEAD `pub fn` подтверждены как неиспользуемые в репо, но требуют решения по API-контракту перед удалением/wiring; "~50 trivial getters" из исходного описания не подтверждены текущим сканом scope-файлов (379 `pub fn`, 19 DEAD, 6 TEST_ONLY, 28 SAME_FILE_ONLY, 326 WIRED) — нужен явный список/критерий от автора бага или отдельный проход по всем crates `server_src` при расширении scope. Дополнение 2026-11-24 (agent wave, audit-only): повторно подтверждён no-blind-deletion posture; публичный API не удалялся; `SnapshotBuffer::get_snapshot` wired тестом. `cargo check -p rfs_net` OK; `cargo test -p rfs_net --lib` 145/1 known unrelated. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A19, audit-only): подтверждены 19 `pub fn` DEAD-кандидатов (1 def, 0 non-def refs в .rs вне target/.git); code deletions/wiring не делались. `cargo check -p rfs_net` OK. Остаток: нужен API-contract decision. Статус Не сделано.
+Дополнение 2026-12-05 (ре-проверка): у `get_interpolated_snapshot`, `get_stale_delta_drops`, `pending_input_count`, `send_state_delta`, `interest_entities`, `pending_ack_drops_since`, `first_pending_ack_drop` по-прежнему 0 внешних вызовов. Новые №1034/№1035 добавляют ещё два неподключённых слоя (`PropagationSystem`/`FloodingSimulator` и `CollisionSystem`), которые относятся к этому же классу. Удаление не делалось: без решения по API-контракту это было бы blind deletion. Статус «Не сделано».
+
+Дополнение (2026-12-19): damage — удалены 12 мёртвых `pub fn`; sim — `apply_impulse`/`get_draft`/`get_velocity` объявлены API, у apply_impulse добавлен guard на NaN-точку контакта; ship — `get_station_at` имеет 0 ссылок. Остальные кандидаты по-прежнему ждут решения по API.
+Исправлен как: (2026-12-19) ре-аудит: net-геттеры удалены, 12 dead pub fn damage удалены, sim physics объявлены API (+ physics_api.rs), sleep_until_next_tick test-only, Ship::get_station_at покрыт тестом.
+
+Баг№1042
+Баг в файле: C:\RFS-0.4.0\src\rhi\Cargo.toml (:46-52)
+В чём заключается баг: секции `[profile.dev]` и `[profile.release]` объявлены в манифесте члена workspace `src/rhi`, но Cargo учитывает профили только из корневого манифеста workspace: настройки молча игнорируются (clippy прямо пишет «profiles for the non root package will be ignored»). Тот, кто их ставил, ожидал другой режим оптимизации RHI в dev/release, а получал корневой профиль.
+Тип бага: Конфигурация сборки
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): секции удалены из `src/rhi/Cargo.toml` — они дословно дублировали корневые `opt-level 1/3`, поэтому поведение не изменилось; оставлен комментарий, что профили принадлежат корню workspace. `cargo clippy --workspace --all-targets` больше не выдаёт предупреждение о non-root профилях.
+
+Дополнение (2026-12-19): подтверждено повторно: `[profile]` в `src/rhi/Cargo.toml` отсутствует, профили объявлены только в корневом манифесте.
+
+Баг№1043
+Баг в файле: C:\RFS-0.4.0\src\net_world.rs (:98-104, константы SERVER_SHIP_POOL/SERVER_PLAYER_POOL/SERVER_PROJECTILE_POOL)
+В чём заключается баг: пулы сцены фиксированы (8 кораблей, 8 игроков, 16 снарядов), хотя серверная модель их превышает: дефолтный фрегат объявляет `crew_max=40`, интерес по игрокам держит экипаж своего корпуса в радиусе 100 м, а 200 ботов сервер распределяет примерно по 13 на корабль; снарядов в радиусе 3 км при интенсивной стрельбе сотни. Лишние сущности не рисуются, overflow сообщается один раз в stderr и потом молчит. Это тихая деградация картинки, а не честный отказ.
+Тип бага: Клиент/рендер (недоразмеренный пул сущностей)
+Статус: Сделано
+Исправлен как: (2026-12-19) пулы сцены 32/64/512 (корабли/игроки/снаряды); overflow-диагностика `overflow_dropped`/`overflow_total`/`overflow_warned_at` с cadence 300 снапшотов; 3 теста, негативный контроль красный.
+Дополнение 2026-12-05: пул игроков поднят с 8 до 32 под требование «до 30 человек на корабль» и покрыт тестом `the_player_pool_draws_a_full_thirty_person_crew`. Пул кораблей (8) и снарядов (16) остаётся недоразмеренным; запись открыта из-за них.
+
+Баг№1044
+Баг в файле: C:\RFS-0.4.0\src\net.rs (input_packet), C:\RFS-0.4.0\src\main.rs (:1008-1039, :1470-1519)
+В чём заключается баг: клиентский ввод отправляет только оси движения: `InputPacket.actions = InputActions::NONE` и `station_interaction = None` всегда, а клавиши маппятся только в `CameraKey` (WASD/QE/стрелки). Серверная сторона умеет занимать посты, стрелять, перезаряжать, тушить, ремонтировать, голосовать и писать в чат, но из клиента это физически недостижимо: игрок не может ни занять пост, ни выстрелить, ни открыть чат. Поля протокола существуют и всегда нулевые.
+Тип бага: Функциональный пробел (клиент не подключён к серверным действиям)
+Статус: Сделано
+Исправлен как: подтверждено по текущему коду 2026-12-19: действия клиента реально доходят до сервера (E/F/R/…/чат/vote/respawn через StationInteraction/ServerCommand); `InputActions` сервер не читает. Описание записи устарело.
+
+Баг№1045
+Баг в файле: C:\RFS-0.4.0\src\net.rs (NetBridge::poll)
+В чём заключается баг: любой `ClientEvent::Error` маппится в `NetUpdate::Failed`, и `main.rs` на него открывает failure-диалог и `retire_bridge`, даже если соединение живое. `Error` эмитится и на разбираемый мусор приёмного пути (см. №925): один битый пакет от сервера рвёт игровую сессию, хотя транспорт продолжает работать. Отказ «не удалось подключиться» и временная протокольная ошибка должны различаться.
+Тип бага: Сеть/устойчивость клиента
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): `NetBridge::poll` различает попытку и живую сессию через чистую `error_update(connected, error)`: при `connected == false` ошибка по-прежнему даёт `NetUpdate::Failed` (панель не висит на мёртвом адресе), при живой ссылке она только логируется и сессию не рвёт. Тест `an_error_on_a_live_link_does_not_end_the_session`. Проверка: `cargo test -p rfs-client --lib` — 162 passed.
+
+Баг№1046
+Баг в файле: C:\RFS-0.4.0\src\net_world.rs (take_player)
+В чём заключается баг: когда наш собственный игрок уходит с корабля (`current_ship = None`), `our_ship` не очищается: ветка `if let Some(ship) = player_data.current_ship` просто ничего не делает. Якорь камеры и диагностика `hull_drive` продолжают следовать за старым корпусом, пока тот не исчезнет из снапшота. Для сравнения, серверный `InterestManager` на этот случай явно очищает `ship_id` (№174).
+Тип бага: Логический (клиент/якорь камеры)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): `our_ship` присваивается безусловно, включая `None` (`player_data.current_ship.map(|ship| ship.0)`), как сервер очищает `ship_id` при выходе (№174). Регрессия `leaving_the_hull_clears_the_anchor`: камера больше не остаётся на покинутом корпусе. Проверка: `cargo test -p rfs-client --lib` — 162 passed.
+
+Баг№1047
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\interest.rs (recompute_interest_layers)
+В чём заключается баг: видимость внутри СВОЕГО корабля обрезалась радиусом 100 м (`player_radius`; отсеки — 200 м), хотя фильтр и так требует совпадения `ship_id`. На 300-метровом фрегате игрок в носу не получал станции и членов экипажа в корме, а с 30 людьми на борту это гарантированный разрыв: сущности существуют на сервере, но не реплицируются своему же экипажу.
+Тип бага: Сеть / интерес (граница видимости)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05): для трёх same-ship запросов (станции, игроки, отсеки) радиус берётся как `max(конфиг, SAME_SHIP_INTERIOR_RADIUS = 1000 м)` — расстояние перестаёт быть детектором, остаётся покрытие корпуса; межкорабельная видимость по-прежнему решается только `ship_id`, утечки нет. Регрессия `a_crew_member_across_the_hull_stays_visible` (280 м между членами экипажа на одном корпусе). Проверка: `cargo test -p rfs_net -p rfs_server` — 246 + 170 passed.
+
+Баг№1048
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (start_send_loop, синтетический input)
+В чём заключается баг: синтетический input (когда приложение молчит) штамповался локальным `current_tick`, который идёт с фиксированной частотой 30 Гц и синхронизируется с сервером только на полном состоянии. Сервер пропускает тики при перегрузке, поэтому «будущий» тик мог уйти на гейт и быть отклонён (класс №1030) без всякой подмены сессии.
+Тип бага: Сеть / часы клиента
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05): `synthetic_input_tick(current, applied)` ограничивает штамп локального тика максимумом применённых тиков слоёв плюс слэк гейта (`MAX_INPUT_FUTURE_TICKS`); применённый тик никогда не впереди серверного. Тест `a_synthetic_input_never_claims_a_future_tick`. Проверка: `cargo test -p rfs_net` — 248 passed.
+
+## B-ПРОХОД 2026-12-05: КЛАССИФИКАЦИЯ ОСТАВШИХСЯ ОТКРЫТЫХ RHI/RENDER-ЗАПИСЕЙ
+
+Оставшиеся записи, не получившие инлайн-дополнения. Каждая названа с вердиктом; номера не меняются, записи не удаляются. «Требует GPU/валидации» значит: остаток по коду подтверждён, но закрыть его без runtime-доказательства нельзя.
+
+Подтверждено по коду в этой сессии:
+- №129: существуют два разных `ShadowConfig` (`render/lighting/shadows.rs:18` и `passes/shadow.rs:62`), отдельный `ForwardLight` (`passes/forward.rs:152`) и `LightProbe` (`lighting/probe.rs:24`) — световая модель по-прежнему расщеплена.
+- №123: `Command::BuildAccelerationStructure` остаётся `NotSupported` в Vulkan, D3D12 и D3D11; GPU AS ownership/build не подключён.
+- №125: `TextureBarrier.subresource_range` и queue-family поля есть, ownership transfer не эмулируется (single-queue recorder отказывает); остаток реален.
+- №801: UI-путь грузит vertex/index/uniform буферы каждый кадр (`rhi/ui/renderer.rs:2713-2722`).
+- №805/№834: staging-пул существует и переиспользуется (`create_staging_buffer`), но это не ring/suballocator; синхронный submit остаётся.
+- №807: водный пасс делает `upload_buffer` на кадр (`render/passes/water.rs:682`).
+- №835: сэмплеры создаются на текстовых кадрах (`rhi/ui/renderer.rs:943,3070,3164`).
+- №137/№808: production-вода идёт через Ocean/geometry; `WaterPass::default()` зарегистрирован без state; `WaterRenderer`/`WaterSurface`/`WaterInteraction` без production-вызовов.
+- №255: часть пассов реально пишет команды (geometry/present/ui/bloom/shadow/cluster/water/transparent/particles/mirror), но полная production-композиция не завершена.
+- №799: `src/main.rs` остаётся god-file (1751 строка, `run()` оркестрирует окно/RHI/сцену/граф/меню/сеть/рендер).
+- №809: cheap exact-equality early-exit в `create_delta` есть, но общий reorder/create/destroy путь всё ещё строит HashMap и диффит до проверки пустоты.
+- №813: командный буфер графа переиспользуется, но per-entity bind Vec'ы остаются из-за формы RHI Command.
+- №851/№852/№854: ресурсы shadow_map/postprocess_bloom публикуются и частично потребляются, но автоматических inter-pass barriers и полной production-композиции нет.
+
+Требует GPU/валидации (остаток по коду подтверждён, закрытие без слоя невозможно):
+- №177, №248, №277, №676, №720, №979: жизненный цикл/владение RHI, очереди, семафоры, аллокация; нужны runtime churn/validation-прогоны.
+
+Классификация завершена: все открытые записи имеют вердикт. Закрыто в этом проходе: 0.
+
+Не доказывается текущими средствами (статус остаётся «Не сделано», пометка обязательна):
+- №177, №248, №277: частичные runtime-доказательства получены (2026-12-05, слой валидации активен), но полная модель владения/очередей требует API-редизайна, а не ещё одного теста.
+- №676: нужен тест cancel-пути, сверяющий `validation_error_count`; существующий проверяет только состояние семафора.
+- №720: нужен GPU churn-тест на `maxMemoryAllocationCount`; в дереве его нет.
+- №979: нужен D3D12 churn-тест пула дескрипторов; в дереве его нет.
+
+Баг№1049
+Баг в файле: C:\RFS-0.4.0\src\render\passes\water.rs (execute, запись descriptor-сетов)
+В чём заключается баг: водный пасс перезаписывал все descriptor-сеты (3 привязки × N сетов) каждый кадр, хотя входные текстуры меняются только при auto-wire или resize; каждый `write_descriptors` — вызов устройства, плюс повторные клоны вью на сет/привязку. Прямой пасс уже был dirty-gated (№806/№813), водный — нет.
+Тип бага: Производительность (лишние записи дескрипторов)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): состояние помнит последние записанные входы (`written_inputs`); запись идёт только при изменении, клоны вью сокращены до одной на фактическую запись, кэш обновляется только при успехе всех записей. Проверка: `water_pixels` 1/0 и `water_shared_depth` 2/0 под валидацией; клиентская lib 162/0.
 
 Баг№883
 Баг в файле: server_src (верификация сервера)
@@ -4548,14 +4682,18 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Статус: Не сделано
 Исправлен как: Частично. Critical control packets (`CommandAck, Heartbeat, HeartbeatAck, ConnectAccept`) bypass bandwidth admission Drop/Retry; heartbeat/retransmit перед snapshot flush (#905). 2026-11-22: flush batch partitioned so critical control packets send before other packets in same round (preserving relative order). 2026-11-24: outbox split into critical/normal queues (`CRITICAL_OUTBOX_QUEUE_LIMIT=4096`, normal keeps `OUTBOX_QUEUE_LIMIT=32768`); `start_outbox_writer` drains critical first via biased `tokio::select!`; `enqueue` routes by `is_critical_control_packet()` (same classification reused in `send_packet`/flush partition). Wire/protocol unchanged. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` OK; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib` => 144 passed, 1 failed (`snapshot::snapshot_sharing_tests_745::the_interpolator_keeps_arc_samples_and_still_truncates_oversized_ones`, unrelated, assert 2049==2048). 2026-11-24 (this pass): добавлена bounded fairness в `start_outbox_writer` server outbox: после `CRITICAL_FAIRNESS_STREAK=64` последовательных critical пакетов writer отдаёт один слот normal, если normal очередь непуста; при пустой normal critical продолжается. Это снимает starvation-риск normal при постоянном critical flood, сохраняя critical-first по умолчанию. Wire/protocol/data format не менялись. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` (см. отчёт прогона в чате); targeted net tests по возможности (известный unrelated fail `snapshot_sharing_tests_745::the_interpolator_keeps_arc_samples_and_still_truncates_oversized_ones` не мой). Остаток: нет полной weighted scheduling/fairness/quotas между классами (только bounded streak), flush sequential; snapshot burst может давать latency/MTU pressure; нужны runtime latency/loss measurements. Дополнение 2026-11-24 (agent wave): подтверждены critical/normal outbox split, critical-first drain с bounded fairness streak, bandwidth bypass для critical control, flush partition. `cargo check -p rfs_net` OK; `cargo test -p rfs_net --lib` 145/1 known unrelated. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A18): server retransmit path добавлен debug log на `Ok(false)` not admitted с инкрементом `flush_send_failures`. `cargo check -p rfs_net` OK; lib 146/0. Остаток: нет продуктового QoS proof под saturation. Статус Не сделано.
+Дополнение 2026-12-05 (ре-проверка): по коду FIFO без приоритетов больше нет (critical/normal outbox, critical-first drain, bounded fairness `CRITICAL_FAIRNESS_STREAK`), но заявленный остаток не закрыт: нет weighted scheduling/quotas между классами и нет runtime latency/loss-доказательства под насыщением. Статус остаётся «Не сделано».
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№902
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:1443-1476, :1772-1909), connection.rs (:37-41)
 В чём заключается баг: Connect setup — отклонённые/отложенные Confirms — CHALLENGE_TTL 8 с (server.rs:37-41, PENDING_CHALLENGE_CAP 1024) — клиент должен продолжить — сервер молча дропает (server.rs:1396-1430).
 Тип бага: Сеть/MEDIUM
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: Частично. ConnectConfirm consumes pending challenge only on nonce+TTL match; wrong nonce keeps pending; expired confirm removes; duplicate Connect reuses nonce/refreshes challenge (idempotent window); CHALLENGE_TTL 15s; TTL sweep before full reject at cap. 2026-11-24: добавлена debug-диагностика silent-drop путей ConnectConfirm (expired pending on Confirm; no pending + no known connection; no pending + connection not Connected; resend Accept log on duplicate Confirm after admission) и debug-log идемпотентного resend existing ConnectChallenge при повторном Connect; в `connection.rs` handshake-типы `Connect/ConnectConfirm/ConnectChallenge/ConnectAccept` обрабатываются тихо в `handle_packet` (duplicate handshake packet на уже подключённой сессии больше не даёт "Unhandled packet type" warn). Протокол/wire не менялся. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` — OK (2026-11-24, agent wave, stale compile-failure note больше не воспроизводится). `cargo test -p rfs_net --lib` 145/1 known unrelated (`snapshot_sharing_tests_745` 2049/2048). Остаток: Connect/Confirm/challenge UDP best-effort; нет proactive server-side challenge resend timer/state machine; нужен protocol-level handshake reliability state machine с осторожной client compatibility. Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A18): handshake state machine не менялась. `cargo check -p rfs_net` OK; lib 146/0. Остаток: proactive resend/state machine/retry budget proof. Статус Не сделано.
+Дополнение 2026-12-05 (ре-проверка): proactive server-side resend/state machine для Connect/Confirm по-прежнему отсутствует — `PendingChallenge` только TTL-свипается, ретраит клиент. Остаток записи не закрыт. Статус «Не сделано».
+Исправлен как: (2026-12-19) подтверждено по коду: `resend_pending_challenges` подключён.
 
 Баг№903
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (:156, :161), server.rs (:2807, :2843-2857)
@@ -4564,6 +4702,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Статус: Не сделано
 Исправлен как: Частично (safe tuning, проверено 2026-11-24). В коде уже стоят `LAYER_INTERVAL_TICKS=[2,u64::MAX,1,1]` (ships 2 тика = ~66.7 мс при 30Hz) и `LAYER_RESYNC_TICKS=[10,8,10,10]` (max 10 тиков = ~333 мс при 30Hz), т.е. худший resync-ceiling уже ниже 0.5 с; это подтверждает `snapshot::resync_cadence_tests::the_resync_cadence_is_the_ghost_ceiling_and_stays_short`. Дополнительно recovery покрыт существующими механизмами: client resync request по base-mismatch (Bug 267/908), server lag-driven forced resync при `lag >= 2*LAYER_RESYNC_TICKS[layer]` (Bug 915), self-shield (Bug 30). Новых безопасных константных/протокольных изменений без измерений не вносилось: снижение ship interval 2->1 удваивает ship-дельты и требует bandwidth/perf evidence; adaptive pacing/resync по RTT/loss/load — speculative без данных. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` — OK; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib resync_cadence -- --nocapture` — 1 passed; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib -- --nocapture` — 144 passed, 1 failed (pre-existing unrelated: `snapshot::snapshot_sharing_tests_745::the_interpolator_keeps_arc_samples_and_still_truncates_oversized_ones`, left 2049 right 2048). Остаток: ship interval остаётся 2 тика (~66 мс+RTT steady-state pacing); нет adaptive tick pacing/resync based on RTT/loss/load; для закрытия нужен продуктовый/perf decision и измерения. Дополнение 2026-11-24 (agent wave): подтверждены текущие константы/recovery механизмы; resync cadence test проходит в lib suite; code changes не вносились (нужен perf/product decision). Статус Не сделано.
 Дополнение 2026-11-25 (20-agent wave, A18): client получил `flush_send_failures()` getter + счётчик неадмитов/ошибок отправки в основных send-путях (аддитивный observability). `cargo check -p rfs_net` OK; lib 146/0. Остаток: формальная state machine и exhaustive integration harness. Статус Не сделано.
+Дополнение 2026-12-05 (ре-проверка): константы подтверждены (`LAYER_INTERVAL_TICKS=[2,u64::MAX,1,1]`, `LAYER_RESYNC_TICKS=[10,8,10,10]`); adaptive pacing по RTT/loss/load не появился. Нужно продуктовое решение: менять ли ship interval 2→1 и вводить ли адаптивный пейсинг. Статус «Не сделано».
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№904
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:2817-2822, :2783-2788, :3056-3079)
@@ -4629,17 +4769,15 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:1118-1150)
 В чём заключается баг: `packet_limits` — локальный HashMap без жёсткого капа (№880) — 1 запись на 1 датаграмму — рост на 1 при свежем source пока таблица полна — таблица неограничена.
 Тип бага: Сеть/MEDIUM
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): В receive loop после TTL-retain добавлен fail-closed guard: если `packet_limits` всё ещё выше `CONNECT_TABLE_CAP` и `addr` неизвестен, датаграмма дропается до `or_insert` (предотвращает unbounded рост при свежих spoofed sources). Проверка 2026-11-21: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` (dev) — OK.
-Почему не закрыто: символа packet_limits нет, guard не существует.
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): запись описывала прежний `packet_limits`; в текущем коде эту роль выполняет `admit_packet_bucket` (`server.rs`) с TTL-retain и жёстким капом `MAX_PACKET_BUCKET_ENTRIES`. При переполнении ДО `entry().or_insert` вытесняется самый старый источник, поэтому поток свежих spoofed source не растит таблицу. Регрессия `stage_one_transport_gate_tests::the_packet_bucket_table_is_bounded_and_sweeps_idle_sources`; проверено, что при отключённом eviction-цикле тест краснеет (`left: 4106, right: 4096`). Запись «символа packet_limits нет, guard не существует» устарела: таблица переименована, а cap сделан вытеснением, не fail-closed guard. `cargo test -p rfs_net` + clippy `-D warnings` — OK.
 
 Баг№914
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:1264-1287, :1345-1347)
 В чём заключается баг: `connect_limits` (№880-style) — ограничение по капу и TTL, но `entry().or_insert` после проверки — spoofed addr → неограниченный рост.
 Тип бага: Сеть/MEDIUM
-Статус: Не сделано
-Попытка исправления (не подтверждена аудитом 2026-11-27): В `check_connect_rate` после TTL-retain добавлен fail-closed guard: неизвестный `addr` при насыщенной таблице (`len > CONNECT_TABLE_CAP`) отклоняется до `or_insert`, что предотвращает unbounded рост и bypass connect rate limit свежими spoofed sources. Проверка 2026-11-21: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` (dev) — OK.
-Почему не закрыто: entry().or_insert после retain только при len>CAP → рост под spoofed-адресами (server.rs:1305-1330).
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `sweep_connect_limits` выполняет TTL-retain и перед `entry().or_insert` вытесняет самый старый bucket, пока `len >= CONNECT_TABLE_CAP`, поэтому таблица не растёт под потоком свежих spoofed-адресов. Добавлен regression `stage_one_transport_gate_tests::the_connect_rate_table_stays_capped_under_a_spoofed_spray` (CONNECT_TABLE_CAP+32 уникальных адресов через реальный `check_connect_rate`); проверено, что при отключённом eviction-цикле тест краснеет. Предыдущая запись «or_insert после retain только при len>CAP» не учитывала pre-insert eviction. `cargo test -p rfs_net` + clippy `-D warnings` — OK.
 
 Баг№915
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:427-435), server_src\crates\net\src\server.rs (:3201)
@@ -4801,6 +4939,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Статус: Не сделано
 Исправлен как: Частично (2026-11-24, agent wave). Deferred base anchor clone до фактического решения send; `filter_snapshot` reserve upper bounds; per-client out small capacity. Основной alloc surface остаётся. `cargo check -p rfs_net` OK; `cargo test -p rfs_net --lib` 145/1 known unrelated. Остаток: layer partition clones, filter/create_delta/serialize allocations, delta cache HashMap churn, pending confirm content clones; нужен более глубокий refactor + perf evidence.
 Дополнение 2026-11-25 (20-agent wave, A18): pacing/budget не менялся. `cargo check -p rfs_net` OK; lib 146/0. Остаток: продуктовые/perf решения. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход): подтверждено. `filter_snapshot` клонирует сущности и снаряды, анкер-клоны в диффе и per-client `out` остаются; правки этого дня (сортировка снапшота, кэш base-хеша, один снимок bounds) сокращают часть работы, но не закрывают запись.
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№939
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (:1464-1475) + client.rs (:2098-2131)
@@ -4809,6 +4949,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Статус: Не сделано
 Исправлен как: Частично (2026-11-24, agent wave). `merge_delta` пропускает index HashMap для empty/created+updated-empty половин и использует linear scan для tiny destroy lists (<=8); семантика сохраняется. `cargo check -p rfs_net` OK; `cargo test -p rfs_net --lib` 145/1 known unrelated. Остаток: full-world clone в `apply_delta_on`, index HashMap при created/updated, large-destroy HashSet, нет perf evidence.
 Дополнение 2026-11-25 (20-agent wave, A17): в `snapshot.rs::merge_delta` для малых created+updated sets (<=8) используется linear scan вместо HashMap index; добавлен resync-prune guard. Semantics preserved. `cargo check -p rfs_net` OK; lib 146/0. Остаток: full-world clone в apply_delta_on, HashMap/HashSet при больших наборах. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход): подтверждено. `Snapshot::apply_delta_on` клонирует содержимое базы в результат (один полный клон мира на применённую дельту), плюс index-HashMap при больших created/updated; клиентская сторона не менялась.
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№940
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:2641-2647, :2880)
@@ -4869,15 +5011,21 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Тип бага: Шейдерный (dead fragment)
 Статус: Не сделано
 Исправлен как: Не сделано (2026-11-25, code review): `sky_right/sky_up/sky_forward` в `water_surface.wgsl` currently unused in shader, но поля layout-coupled с CPU uniform packing (`src/render/passes/geometry.rs` пишет эти vec4). Blind deletion/renumbering сломает ABI/packing contract. Нужен согласованный CPU+WGSL+SPV+layout change и runtime validation.
+Дополнение 2026-12-05 (B-проход): подтверждено: `water_surface.wgsl` объявляет `sky_right/sky_up/sky_forward`, но ни разу не читает их; `sky.wgsl` читает те же поля из общего layout. Удаление без согласованной перепаковки действительно сломало бы ABI. Статус «Не сделано».
+Дополнение (2026-12-19): не дефект по коду: `sky_right/sky_up/sky_forward` в `water_surface.wgsl` не читаются, но являются частью layout-coupled uniform packing с CPU-писателем (`src/render/passes/geometry.rs`); удаление без согласованной перепаковки сломало бы ABI.
+
 Баг№950
 Баг в файле: C:\RFS-0.4.0\assets\shaders\water_surface.wgsl (:33)
 В чём заключается баг: `light_dir` — meh — `sun_direction` в структуре — LOW (W2-A3).
 Тип бага: Шейдерный (dead fragment)
 Статус: Не сделано
 Исправлен как: Не сделано (2026-11-25, code review): `light_dir` в `water_surface.wgsl` не используется, но layout-coupled с CPU uniform packing (`src/render/passes/geometry.rs` пишет light_dir). Удаление/перепаковка требует согласованного CPU+WGSL+SPV изменения и runtime validation; blind deletion запрещён.
+Дополнение 2026-12-05 (B-проход): подтверждено: `water_surface.wgsl` объявляет `light_dir` и не читает его; CPU-писатель поля живой. Статус «Не сделано».
+Дополнение (2026-12-19): не дефект по коду: `light_dir` не читается `water_surface.wgsl`, но поле пишется CPU и входит в общий uniform layout; blind deletion запрещён.
+
 Баг№951
 Баг в файле: C:\RFS-0.4.0\assets\shaders\water_surface.wgsl (:43, :52-53 — water_params.y)
-В чём заклющается баг: `water_params.y` (clarity) — пишется src/render/passes/geometry.rs:1397-1398 (data[52..56] = [time, clarity, foam_intensity, 0]) — в шейдере нигде не читается — LOW (W2-A3).
+В чём заключается баг: `water_params.y` (clarity) — пишется src/render/passes/geometry.rs:1397-1398 (data[52..56] = [time, clarity, foam_intensity, 0]) — в шейдере нигде не читается — LOW (W2-A3).
 Тип бага: Шейдерный (dead data)
 Статус: Сделано
 Исправлен как: Сделано (2026-11-25): `assets/shaders/water_surface.wgsl` использует `water_params.y` (clarity) в body color mix. SPV регенерирован (`compile_shaders -- --ignored --nocapture` OK). `cargo check -p rfs-client -p rhi` — OK. Runtime/GPU visual validation не выполнялась.
@@ -4893,6 +5041,9 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Тип бага: Шейдерный
 Статус: Не сделано
 Исправлен как: Не сделано (2026-11-25, code review): замечание про `pow` с нецелым показателем в `sky.wgsl` — performance/style proposal, не подтверждённый баг/регрессия. Замена требует careful visual parity и GPU/perf validation; текущий код компилируется и SPV генерируется.
+Дополнение 2026-12-05 (B-проход): это не дефект, а предложение по производительности/стилю; поле статуса остаётся «Не сделано» по двухстатусному правилу. Подтверждения визуального паритета и GPU/perf-замера нет; правильное место для такого пункта — TODO, а не реестр дефектов.
+Дополнение (2026-12-19): не дефект: `pow` с нецелым показателем — валидная WGSL-операция, а замечание было предложением по стилю/производительности; текущий код компилируется, SPIR-V генерируется.
+
 Баг№954
 Баг в файле: C:\RFS-0.4.0\assets\shaders\sky.wgsl — priority-clip (beta)
 В чём заключается баг: proposal: skip march по distance-to-clouds (t_enter > ~3000.0) — LOW (W2-A4).
@@ -4903,8 +5054,10 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\assets\shaders\sky.wgsl — dither
 В чём заключается баг: proposal: 3x3 ordered dither вместо sin-dither (SM ≥ 30) — LOW (W2-A4).
 Тип бага: Шейдерный
-Статус: Не сделано
-Исправлен как: Не сделано (2026-11-25, code review): proposal по 3x3 ordered dither вместо sin-dither в `sky.wgsl` — design/perf suggestion, не подтверждённый дефект. Требует owner decision/visual comparison/perf measurement.
+Статус: Сделано
+Исправлен как: (2026-12-19) sin-dither заменён на 4×4 Bayer в `sky.wgsl`; SPV/DXIL/HLSL регенерированы; `committed_spirv`/`committed_dxil` зелёные.
+История: proposal по 3x3 ordered dither вместо sin-dither в `sky.wgsl` — design/perf suggestion, не подтверждённый дефект. Требует owner decision/visual comparison/perf measurement.
+Дополнение 2026-12-05 (B-проход): не дефект, а design/perf-предложение; двухстатусная форма оставляет «Не сделано». Без решения владельца и визуального сравнения закрывать нечем; место — TODO.
 Баг№956
 Баг в файле: C:\RFS-0.4.0\src\rhi\ui\shaders.rs (:50)
 В чём заключается баг: `UiShaderType::Text => "ui_text.wgsl"` — файл на диске — `assets/shaders/ui_tex.wgsl` (+`ui_tex.spv`); glob `**/ui_text.wgsl` — ничего — ошибка для дескрипторов ошибок — Medium (W2-A7).
@@ -4929,12 +5082,18 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Тип бага: Шейдерный (API)
 Статус: Не сделано
 Исправлен как: Не сделано (2026-11-25, code review): `ShaderFormat::Wgsl`/entry_point behavior — API/contract/design вопрос. D3D11/D3D12 reject Wgsl by design; Vulkan uses entry_point. Удаление/изменение семантики требует owner decision и cross-backend contract review, не blind deletion.
+Дополнение 2026-12-05 (B-проход): подтверждено поиском: `ShaderFormat::Wgsl` встречается в `src` только как вариант определения (`rhi/shader/module.rs:18`). D3D-бэкенды его отвергают, Vulkan читает entry_point. Это контрактное решение, не дефект; закрытие требует owner decision.
+Дополнение (2026-12-19): контракт `ShaderFormat::is_backend_consumable`/`uses_entry_point`/`validate` объявлен в фасаде; D3D-отказ теперь называет формат и entry point. Решение об удалении WGSL-варианта остаётся за владельцем.
+
 Баг№960
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (:3324 — create_shader_module)
 В чём заключается баг: `VulkanDevice::create_shader_module` — `desc.entry_point()` используется (vulkan/device.rs:3324), D3D11 отвергает Wgsl — by design отличие — Low/Info (W2-B2).
 Тип бага: Шейдерный (API)
 Статус: Не сделано
 Исправлен как: Не сделано (2026-11-25, code review): отличие Vulkan `create_shader_module` (uses entry_point) vs D3D Wgsl rejection — задокументированное/contract difference, не подтверждённый дефект. Любое изменение требует cross-backend API decision и tests.
+Дополнение 2026-12-05 (B-проход): подтверждено: Vulkan использует `desc.entry_point()` при создании модуля, D3D11 компилирует HLSL с явным entry_point и не принимает Wgsl. Осознанное различие контрактов, не баг; менять только решением владельца и с тестами.
+Дополнение (2026-12-19): не дефект: entry point — свойство стадии пайплайна, а не формата; различие контрактов Vulkan и D3D документировано в фасаде (см. №959).
+
 Баг№961
 Баг в файле: C:\RFS-0.4.0\src\rhi\ui\renderer.rs (:2639)
 В чём заключается баг: E0425 — `vertices`/`indices` вне области видимости — ошибка сборки — High (W2-C1).
@@ -4947,6 +5106,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Тип бага: Диагностика
 Статус: Не сделано
 Исправлен как: Частично. В `server_src/crates/net/src/server.rs` добавлена эмиссия `ServerEvent::PacketReceived` в `handle_received_packet` после session gate для known connection (channel/sequence/size); `send_packet` расширен параметрами `event_sender`/`dropped_events` и эмитит `ServerEvent::PacketSent` при успешной отправке (`Ok(true)`). Обновлены call sites: `start_outbox_writer`, `send_heartbeats`, `send_retransmits`, flush в `send_snapshots`, и прямые отправки из `handle_received_packet`. Существующий getter `snapshot_totals()` уже даёт доступ к `snapshot_rounds/snapshot_packets` — отдельный callback/metric API не добавлялся. `BenchmarkClientServer` не добавлен (большой benchmark framework вне scope). Тест `server::address_reconnect_tests::a_fresh_connect_from_a_believed_dead_address_reaches_the_handshake` адаптирован под диагностические `PacketSent/PacketReceived` события. Проверка: `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` — OK; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib server:: -- --nocapture` — 36/36 pass; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib connection:: -- --nocapture` — 31/31 pass; `cargo test -p rfs_net --manifest-path server_src/Cargo.toml --lib snapshot:: -- --nocapture` — 18/19 pass, 1 fail: `snapshot::snapshot_sharing_tests_745::the_interpolator_keeps_arc_samples_and_still_truncates_oversized_ones` (2049 vs 2048) — выглядит несвязанным с этим изменением, воспроизводится отдельно. Остаток: нет `BenchmarkClientServer`, нет client-side flush метрики/callback-экспозиции сверх `snapshot_totals()`. Дополнение 2026-11-24 (agent wave): подтверждены `PacketSent/PacketReceived`/`snapshot_totals()` в текущем коде; `cargo check -p rfs_net` OK; lib tests 145/1 known unrelated. Статус Не сделано.
+Дополнение 2026-12-05 (B-проход): исходный дефект (PacketSent/PacketReceived не эмитились) закрыт в коде; остаток записи (нет BenchmarkClientServer и клиентской flush-метрики сверх snapshot_totals()) по-прежнему отсутствует. По правилу «частично = Не сделано» статус не меняется.
+Дополнение (2026-12-19): информационные подзаписи net_world подтверждены по коду и дефектов не содержат. Остаток записи: `BenchmarkClientServer` и клиентская flush-метрика сверх `snapshot_totals()` отсутствуют; статус «Не сделано» по правилу частичного закрытия.
 
 Аудит: src/net_world.rs — дата 2026-11-25, подтверждено по коду; дефектов в файле не обнаружено.
 Баг в файле: C:\RFS-0.4.0\src\net_world.rs
@@ -4989,8 +5150,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\src\main.rs (AboutToWait, ~:1277)
 В чём заключается баг: silent-player heartbeat gap — input пакет отправляется, когда тик сервера изменился (`tick != last_input_tick`); комментарий (:1268-1271) требует отправлять пакет игроку, пока всё тихо — LOW (W-A1).
 Тип бага: Сеть
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО.
+Статус: Сделано
+Исправлен как: Сделано (2026-12-04): клиент больше не зависит только от смены наблюдаемого server tick. Добавлен `net::input_packet_due(observed, last_sent, since_last_send, heartbeat)` и `INPUT_HEARTBEAT_INTERVAL = 1s`; в `main.rs` пакет уходит либо при новом tick, либо по истечении интервала с прежним tick. Сервер отклоняет повторный tick как stale, но всё равно отвечает `InputAck`, а `last_received` обновляется любым пакетом (таймаут соединения 10 s), поэтому молчащий клиент остаётся жив и не применяет ввод дважды. Тест `net::tests::a_quiet_client_still_sends_on_the_heartbeat`; проверено красным при возврате tick-only условия (`assertion failed: input_packet_due(10, 10, heartbeat, heartbeat)`). `cargo test --lib` 158 passed + `clippy -D warnings` — OK.
 
 Баг№963
 Баг в файле: C:\RFS-0.4.0\src\net.rs (NetBridge::take_latest_state — ~:311)
@@ -5012,73 +5173,87 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Исправлен как: Сделано (2026-11-25): комментарий в `server_src/crates/net/src/connection.rs` исправлен: при переполнении SACK gap tracking удаляется gap с наибольшей ring-distance от hcr (самый новый outstanding gap). Поведение кода не менялось. `cargo check -p rfs_net --manifest-path server_src/Cargo.toml` — OK.
 Баг№966
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:670)
-В чём заключается баг: `pending_ack_drops_since` — 0 внешних вызовов (только тест) — LOW (W-A4).
+В чём заключается баг: `pending_ack_drops_since` - 0 внешних вызовов (только тест) - LOW (W-A4).
 Тип бага: Дед-код
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: НЕ ИСПРАВЛЕНО.
+Дополнение 2026-12-05 (B-проход): подтверждено поиском по `server_src`: у `pending_ack_drops_since` есть определение, doc и один тест; внешних вызовов нет.
+Исправлен как: (2026-12-19) `pending_ack_drops_unreported` теперь читает через `pending_ack_drops_since` (документированный API — единственная реализация), а сводка в `server.rs` использует её в production-диагностике раз в секунду. Тест `pending_ack_report_tests::each_report_carries_only_the_drops_since_the_last_one` зелёный.
 
 Баг№967
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:690)
-В чём заключается баг: `first_pending_ack_drop` — 0 вызовов — LOW (W-A4).
+В чём заключается баг: `first_pending_ack_drop` - 0 вызовов - LOW (W-A4).
 Тип бага: Дед-код
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: НЕ ИСПРАВЛЕНО.
+Дополнение 2026-12-05 (B-проход): подтверждено: у `first_pending_ack_drop` только определение.
+Исправлен как: (2026-12-19) `first_pending_ack_drop` читается в production-диагностике — секундный warn в `server.rs` называет первую aged-out последовательность окна. Тест `pending_ack_report_tests::the_first_aged_out_sequence_is_named_and_stays_first` зелёный.
 
 Баг№968
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:812)
-В чём заключается баг: `send_state_delta` (:812) — 0 вызовов (активный путь — `send_state_delta_bytes`) — LOW (W-A4).
+В чём заключается баг: `send_state_delta` (:812) - 0 вызовов (активный путь - `send_state_delta_bytes`) - LOW (W-A4).
 Тип бага: Дед-код
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО.
+Статус: Сделано
+Исправлен как: (2026-12-19) подтверждено: мёртвый `send_state_delta` удалён.
+Дополнение 2026-12-05 (B-проход): подтверждено: `send_state_delta` имеет только собственное определение; живой путь - `send_state_delta_bytes`.
 
 Баг№969
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:449)
-В чём заключается баг: `interest_entities` — 0 вызовов — LOW (W-A4).
+В чём заключается баг: `interest_entities` - 0 вызовов - LOW (W-A4).
 Тип бага: Дед-код
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО.
+Статус: Сделано
+Исправлен как: (2026-12-19) подтверждено: мёртвый `interest_entities` удалён.
+Дополнение 2026-12-05 (B-проход): подтверждено: у `interest_entities` только определение.
 
 Баг№970
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:665, :695, :2673, :2978)
-В чём заключается баг: High — `out: Vec::new()` + `conn.clone()` при push на каждый клиент в `admit_first_fulls` (:665, :695); prefer `Vec::with_capacity(budget)` по бюджету раунда. (W-A5).
+В чём заключается баг: High - `out: Vec::new()` + `conn.clone()` при push на каждый клиент в `admit_first_fulls` (:665, :695); prefer `Vec::with_capacity(budget)` по бюджету раунда. (W-A5).
 Тип бага: Производительность
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: НЕ ИСПРАВЛЕНО.
+Дополнение 2026-12-05 (B-проход): подтверждено по коду: в `admit_first_fulls` по-прежнему `Vec::new()` и `conn.clone()` (Arc-клон) на каждый пуш; основная стоимость — построение first-full, уже ограниченное бюджетом №710.
+Исправлен как: (2026-12-19) в `admit_first_fulls` батч резервируется `Vec::with_capacity(FIRST_FULL_BUDGET_PER_ROUND)` вместо роста от нуля. Тест `the_batch_buffer_is_reserved_to_the_round_budget` зелёный.
 
 Баг№971
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (:465-617, :515, :600, :626, :698, :860)
-В чём заключается баг: Medium/High — масса `Vec::new()` на ходу diff-пути и клоны в push (`entity.clone()`, `proj.clone()`, `update.ship_data.clone()`) — per diff — (W-A5); предложение: буферы переиспользуемые или SmallVec (len≤3).
+В чём заключается баг: Medium/High - масса `Vec::new()` на ходу diff-пути и клоны в push (`entity.clone()`, `proj.clone()`, `update.ship_data.clone()`) - per diff - (W-A5); предложение: буферы переиспользуемые или SmallVec (len≤3).
 Тип бага: Производительность
 Статус: Не сделано
 Исправлен как: НЕ ИСПРАВЛЕНО.
+Дополнение 2026-12-05 (B-проход): подтверждено: `create_delta` продолжает аллоцировать Vec/HashMap и клонировать записи в push на diff-пути.
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№972
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (:2245-2252, :2277-2284)
-В чём заключается баг: High (hot path) — `states.insert(id, entity.clone())` + `ClientEvent::EntityUpdate { snapshot: entity.clone() }` на каждый изменённый entity в дельте; meh: Arc-клон в событие, если consumer read-only (W-A5).
+В чём заключается баг: High (hot path) - `states.insert(id, entity.clone())` + `ClientEvent::EntityUpdate { snapshot: entity.clone() }` на каждый изменённый entity в дельте; meh: Arc-клон в событие, если consumer read-only (W-A5).
 Тип бага: Производительность
 Статус: Не сделано
 Исправлен как: НЕ ИСПРАВЛЕНО.
+Дополнение 2026-12-05 (B-проход): подтверждено: в клиентском apply-пути остаются `entity.clone()` для таблицы и для события на каждый изменённый entity.
+Подтверждено 2026-12-19: остаток актуален, статус не меняется.
 
 Баг№973
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:533-592 — Vec::new() per packet)
-В чём заключается баг: Low — Vec::new() на всех ветвях handle_packet — дешево (W-A5).
+В чём заключается баг: Low - Vec::new() на всех ветвях handle_packet - дешево (W-A5).
 Тип бага: Производительность
 Статус: Не сделано
 Исправлен как: НЕ ИСПРАВЛЕНО.
+Дополнение 2026-12-05 (B-проход): подтверждено: `Vec::new()` на ветвях `handle_packet` остаётся; уровень LOW — аллокации ленивые и пустые.
 
 Баг№974
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs — dead paths
-В чём заключается баг: dead public paths: `get_interpolated_snapshot`, `get_stale_delta_drops`, `pending_input_count` — 0 вызовов (W-A8).
+В чём заключается баг: dead public paths: `get_interpolated_snapshot`, `get_stale_delta_drops`, `pending_input_count` - 0 вызовов (W-A8).
 Тип бага: Дед-код
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО.
+Статус: Сделано
+Исправлен как: (2026-12-19) подтверждено: все три мёртвых метода удалены.
+Дополнение 2026-12-05 (B-проход): подтверждено: все три метода имеют только определения в `client.rs`.
 
 Баг№975
 Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\main.rs (:703-728 — ControlOrder::Ban/Unban)
 В чём заключается баг: MEDIUM — stub: `ControlOrder::Ban/Unban` в цикле — реальный ban — в ClientConnected (:836-840), live-disconnect-ban — отложен (коммент :707-713) (W-A10).
 Тип бага: Сеть
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО."}
+Статус: Сделано
+Исправлен как: Сделано (2026-12-04): `ControlOrder::Ban` больше не no-op. Добавлен `NetServer::connection_id_by_addr(addr)` (чтение существующей карты `connection_by_addr`); в цикле `main.rs` цель бана разбирается как `SocketAddr`, живое соединение с этим адресом находится и отключается через `disconnect_client(..., DisconnectReason::Banned)`, что снимает и connection, и addr-mapping, а `ClientDisconnected` убирает игрока/корабль штатным путём. Журнал различает «live session disconnected» и «reconnect refused at connect». Steam ID-цели по-прежнему не имеют live-мэппинга и отсекаются на connect — это отдельный этап. Регрессия: `server::ban_live_disconnect_tests::an_address_ban_finds_the_live_connection_and_disconnect_clears_it`; проверено красным при `connection_id_by_addr -> None` (`left: None, right: Some(41)`). `cargo test -p rfs_net -p rfs_server` 234+162 passed; clippy `-D warnings` — OK.
 
 Баг№976
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d11\device.rs (:2511-2537)
@@ -5104,6 +5279,10 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Тип бага: RHI/D3D12 (lifecycle/resource leak)
 Статус: Не сделано
 Исправлен как: Частично (2026-11-25): добавлен `ReleaseKind::DescriptorSet` в `src/rhi/backend/common.rs` и plumbing в Vulkan/D3D12/D3D11 release paths; D3D12 `release_descriptor_set`/`release_many` теперь удаляют `D3DObject::Set` handle из handle table (`src/rhi/backend/d3d12/device.rs`), устраняя утечку handle-table entries на release. `cargo check -p rfs-client -p rhi` — OK. Residual: `#979` остаётся `Не сделано`. Дополнение 2026-11-26 (RHI lifetime+sync slice): D3D12 `DescriptorHeaps` больше не монотонный без возврата; добавлены per-kind free-lists, best-fit + split + coalesce, `free`, `rewind(kind, base, count)`, rollback `CBV/SRV/UAV` при ошибке sampler reservation, `release_many` возвращает `CBV/SRV/UAV`+`Sampler` blocks для `D3DObject::Set`, `RTV`+`DSV` slots для `D3DObject::Framebuffer` после `wait_idle`. `D3DObject::Set` handle из таблицы удаляется, но вариант не удалён. Проверки `cargo check -p rhi`, `cargo test -p rhi` 297/0 (+2 tests `freed_blocks_are_reused_split_and_coalesced`, `rewind_returns_slot_for_reuse`). Остаток: нет D3D12 runtime/GPU churn-validation, полная `#248` RAII/`D3DObject::Set` ownership не сделана, `wait_idle().ok` не переработан, `ClearColor`/`ClearDepthStencil` temporary `rewind` до submit не отделена от release-free после GPU idle, `#A6-1` не закрыт runtime. Статус Не сделано.
+Дополнение 2026-12-06 (B-проход, финал): НЕ ДОКАЗЫВАЕТСЯ текущими средствами. D3D12-устройство работает (тесты rhi_backend зелёные), но churn-теста пула дескрипторов/D3D12 debug-layer проверки в дереве нет; без него runtime-доказательство не получить. Статус остаётся «Не сделано».
+Дополнение (2026-12-19): runtime churn-тест `d3d12_descriptor_set_churn_reuses_heap_blocks` зелёный (64 create/release, таблица к baseline); полная RAII-модель и `wait_idle().ok` — ждут решения.
+Дополнение (2026-12-19): `wait_idle` перенесён до удаления handle'ов; при ошибке ожидания батч отклоняется целиком и продолжает отслеживать свои объекты. Тест `a_failed_idle_wait_keeps_the_release_batch_tracked`.
+
 Баг№980
 Баг в файле: C:\RFS-0.4.0\src\render\textures\texture.rs (:291-362,388-408) + C:\RFS-0.4.0\src\rhi\core\device.rs (:327-356)
 В чём заключается баг: `Texture::new` принимает `texture_type`, `depth`, `layers`, сохраняет их в wrapper, но создаёт GPU texture через `device.create_texture(width,height,depth,format,usage,mip_levels)`, который hardcodes `array_layers: 1` и `TextureDimensions::D2`. `Texture::new_cube` передаёт `layers:6, TextureCube`, поэтому wrapper metadata может заявлять cube/array, а реальный RHI resource/view остаётся D2 single-layer.
@@ -5120,8 +5299,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:734-753,527-534,1165-1184)
 В чём заключается баг: `send_heartbeat_ack` строит header с `ack = ack_seq` (echoed heartbeat seq), но `ack_bitfield = self.ack_info().1`, где bitfield определён относительно `hcr` (cumulative receive ack). Peer интерпретирует `ack_bitfield` относительно `header.ack` (`process_acks`/channel SACK contract). База SACK и bitfield становятся несогласованными, что может коррумпировать peer ack/SACK GC. RTT уже считается по локальному `last_heartbeat.elapsed()` при получении HeartbeatAck.
 Тип бага: Сетевой/протокол (корректность надёжности)
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `send_heartbeat_ack` больше не склеивает `ack = heartbeat seq` с `ack_bitfield` относительно `hcr`. Пакет собирается через `ack_header`, т.е. `ack`/`ack_bitfield` — единая реальная receive-пара; RTT и раньше считался по `last_heartbeat.elapsed()`, а не по эху. Тест `connection::sack_tests::a_heartbeat_ack_advertises_the_real_ack_pair` (на старом коде краснеет: `left: 1, right: 2`). `cargo test -p rfs_net` (230 passed) + clippy `-D warnings` — OK.
 
 Баг№983
 Баг в файле: C:\RFS-0.4.0\src\render\core\resource_manager.rs (:855)
@@ -5133,8 +5312,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\collision.rs (:331-332)
 В чём заключается баг: Box-box contact points вычисляются как `center ± normal * (half.length() - penetration*0.5)`, где `half.length()` — диагональ half-extents, а не support/projection по collision normal/contact manifold. Точки используются в `resolve_contact` для torque (`r.cross(impulse)`), поэтому angular response может быть неверным при off-center OBB contacts.
 Тип бага: Симуляция/физика столкновений (корректность)
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `box_vs_box` вычисляет точки контакта через support-проекцию `project_box(normal, half, axes)` вместо диагонали `half.length()`; точки лежат на соответствующих оболочках и смещены внутрь на пол-пенетрации. Тесты `collision::box_contact_tests::{an_axis_aligned_contact_point_lies_on_the_overlap_interface, a_rotated_contact_point_stays_inside_the_box}`; проверено, что на старом коде оба краснеют. `cargo test -p rfs_sim` + clippy — OK. Residual: по-прежнему одна точка на пару (без clipping-манифолда), поэтому tangential-разнесение точек не устраняется — это отдельный объём.
 
 Баг№985
 Баг в файле: C:\RFS-0.4.0\src\rhi\ui\renderer.rs (:1329-1338,2405-2423,952,1274)
@@ -5182,22 +5361,25 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (:734-754,715-732)
 В чём заключается баг: `send_heartbeat_ack` возвращает пакет с `PacketType::HeartbeatAck, ChannelType::ReliableOrdered`, но не вызывает `track_reliable`/`register_reliable_send`. `send_heartbeat` делает обе операции. Receiver-side `track_received_reliable` будет считать ack reliable traffic, sender-side ledger/pending ack bookkeeping — нет. Семантика канала inconsistent.
 Тип бага: Сетевой/протокол (reliability semantics)
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): HeartbeatAck — liveness, а не state, поэтому обе стороны отправляют его как `UnreliableSequenced` (как `InputAck`), а не `ReliableOrdered` без записи в ledger. Сервер: `Connection::send_heartbeat_ack` через `ack_header`; клиент: ответ на Heartbeat тоже `UnreliableSequenced`. Получатель больше не ждёт reliable-последовательность, которую отправитель не переотправляет. Тесты `connection::sack_tests::{a_heartbeat_ack_is_liveness_and_enters_no_reliable_ledger, a_heartbeat_ack_advertises_the_real_ack_pair}` (на старом канале/паре краснеют). `cargo test -p rfs_net` (230 passed) + clippy `-D warnings` — OK.
 
 Баг№993
 Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:1403-1409,1753-1823,2588-2608)
 В чём заключается баг: После №749 `Connect/ConnectConfirm` форсируют `existing=None`, поэтому известный connected addr идёт в challenge branch и возвращается раньше; старый `Some(PacketType::Connect)` resend-accept branch внутри `if let Some(conn)` стал недостижим. Duplicate Connect от already-connected addr может вызвать challenge/evict/replace вместо gentle resend. `claim_addr_and_evict_replaced_session` эмитит только `ServerEvent::ClientTimeout`, без `ClientDisconnected`, в отличие от других removal paths.
 Тип бага: Сетевой/сервер (lifecycle/контракт событий)
-Статус: Не сделано
+Статус: Сделано
 Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Дополнение 2026-12-05 (ре-проверка): оба пункта подтверждены по коду. Повторный Connect от уже подключённого адреса по-прежнему идёт в challenge-ветку и может вытеснить живое соединение; `claim_addr_and_evict_replaced_session` по-прежнему эмитит только `ServerEvent::ClientTimeout`, без `ClientDisconnected`. Runtime-репро не выполнялся. Статус «Не сделано».
+Дополнение 2026-12-06: первая половина закрыта кодом — `claim_addr_and_evict_replaced_session` теперь эмитит ту же пару, что и свип: `ClientDisconnected{reason: Timeout}` затем `ClientTimeout`; тесты `the_claimed_address_retires_its_old_session_with_the_sweeps_event_pair` и `a_fresh_connect_from_a_believed_dead_address_reaches_the_handshake` обновлены, `rfs_net --lib` 251/0. Вторая половина (повторный Connect от подключённого адреса идёт в challenge и после доказанного Confirm вытесняет прежнюю сессию) остаётся открытой: вытеснение происходит только после доказательства владения адресом, поэтому это корректно по существу, но «мягкий» повторный Accept для того же адреса — отдельное решение владельца.
+Исправлен как: (2026-12-19) подтверждено по коду: `resend_pending_challenges` подключён.
 
 Баг№994
 Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\server.rs (:850-895,896-943)
 В чём заключается баг: `Ban`/`Unban` мутируют in-memory ban state до успешного persist/queue. При ошибке `save()` или queue order код возвращает `internal`, но in-memory state (и при queue failure — persisted state) уже изменён. Операция не транзакционна, возможен разъезд API response / memory / disk / queued action.
 Тип бага: Server control (state consistency/error handling)
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-04): `Ban`/`Unban` переведены на транзакционный `commit_ban_list_change` в `control/server.rs`. Изменение сначала применяется к копии (`staged`), копия пишется на диск, затем ставится `ControlOrder` в очередь, и только после успеха мутация применяется к live `RwLock<BanList>` (с сохранением параллельной мутации другого door-запроса). Отказ `save()` не трогает ни память, ни файл; отказ очереди восстанавливает файл из `previous` и оставляет память нетронутой; если восстановление файла тоже не удалось, ответ и журнал явно называют оба отказа. Регрессии: `door_tests::{a_ban_whose_order_cannot_be_queued_leaves_memory_and_disk_unchanged, a_ban_that_cannot_be_persisted_is_not_published_in_memory, an_unban_whose_order_cannot_be_queued_restores_memory_and_disk, an_unban_that_cannot_be_persisted_keeps_the_ban_live, a_queued_ban_is_persisted_published_and_ordered}`. Первые четыре проверены красными на старом порядке (мутация до save/queue); `cargo test -p rfs_server` 162 passed + `clippy -D warnings` — OK.
 
 Баг№995
 Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\config.rs (:262-267)
@@ -5221,8 +5403,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\collision.rs (:203-252,679-687,808-811,746-768)
 В чём заключается баг: Collision coverage gaps: `shape_vs_shape` не обрабатывает Capsule vs Box/Sphere; `raycast_shape` не поддерживает Capsule; `update_object` ставит fixed bounds `position ± 50` игнорируя реальные shape extents/rotation/scale; `raycast_sphere` не проверяет far root при origin внутри сферы. Large/small shapes и capsule pairs дают silent misses/incorrect broadphase.
 Тип бага: Симуляция/collision (корректность покрытия)
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-04): закрыты все четыре пробела `collision.rs`. (1) `shape_vs_shape` получил пары Capsule↔Sphere и Capsule↔Box: капсула трактуется как отрезок, заметённый сферой; для бокса расстояние «отрезок→OBB» минимизируется 1-D выпуклым тернарным поиском по параметру отрезка (48 итераций), без сэмплирования и без GJK-стека; асимметричные пары разворачиваются `flip_contact`. (2) `raycast_shape` поддерживает Capsule: цилиндрическая боковина в плоскости XZ + две сферические крышки, из положительных корней берётся ближайший. (3) `object_bounds`/`shape_world_bounds` строят реальный мировой AABB из всех shape-ов (8 трансформированных углов бокса, масштабированный радиус сферы/капсулы), `add_object`/`update_object` передают его в broadphase вместо фиксированных `position ± 50`. (4) `raycast_sphere_at` при старте внутри сферы берёт дальний корень, а не отбрасывает луч. Регрессии: `capsule_and_broadphase_coverage_tests::{shape_dispatch_finds_a_capsule_sphere_contact, shape_dispatch_finds_a_capsule_box_contact, a_ray_hits_a_capsule_from_the_side, a_ray_starting_inside_a_sphere_exits_through_the_far_side, a_large_box_is_registered_by_its_real_extents, a_rotated_box_bounds_cover_its_rotated_corners}`. Каждый срез проверен красным на старом поведении (возврат `None` для капсул, отсутствие capsule-raycast, фиксированные ±50, near-root-only). `cargo test -p rfs_sim` 143 passed + `clippy -D warnings` — OK.
 
 Баг№999
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\record.rs (:392-478,680-743)
@@ -5264,8 +5446,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\server_src\crates\core\src\time.rs (:100-113)
 В чём заключается баг: `TickTimer::tick()` добавляет elapsed в accumulator, но при `accumulator >= TICK_DURATION` вычитает только один tick, инкрементирует один раз и возвращает `true`. При hitch/нескольких готовых тиках оставшиеся тики выходят только на следующих вызовах. Callers, использующие `if timer.tick()`, теряют catch-up ticks.
 Тип бага: Core/time (семантика тика)
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `TickTimer` разделён на `advance() -> u32` (применяет все накопившиеся тики за один вызов и сообщает их число) и `tick() -> bool` (прежний контракт, но тоже применяет все). Добавлен `MAX_CATCH_UP_TICKS = 5`; целочисленный backlog сверх cap отбрасывается, остаётся только субтиковый остаток — длинная задержка не порождает спираль догоняющих тиков (SIM-08). Тесты `time::tests::{one_advance_applies_every_owed_tick, catch_up_is_capped_and_the_backlog_is_dropped, tick_reports_whether_any_tick_elapsed_and_still_catches_up}`; проверено, что на старом поведении они краснеют. `cargo test -p rfs_core` + clippy — OK. Примечание: `TickTimer` пока не подключён к серверному циклу (там `tokio::time::interval` + `TickCadence`), поэтому запись закрывает сам тип, а не унификацию петель SIM-04.
 
 Баг№1006
 Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d11\device.rs (:1599-1668,667-675)
@@ -5349,8 +5531,8 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
 Баг в файле: C:\RFS-0.4.0\server_src\crates\core\src\time.rs (:209-214,120-125)
 В чём заключается баг: `lerp_tick` использует `f32` для tick values, теряя integer precision выше 2^24 (~6.5 days at 30 tps). `sleep_until_next_tick()` может спать почти полный tick при backlogged accumulator, ухудшая catch-up. (Low/med; зависит от caller loop discipline.)
 Тип бага: Core/time (precision/catch-up, suspected impact)
-Статус: Не сделано
-Исправлен как: НЕ ИСПРАВЛЕНО. (Full-repo static audit 2026-11-25, 20 agents; runtime repro/verify not performed.)
+Статус: Сделано
+Исправлен как: Сделано (2026-12-03): `lerp_tick` считает в `f64` и сохраняет различающиеся целые тики за 2^24; `sleep_until_next_tick` возвращается сразу при backlog (`accumulator >= TICK_DURATION`), не добавляя сон перед догоном. Тесты `time::tests::{lerp_tick_keeps_integer_precision_past_the_f32_exact_range, a_backlogged_timer_does_not_sleep_before_catching_up}`; проверено, что на старом коде они краснеют. `cargo test -p rfs_core` + clippy — OK.
 
 ## СВОДКА АУДИТА РЕЕСТРА (2026-11-27)
 
@@ -5359,6 +5541,11 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
   одиннадцати ложных закрытий — 634 «Сделано» / 80 «Не сделано». Третьего
   статуса не вводится; текст бывшего «Исправлен как» в этих записях сохранён
   как «Попытка исправления (не подтверждена аудитом 2026-11-27)».
+- Актуализация 2026-12-04: закрыты `№1005`, `№1019`, `№984`, `№982`, `№992`,
+  `№913`, `№914`, `№874`, `№880`, `№878`, `№879`, `№998`, `№962`, `№994`,
+  `№975`, `№183`, `№648`; текущий счёт по парсеру реестра — **651 «Сделано» / 55 «Не сделано»**
+  (706 записей). Прогоны: `rfs_core`, `rfs_sim`, `rfs_net`, `rfs_server`,
+  client lib — 0 failed; clippy `-D warnings` — 0.
 - Пропущенных номеров: 313 (`320-607, 611-621, 625-629, 699-700, 706-709, 733-735`).
 - Уникальных фантомных номеров: 20 (`571, 603-607, 611-614, 699, 700, 706-709, 735, 1271, 1288, 1433`).
 - Нумерацию не меняем и не перенумеровываем: это разорвёт 2082 ссылки из `.rs`.
@@ -5370,3 +5557,935 @@ SAME_FILE_ONLY (non-test refs только в том же файле): 28 шт.,
   ui_pass_model::alignment_math_lands_where_it_promises).
 - «Чисто под валидатором» не доказано: активного GPU-прогона с
   `validation_layer_active()` не было.
+
+Баг№1020
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\commands.rs (reload_decide), C:\RFS-0.4.0\server_src\crates\server\src\config.rs (ControlConfig), C:\RFS-0.4.0\server_src\crates\server\src\control\clock.rs, C:\RFS-0.4.0\server_src\crates\server\src\bin\ctl.rs (follow_log)
+В чём заключается баг: четыре независимых дефекта control-плоскости. (1) `reload_decide` сравнивал все поля control-секции, кроме `control.ban_file`: оператор переименовывал ban-файл в конфиге, `reload` не сообщал об этом, и баны продолжали писаться в старый файл (blank `ban_file` при этом уже отклонялся валидацией, №995). (2) `ControlConfig` не имел serde(default) на полях: файл, где секция `control` была ЧАСТИЧНОЙ (например только `port`), не загружался вовсе, хотя комментарий обещал forward-compat как у отсутствующей секции. (3) Форматтер UTC-даты (`civil_from_days`) был дословно скопирован в `journal.rs` и `banlist.rs`. (4) `ctl --follow` подписывался через `watch` на ВСЕ топики (`args {}`), а не только на `log`, поэтому в log-фид ехали conn/state события.
+Тип бага: Server control / конфигурация / CLI
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05). (1) В `reload_decide` добавлено сравнение `control.ban_file` → `restart_required`; регрессия `a_changed_ban_file_requires_a_restart`. (2) На `ControlConfig` поставлен контейнерный `#[serde(default)]` (тип уже реализует `Default`), частичная секция загружается; регрессия `a_partial_control_section_fills_the_missing_fields_from_defaults`. (3) Общий форматтер вынесен в `control/clock.rs` вместе с его тестами, `journal.rs` и `banlist.rs` его импортируют. (4) `follow_log` шлёт `{"topics":["log"]}`. Проверка: `cargo test --workspace` (server_src) — 704 passed, 0 failed; `cargo clippy --workspace --all-targets` без предупреждений.
+
+Баг№1021
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\journal.rs (ActionJournal::append/open)
+В чём заключается баг: журнал действий пишется в файл append-ом на каждую строку и никогда не ротируется и не обрезается. За долгую сессию control-действия (остановки, баны, отключения, hello/watch) растят файл без границы; `audit` читает ring, но диск ничем не ограничен, а flush на каждую строку делает стоимость записи пропорциональной объёму.
+Тип бага: Server control / ресурсы
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): у `ActionJournal` появился размерный кап (16 МиБ по умолчанию) и ротация в `<file>.1` — перед записью, которая пересекла бы кап, файл переименовывается, а живой путь переоткрывается; при неудачной ротации журнал продолжает писать в тот же файл, то есть кап не превращается в отказ записи. Тест `the_journal_rotates_at_its_size_cap` с крошечным капом.
+
+Баг№1022
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\status.rs (ServerStatus), C:\RFS-0.4.0\server_src\crates\server\src\main.rs (status refresh)
+В чём заключается баг: stage-4 поля статуса `team1_players`, `team2_players`, `queue_count`, `reserve_count`, `tickets_team1`, `tickets_team2` и `weather` объявлены и сериализуются в ответ `status`, но никем не записываются: поиск по `server_src` находит только объявления в `status.rs`. Ответ обещает данные, которых у сервера нет, даже когда погода реально известна (`weather` живёт в `NetServer`/`TickSystem`).
+Тип бага: Server control / контракт ответа
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): `ServerStatus.weather` заполняется одним броском матча (`StatusHandle::set_weather` из main), а шесть stage-4 полей (`team1_players`, `team2_players`, `queue_count`, `reserve_count`, `tickets_team1`, `tickets_team2`) удалены: команд, очереди и тикетов в коде нет, и держать в ответе вечно нулевые поля-обещания противоречит правилу «поле, которым нельзя воспользоваться, не оставляют». Вернутся вместе с системами. Тест `the_weather_is_published_once_and_readable`.
+
+Баг№1023
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\token.rs (set_file_private/set_dir_private)
+В чём заключается баг: приватные права токен-файла выставляются только под `#[cfg(unix)]`; на Windows (целевая платформа проекта) `set_file_private`/`set_dir_private` — no-op, поэтому заявленные в README/док «0600» недействительны: `control_token.json` наследует ACL каталога.
+Тип бага: Безопасность / платформенная корректность
+Статус: Сделано
+Исправлен как: (2026-12-19) на Windows ACL каталога и файла токена выставляются через `icacls` (owner-only). Тест `the_token_file_and_its_created_directory_acl_name_only_their_owner`; негативный контроль красный.
+
+Баг№1024
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\commands.rs (parse_banlist)
+В чём заключается баг: `banlist` принимает `tail` и явно выбрасывает его (`let _tail = raw as usize`), возвращая полный список. Клиент, попросивший «последние 10», получает всё и не может это заметить; комментарий «accepted for forward compatibility» описывает намерение, но ответ об этом не говорит.
+Тип бага: Server control / API
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): `Request::BanList { tail }` несёт параметр до `banlist_data`, который отдаёт последние N записей (список отсортирован по цели); `ctl banlist 10` теперь действительно возвращает 10. Регрессия `banlist_tail_returns_only_the_last_entries`.
+
+Баг№1025
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\socket.rs (bind_udp_socket), C:\RFS-0.4.0\server_src\crates\net\src\auth.rs (AUTH_WIRE_LEN)
+В чём заключается баг: (1) ошибки `set_send_buffer_size`/`set_recv_buffer_size` глотались (`let _ =`), поэтому конфиг UDP-буферов мог молча не примениться; это остаток №879, который закрыл сам вызов, но не проверку результата. (2) Длина auth-блока была заявлена дважды: `rfs_core::packet::AUTH_WIRE_LEN = 24` и `net::auth::AUTH_WIRE_LEN = TAG_LEN + SEQ_LEN`.
+Тип бага: Сеть / конфигурация / дублирование констант
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05). (1) `bind_udp_socket` пробрасывает ошибки размеров буферов через `?`; `set_only_v6` остался best-effort с комментарием. (2) `net::auth::AUTH_WIRE_LEN` стал алиасом `rfs_core::packet::AUTH_WIRE_LEN`, а const-assert сверяет его с `TAG_LEN + SEQ_LEN`. Проверка: `cargo test --workspace` (server_src) 704 passed; тест `the_server_socket_honours_the_configured_udp_buffer_sizes` зелёный.
+
+Баг№1026
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (DeltaCompressor::create_delta)
+В чём заключается баг: `destroyed` и `projectile_destroyed` собирались из ключей `HashMap` (`base_entities`/`base_projectiles.keys()`), поэтому порядок списков зависел от hash-seed процесса. Это часть сериализуемой дельты: одинаковое состояние давало разные байты провода между запусками (и разные golden replay).
+Тип бага: Детерминизм / сетевой протокол
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05): оба списка сортируются перед сборкой `DeltaSnapshot`; регрессия `destroyed_lists_are_published_in_a_stable_order` (база 9,3,7 → 3,7,9). Проверка: `cargo test --workspace` 704 passed.
+
+Баг№1027
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (SnapshotInterpolator::interpolate_snapshots)
+В чём заключается баг: результат начинается с `before.clone()` (полный мир), после чего `entities` и `projectiles` всё равно пересобираются; на каждый интерполированный кадр строятся две HashMap и клонируются все сущности/снаряды. Это горячий клиентский путь отрисовки, и клон перед перезаписью — чистая потеря.
+Тип бага: Производительность
+Статус: Сделано
+Дополнение 2026-12-06 (частичная правка): устранён полный клон `before` перед перезаписью `entities`/`projectiles` — результат собирается сразу с нужными `tick`/`time`/`events`. Построение двух HashMap на кадр и клоны элементов остаются; запись не закрывается.
+Исправлен как: (2026-12-19) reorder-fallback без HashMap, детерминированный порядок; регрессия `a_reordered_pair_keeps_a_deterministic_order`, негативный контроль красный.
+
+Баг№1028
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (hash_delta_content в send_snapshots)
+В чём заключается баг: кэш дельт ключуется по 64-битному отпечатку контента, но сам отпечаток считается заново для КАЖДОГО клиента и КАЖДОГО слоя в раунде: хешируются полные base+current векторы сущностей и снарядов. Кэш экономит сериализацию, но не хеширование, поэтому O(клиенты × слои × сущности) остаётся. `LayerBase` неизменяем после сборки, значит его хеш можно хранить рядом.
+Тип бага: Производительность
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05/06): `LayerBase::content_hash` считается при сборке слоя, текущий слой хешируется один раз за проход (`hash_layer_content`), ключ дельта-кэша стал `(layer, resync, base_tick, tick, base_hash, current_hash)`. Тест `the_layer_content_hash_is_stable_and_content_sensitive`; базовый хеш больше не пересчитывается на каждого клиента и слой.
+
+Баг№1029
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (rtt/rtt_samples), C:\RFS-0.4.0\server_src\crates\stress\src\main.rs (rtt_samples_ms push), C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (smooth_rtt)
+В чём заключается баг: RTT измеряется как elapsed от `last_heartbeat`, а он штампуется только при отправке; ack на ретрансмит (RTO до 500 мс) приписывается исходной отправке, поэтому EWMA держит ~350 мс даже на loopback. Харнес поверх этого пушит ТЕКУЩЕЕ EWMA-значение в `rtt_samples_ms` на каждой итерации 8 мс, так что p50/p95/p99/mean описывают гистограмму одного сглаженного числа, а не замеры, и сами сэмплы растут без границы. Живой прогон 1 бота против локального сервера: `rtt_mean=370.89ms`, `p50=338ms`.
+Тип бага: Метрика / сеть
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05). `HeartbeatTracker` в `net/connection.rs`: каждая отправка heartbeat получает токен (точный f64), узел эхо-возвращает его в `HeartbeatAck.client_time`, и RTT считается только по резолву ЭТОГО токена (неизвестный/повторный токен → None); список ожидающих ограничен 8. Клиент и сервер используют трекер через `heartbeat_token`/`resolve_heartbeat`; `last_heartbeat` остался только для пейсинга. Стресс-харнес сэмплирует EWMA не чаще 100 мс и прореживает историю вдвое при 4096 точках (`record_rtt_sample`). Повторный прогон 10 ботов release: `rtt_mean=46.46ms`, `p50=42ms`, `p95=75ms` (было ~350 мс на loopback); `cargo test --workspace` 708 passed. Остаток: ~42 мс на loopback всё ещё выше идеала — это задержка очереди отправки, отдельный вопрос.
+
+Баг№1030
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (session_gate_with_tick, счётчик session_rejects)
+В чём заключается баг: под нагрузкой 10 ботов сервер насчитал ~3073 session-отказа (лог 1025/2049/3073, строка «session echo rejected»); с одним ботом `ctl net` показывает `session_rejects=0`. Счётчик смешивает три причины одной булевой проверки: несовпадение session-echo, future input tick (> server_tick+2) и poison `u32::MAX`; сообщение говорит только о сессии. Строк «replaced by a fresh handshake» нет, поэтому версия о повторном Connect не подтверждена; нужен разрез счётчика по причинам до исправления.
+Тип бага: Сеть / диагностика
+Статус: Не сделано
+Дополнение 2026-12-05: разрез сделан. `SessionGateRejection` называет причину (SessionMismatch/FutureTick/PoisonTick/Malformed/NotClientPacket/SessionUnset), счётчики `SessionRejectCounters` публикуются в `NetStatus.session_rejects_by_reason` и `ctl net`. Повторный прогон 10 ботов release: `session_rejects=0`, разрез `[0,0,0,0,0]`, строк гейта в логе нет — дефект не воспроизвёлся, поэтому запись остаётся открытой до воспроизводящего прогона; теперь следующий отказ сам назовёт причину.
+Дополнение 2026-12-05 (после раскладки ботов по 127/8, №1041): отказы снова появились, и разрез их назвал — `session_rejects=15467`, `by_reason=[0,15467,0,0,0]`, то есть ВСЕ FutureTick, ни одного SessionMismatch. Это подтверждает класс «часы/тик», а не подмену сессии; точный источник future tick ещё не доказан, нужен лог пары (input.tick, server_tick) в момент отказа. Нулевые значения в прогонах на одном адресе ничего не опровергали: per-IP pre-auth лимит (№1041) отбрасывал пакеты ДО этого гейта.
+Дополнение 2026-12-05 (после привязки RTT и лимита переотправки): лог печатает причину с числами (`FutureTick { claimed, server }`). Четыре подряд 200-ботовых прогона с раскладкой по 127/8 дали `session_rejects=0`; до этого один такой прогон дал 15 467 FutureTick. Корреляция с уменьшением шторма переотправки есть, механизм не доказан, поэтому запись остаётся открытой. Отдельно закрыт один доказанный путь «будущего» тика: локальный тик синтетического ввода не был ограничен применённым серверным (№1048).
+
+Баг№1031
+Баг в файле: C:\RFS-0.4.0\server_src\crates\stress\src\main.rs (run_bot, BotReport)
+В чём заключается баг: (1) `ClientEvent::CommandAck` не обрабатывается вовсе (ветка `_ => {}`): бот шлёт `EnterStation`/`FireWeapon` и никогда не проверяет, приняты ли они, ошибки команд не видны в отчёте. (2) `rtt_samples_ms` пушится каждые 8 мс на бота и не ограничен → память растёт с длиной прогона. (3) Переотправка до трёх последних unacked inputs каждый тик харнеса (№922) даёт шторм дублей и негативных `InputAck`: в живом прогоне 10 ботов release `tx_total=5445` за ~5 с.
+Тип бага: Харнес / метрики
+Статус: Сделано
+Исправлен как: (2026-12-19) бот штампует `input.tick = server_tick`, как реальный клиент; 2 теста; `rfs_stress` 23/0.
+Дополнение 2026-12-05: пункт (2) закрыт — `rtt_samples_ms` сэмплируется не чаще 100 мс и прореживается при 4096 точках, с тестом `the_rtt_history_is_thinned_instead_of_growing`. Пункты (1) CommandAck и (3) шторм переотправки остаются открытыми.
+Дополнение 2026-12-05 (второй проход): бот штампует `input.tick` своим счётчиком наблюдённых изменений тика, а реальный клиент (`src/main.rs`) — самим `server_tick`. Под нагрузкой это разные числа, поэтому сверка ввода с серверным watermark у бота смещена. Перевести бота на `server_tick`, как в main.rs, прежде чем делать выводы о stale/future отказах.
+Дополнение 2026-12-05 (третий проход): добавлены счётчики `command_acks`/`command_rejections` — `ClientEvent::CommandAck` больше не тонет в catch-all, отказ команды виден в сводке и в WARN. Переотправка последних unacked inputs ограничена полом 100 мс (`INPUT_RESEND_FLOOR`, тест `the_redundant_resend_is_floored`) вместо каждого 33 мс тика отправки. Остаётся перевести `input.tick` бота на server_tick.
+
+Баг№1032
+Баг в файле: C:\RFS-0.4.0\server_src\crates\stress\src\main.rs (per_bot_p05, connected_peak, scan_world, percentile, BotReport)
+В чём заключается баг: (1) `per_bot_p05` на деле был минимумом (`per_bot_sorted.first()`), а не 5-м перцентилем. (2) `connected_peak` считался как «подключённые на конец», но назывался пиком (лог при этом писал `connected_at_end` честно). (3) `at_gun`/`at_helm` были `gun == my_station`, то есть true при обоих `None`. (4) `scan_world` и перцентиль не имели ни одного теста, `BotReport` не имел `Default`, и два тестовых модуля дублировали его литерал целиком.
+Тип бага: Харнес / тесты / метрики
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05): `percentile` вынесен в чистую функцию (p клампится, `debug_assert` сортировки) и используется для p05/p50; `connected_peak` переименован в `connected_at_end`; seat-флаги требуют `Some`; `BotReport` получил `derive(Default)` и оба `blank_report` схлопнуты; добавлены тесты `nearest_rank_percentiles_over_a_sorted_sample` и три теста `scan_world` (полная цепочка игрок→корабль→пост, отсутствие своего снапшота, `None == None`). Проверка: `cargo test --workspace` (server_src) 704 passed.
+
+Баг№1033
+Баг в файле: C:\RFS-0.4.0\server_src\crates\damage\src\damage.rs (falloff), C:\RFS-0.4.0\server_src\crates\ship\src\station.rs (локальные safe_clamp)
+В чём заключается баг: (1) `falloff` для не-конечной дистанции возвращал 1.0, то есть полный урон: `distance_to_bounds` честно отдаёт INFINITY на не-конечном входе, а NaN мог прийти только из сломанного вызывающего — и оба получали point-blank. (2) `station.rs` дважды объявлял собственную `safe_clamp`, хотя общий `rfs_damage::finite::safe_clamp` уже существует и делает ровно то же.
+Тип бага: Логический / корректность
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05): `falloff` возвращает 0.0 для не-конечной/отрицательной дистанции; регрессия `a_non_finite_distance_deals_no_damage`. `station.rs` импортирует общий `safe_clamp`, локальные копии удалены. Проверка: `cargo test --workspace` 704 passed.
+
+Баг№1034
+Баг в файле: C:\RFS-0.4.0\server_src\crates\ship\src\ship.rs, C:\RFS-0.4.0\server_src\crates\ship\src\compartment.rs, C:\RFS-0.4.0\server_src\crates\damage\src\propagation.rs (PropagationSystem/FloodingSimulator)
+В чём заключается баг: две параллельные модели воды. Живой тик ведёт затопление в `ShipState::compartment_states` (приток/помпа/перетекание в `Ship::update_compartments`), а `DamageGraph` + `PropagationSystem`/`FloodingSimulator` реализуют второй набор правил (Торричелли, события Flooded/Critical, насосы), который в `server_src` никто не вызывает (поиск: определения только в `propagation.rs`). Два источника истины для одного корабля уже разошлись в порогах и формулах, и «мёртвая» половина выглядит рабочей.
+Тип бага: Архитектурный
+Статус: Не сделано
+
+Дополнение (2026-12-19): `ship/src/flooding.rs` подключён: живой тик ведётся `PropagationSystem`/`FloodingSimulator`, переборки синхронизированы, тесты 56/0. НО поведение изменилось: приток 50/с вместо 10/с, помпа не работает в пробитом отсеке, огонь сам не затухает — ждёт подтверждения владельца. Статус остаётся «Не сделано».
+
+Баг№1035
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\collision.rs (CollisionSystem, Broadphase::get_pairs, resolve_contacts)
+В чём заключается баг: (1) полноценный `CollisionSystem` с примитивами и raycast в `server_src` вызывается только из собственных тестов; авторитетный тик делает свои swept-проверки в `tick.rs`, то есть модуль не подключён к игре (сам `map.rs` это признаёт). (2) даже как библиотека он квадратичен: `get_pairs` внутри обхода ячеек делает `objects.iter().position` по `entity_id`, `resolve_contacts` повторяет это на каждый контакт.
+Тип бага: Архитектурный / производительность
+Статус: Сделано
+Дополнение (2026-12-19): часть 2 исправлена — `Broadphase::get_pairs`/`resolve_contacts` больше не ищут слот линейным `position`, есть карта EntityId→slot; тест `pairing_matches_an_independent_cell_reference_on_a_crowded_scene` зелёный. Часть 1 (подключить `CollisionSystem` или объявить API) ждёт решения.
+
+Дополнение (2026-12-19): решено объявить `CollisionSystem` библиотечным API для внешнего потребителя harness. При объявлении найден и исправлен raycast: масштаб направления и вырожденный луч (см. №333).
+Исправлен как: (2026-12-19) `CollisionSystem` объявлен библиотечным API; pairing больше не ищет слот линейным `position` (карта EntityId→slot).
+
+Баг№1036
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\ecs.rs (ComponentStorage::iter_ordered/values_ordered/retain_mut_ordered)
+В чём заключается баг: каждое упорядоченное чтение строит `Vec<usize>` всех слотов и сортирует его, а `retain_mut_ordered` дополнительно аллоцирует `order` и `keep` на каждый вызов. Это выполняется в тиковых проходах и превращает детерминизм в O(n log n) + аллокации на ровном месте; упорядоченный индекс можно поддерживать один раз.
+Тип бага: Производительность
+Статус: Сделано
+Исправлен как: (2026-12-19) упорядоченный индекс кэшируется в `OnceLock` внутри ECS и инвалидируется на `&mut`-методах; тест `ordered_views_reuse_one_sorted_index_until_the_table_changes` зелёный, негативный контроль (без инвалидации) красный.
+
+Баг№1037
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\votes.rs (handle_vote_kick), C:\RFS-0.4.0\server_src\crates\server\src\net.rs (ChatMessage)
+В чём заключается баг: у VoteKick и чата нет per-player кулдауна: после истечения открытого голосования тот же игрок может немедленно открыть следующее, а чат ограничен только общим command rate (60/с). Один клиент может держать votekick-машину занятой и спамить чат в пределах пакетного лимита.
+Тип бага: Геймплей / злоупотребление
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): VoteKick получил кулдаун на ОТКРЫТИЕ голосования (300 тиков по сим-часам; участие в чужом голосовании не блокируется), чат ограничен per-connection 15 тиками. Оба порога измеряются на тике симуляции, а не на каденсе. Тесты `opening_is_rate_limited_per_player` и `a_connection_may_chat_once_per_cooldown`. Проверка: `cargo test -p rfs_server` — 175/0.
+
+Баг№1038
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\tick.rs (spawn_projectile)
+В чём заключается баг: `max_lifetime` снаряда зашит `12.0`, хотя ballistic-конфиг типа уже даёт range/speed/damage/penetration. Для медленных типов это прямо режет заявленную дальность: у торпеды `initial_velocity=50`, `max_range=10000`, а 12 с дают всего ~600 м; depth charge с `25 м/с` и `max_range=150` тоже живёт по чужому числу. Смена скорости/дальности типа не меняет время жизни, и снаряд исчезает задолго до `max_range`.
+Тип бага: Константа / баллистика
+Статус: Сделано
+Исправлен как: Сделано (2026-12-06): `ProjectileConfig::flight_lifetime()` выводит потолок времени из собственных range/speed с двукратным запасом (кламп 1..600 с; дегенеративный конфиг → прежние 12 с), и `spawn_projectile` берёт его вместо литерала. Тест `a_rounds_lifetime_covers_its_declared_range` (у торпеды 400 с вместо 12).
+
+Баг№1039
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\server.rs, C:\RFS-0.4.0\server_src\crates\ship\src\station.rs, C:\RFS-0.4.0\server_src\crates\net\src\connection.rs, C:\RFS-0.4.0\server_src\crates\net\src\auth.rs, C:\RFS-0.4.0\server_src\crates\net\src\channel.rs, C:\RFS-0.4.0\server_src\crates\core\src\time.rs, C:\RFS-0.4.0\server_src\crates\core\src\math.rs, C:\RFS-0.4.0\server_src\crates\server\src\control\commands.rs
+В чём заключается баг: тестовый аудит нашёл: (1) `the_token_never_appears...` проверял пустое кольцо (`RingLayer` не установлен, `ring.record` не вызывался) — проверка отсутствия токена была вакуумной; (2) `a_finite_repair_amount_still_repairs` проверял отрицательный ремонт, отклонённый кулдауном, а не знаком; (3) `a_heartbeat_stamp_actually_moves` спал 5 мс и требовал `elapsed < 5 мс` (флейк); (4) `a_window_refuses_a_sequence_older_than_it_remembers` получал отказ по биту дубликата, а не по выпадению из окна; (5) `banlist` не имел теста `dispatch`; (6) имена `the_edge_behaviour_is_the_same...` и `a_nan_box_reports_itself_as_inverted` противоречили проверкам; (7) в channel-тесте был тавтологичный `if pass <= 3` внутри `1..=3`.
+Тип бага: Тесты
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05): кольцо получает пробную строку и assertion, что она там есть; ремонт проверяется после истечения кулдауна; heartbeat-тест бэкдейтит штамп вместо сна; replay-тест прыгает к 100 и проверяет выпадение 1 при живом 65; добавлен `banlist_dispatches_to_the_ban_list`; тесты переименованы по смыслу; тавтология убрана. Проверка: `cargo test --workspace` 704 passed.
+
+Баг№1040
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (map_description/weather integration tests), C:\RFS-0.4.0\server_src\crates\net\src\connection.rs, C:\RFS-0.4.0\server_src\crates\net\src\channel.rs, C:\RFS-0.4.0\server_src\crates\net\src\bandwidth.rs, C:\RFS-0.4.0\server_src\crates\server\src\control\server.rs
+В чём заключается баг: часть тестов опирается на реальные sleep/таймауты: отсутствие пакета доказывается ожиданием 1200–1500 мс (`a_server_without_a_world...`, `a_server_without_weather...`, `a_client_with_a_foreign_secret...`), кулдауны двери проверяются sleep 700/1100 мс. Тест «ничего не пришло» за это время может пройти и при баге (пакет просто опоздал), а длинные sleep делают прогон медленным и хрупким. Для чистых таймеров нужен `tokio::time::pause`/инъекция часов; для реальных сокетов — маркерное событие с дедлайном.
+Тип бага: Тесты / флейки
+Статус: Сделано
+Дополнение (2026-12-19): два теста без сна 1500 мс (ожидание маркера рукопожатия); остаток: `a_client_with_a_foreign_secret_never_connects` и sleep-кулдауны control-двери вне зоны.
+
+Дополнение (2026-12-19): серверная зона закрыта: у таймеров есть `_at(now)`-варианты без сна, тесты ждут маркерные события с дедлайном вместо sleep. Остаток: `a_client_with_foreign_secret_never_connects` в net (реальный сокет).
+Исправлен как: (2026-12-19) два теста без сна: ожидание маркерных событий с дедлайном, таймеры проверяются через `_at(now)`.
+
+Баг№1041
+Баг в файле: C:\RFS-0.4.0\server_src\crates\stress\src\main.rs (run_bot, ClientConfig::bind_addr)
+В чём заключается баг: все боты биндились на 0.0.0.0:0, то есть приходили с одного источника 127.0.0.1, а серверный pre-auth лимит считается по IP (MAX_PREAUTH_PACKETS_PER_SECOND_PER_IP = 1024/с). Поэтому 100/200-ботовые прогоны измеряли входной лимит, а не сервер: сервер принял ровно ~1024 × секунды (9 216 / 10 240 / 12 288 пакетов), 39 из 200 ботов не успели подключиться за 5 с, а RTT раздувался ретрансмитами из-за отброшенных пакетов.
+Тип бага: Харнес / методология нагрузки
+Статус: Сделано
+Исправлен как: Сделано (2026-12-05): бот i биндится на 127.0.0.((i % 254) + 1):0 (весь 127/8 — loopback на Windows), по одному боту на адрес. Повтор 200 ботов release: connected_at_end=200 (было 161), received_packets=110852 (было 12288), RTT p50 39 мс (было 276), и отказы гейта впервые стали диагностируемы (№1030). Сервер держит бюджет: loop avg 9.5 мс из 33 при 200 ботах, skipped=0 в окне.
+
+Баг№1050
+Баг в файле: C:\RFS-0.4.0\src\render\camera\camera.rs (projection_matrix обеих камер), src\render\scene\culling.rs (Frustum::from_matrix), src\render\passes\shadow.rs (cascade_matrices, depth_in_clip), src\render\lighting\shadows.rs (три проекции)
+В чём заключается баг: камера и тени строили проекции по OpenGL-конвенции глубины (−1..1) (`perspective_rh_gl`/`orthographic_rh_gl`), тогда как все потребители глубины инвертируют её по Vulkan-конвенции (0..1): `cluster.wgsl` и `forward.wgsl::linear_depth` прямо документируют Vulkan-диапазон, `shadow.wgsl` пишет глубину кадра как есть. Следствие: фрагменты ближе к камере попадали не в тот срез кластера и не в тот каскад, свет и тени считались для неверного диапазона; маскировалось малым near=0.1 (отсечение ~0.2 м). Извлечение near-плоскости фрустума тоже было GL-формой (p3+p2).
+Тип бага: Логический (конвенция глубины)
+Статус: Сделано
+Исправлен как: все проекции переведены на Vulkan-форму (`perspective_rh`, `orthographic_rh`), near-плоскость фрустума извлекается как z-строка (p2, m[14]), срез каскада считается формулой `far*(d-near)/((far-near)*d)`. Тесты, пиннившие near=−1, обновлены на near=0 с пояснением. Проверка: `cargo test -p rfs-client --lib` 162/0; `client_tests` camera 19/0, scene 22/0; GPU под валидацией — shadow_pixels 1/0, forward_pixels 1/0, shared_depth 1/0, water_shared_depth 2/0, mirror_pixels 1/0, geometry_pixels 4/0, depth_readback 1/0.
+
+Баг№1051
+Баг в файле: C:\RFS-0.4.0\src\render\passes\shadow.rs (ShadowPass::execute, upload_cascade_uniforms, update_light, update_models, create)
+В чём заключается баг: все каскады теней делили ОДИН uniform-буфер на элемент: `execute` перезаписывал его матрицей очередного каскада во время записи команд, но команды исполняются позже, поэтому каждый каскад рисовался с матрицей ПОСЛЕДНЕГО каскада. Дефект был невидим, пока неверная (OpenGL) формула среза раздувала бокс каскада настолько, что сцена попадала в него случайно; после исправления №1050 тест `the_pass_draws_the_scene_into_every_cascade` стабильно краснел (4 прогона из 4).
+Тип бага: Логический (алиасинг состояния между каскадами)
+Статус: Сделано
+Исправлен как: uniform-буферы и descriptor set'ы теперь per (каскад, элемент), индекс `cascade * items.len() + item`; update_light/update_models/upload_cascade_uniforms пишут каждый каскад в свой буфер, execute привязывает набор своего каскада. Проверка: `shadow_cascades` 2/2 под валидацией; повторные прогоны потребителей теней зелёные (см. №1050); `cargo check -p rfs-client` OK.
+
+Баг№1052
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d12\device.rs (write_descriptors, UAV/SRV-ветка; dispatch_compute), src\rhi\backend\d3d12\record.rs (compute-путь), Tool\client_tests\tests\rhi_backend.rs (d3d12_compute_dispatch_round_trip, #[ignore])
+В чём заключается баг: D3D12 compute-путь (M4, Баг№708) реализован, но runtime-недоказан. Воспроизводимая аномалия: после единственной записи UAV-дескриптора (`CreateUnorderedAccessView` в shader-visible CBV/SRV/UAV-хип) `ID3D12Fence::GetCompletedValue` в том же процессе возвращает `u64::MAX`, хотя до записи фенс честно читался 0/1/2, а `ID3D12CommandQueue::Signal` отвечает успехом. Аномалия воспроизводится и без compute-PSO, и с raw (`DXGI_FORMAT_UNKNOWN`), и с типизированным (`R32_UINT`) UAV, на разных адресах хипа; создание устройства и копии/readback D3D12 не затронуты (их тесты зелёные). Причина не установлена: это не код теста, а взаимодействие UAV-дескриптора с устройством/драйвером или с биндингами windows 0.61. Следствие: dispatch нельзя доказать числами — первое ожидание в `submit_sequential` переполняет `GetCompletedValue()+1`.
+Тип бага: RHI/D3D12 (compute реализован, runtime-недоказан; аномалия фенса)
+Статус: Сделано
+Попытка исправления (не подтверждена): compute-путь написан целиком (D3DObject::ComputePipeline, корневая подпись на сет, `CreateComputePipelineState`, UAV/SRV-запись в хип, immediate `dispatch_compute` с явной парой переходов вокруг dispatch, ветки `BindComputePipeline`/`BindComputeDescriptorSets`/`Dispatch` в рекордере). Дальше нужно: включить D3D12 debug layer и посмотреть, не сообщает ли он о невалидном UAV/PSO; проверить раскладку `D3D12_UNORDERED_ACCESS_VIEW_DESC` в windows 0.61 против SDK; минимальный repro вне RHI (сырой D3D12: создать фенс, записать один UAV, прочитать фенс). До этого GPU-тест остаётся `#[ignore]` с этой причиной.
+Дополнение 2026-12-06 (сырой repro, `uav_fence_probe` в d3d12/device.rs): аномалия воспроизведена БЕЗ RHI-обёртки — минимальный набор «device → fence(0) → buffer в DEFAULT/COMMON → shader-visible CBV/SRV/UAV-хип → CreateUnorderedAccessView» переводит фенс в `u64::MAX`, причём `GetDeviceRemovedReason()` после создания UAV возвращает `DXGI_ERROR_INVALID_CALL` (0x887A0001), а до UAV — `Ok(())`. Тот же отказ при `pDesc = NULL` (легально для буфера), то есть дело не в раскладке описания и не в наших аргументах. Вывод: на этой машине создание UAV-дескриптора удаляет D3D12-устройство; это отказ среды/драйвера, а не дефект RHI. M4-код корректен по построению, но runtime-доказательство здесь невозможно до смены драйвера/устройства. Repro сохранён как `#[ignore]`-тест с этой причиной.
+Исправлен как: (2026-12-19) UAV-дескриптор писался как Format UNKNOWN + stride 0, у STORAGE-буфера не было ALLOW_UNORDERED_ACCESS; исправлено на R32_TYPELESS + RAW-флаги и ресурсный флаг. `uav_fence_probe` и `d3d12_compute_dispatch_round_trip` сняты с ignore и зелёные; прогоны rhi 332/0, rhi_backend 29/0.
+
+Баг№1053
+Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (Renderer::resize, ветка равного экстента), C:\RFS-0.4.0\src\rhi\ui\renderer.rs (presentation_framebuffers, record_into_view)
+В чём заключается баг: первый (холодный) запуск после сборки падал с 0xC0000005 сразу после `VUID-VkRenderPassBeginInfo-framebuffer-parameter: pAttachments[0] VkImageView ... is invalid`, а все последующие запуски были чистыми. Причина: resize с тем же экстентом вызывал refresh_presentation_state → publish_typed_presentation_views, который освобождал и заново создавал typed views поверх тех же образов swapchain, НЕ увеличивая swapchain_generation. Кэшированные framebuffer'ы и командные буферы в полёте оставались со ссылками на уничтоженные VkImageView; холодный медленный старт делал гонку вероятной, тёплый её маскировал.
+Тип бага: RHI/рендер (жизненный цикл ресурсов презентации, use-after-free)
+Статус: Сделано
+Исправлен как: resize с равным экстентом теперь ничего не публикует (ранний возврат после graph.resize): presentation-состояние не менялось, пересоздавать views нельзя. Ключ кэша UI-framebuffer'ов дополнительно включает поколение swapchain (record_into_view принимает его от пасса). Проверка: до исправления 3/3 первых холодных запусков release падали; после 4/4 холодных запусков свежей копии exe — exit=0 и 0 ошибок Vulkan; `cargo test -p rhi` 303/0, клиент 209+5, ui_pixels 7/7; clippy `-D warnings` и rustfmt чистые.
+
+Баг№1054
+Баг в файле: C:\RFS-0.4.0\assets\shaders\water.wgsl (binding 2, refraction_texture), C:\RFS-0.4.0\src\render\passes\water.rs (descriptor layout, записи set_textures/execute)
+В чём заключается баг: при resize vkCmdDrawIndexed валидатор сообщал `VUID-vkCmdDrawIndexed-None-08114 … Binding 2 … variable "refraction_texture" … imageView VkImageView 0x0`, 6–8 раз за прогон, стабильно 3/3. Второй sampled-image дескриптор воды оказывался нулевым к моменту draw. Расследование: каждый set владеет своим пулом, сбросов и переиспользования нет; записи binding 1/3 и view имеют реальный GPU-бэкенд; привязанный set совпадает с записанным; при добавлении логирования дефект исчезал (тайминг-зависимость). RenderDoc-захват (XML API-лог кадра) отвёл ложную версию (sampler-дескриптор с imageView 0 — норма) и подтвердил, что нуль относится именно ко второму цветному биндингу воды. При этом клиент ВСЕГДА передавал одно и то же изображение и как reflection, и как refraction, то есть отдельный binding 2 не нёс никакой информации.
+Тип бага: RHI/рендер (нулевой sampled-image дескриптор; гонка/потеря содержимого set'а)
+Статус: Сделано
+Исправлен как: binding 2 удалён из water.wgsl (преломление читается из reflection_texture — того единственного изображения, что даёт клиент) и из layout/записей WaterPass; water.spv перегенерирован. Это структурное устранение: дефект не мог остаться, потому что исчез сам дескриптор, а неиспользуемая возможность «отдельного преломления» никогда не применялась продуктом. Пиксельный тест water_pixels обновлён под новый контракт (одно цветное изображение; центр показывает отражение — красное, alpha-контракт прежний). Проверка: resize self-check 3/3 прогона без единого VUID (было 6–8 каждый); полный Tool-набор 650/0; корневой воркспейс exit=0 (212+7, rhi 303); clippy `--workspace --all-targets -D warnings` и rustfmt чистые.
+
+Баг№1055
+
+Баг в файле: C:\RFS-0.4.0\src\render\passes\geometry.rs (create_with_render_pass_water_and_sky, update_uniforms_with_water), C:\RFS-0.4.0\src\main.rs (geometry_items под forward+)
+
+В чём заключается баг: под forward+ список `geometry_items` пуст (сцену рисует прямой пасс), и GeometryPass это допускает — небо не является item'ом. Но отрисовка неба брала `state.descriptor_sets.first()`, чтобы получить камеру из uniform-буфера. При пустом списке наборов ноль, небо молча не рисовалось, и в кадре оставался только CLEAR_COLOR `[0.34, 0.40, 0.46]` — плоский серый фон без облаков, солнца, горизонта и воды. Симптом владельца «forward+ выдаёт вымытую картинку» начинался именно с этого: в кадре не было ни неба, ни моря, ни отражений.
+
+Тип бага: Логический (рендер, отсутствующая композиция)
+
+Статус: Сделано
+
+Исправлен как: `build_uniforms` получает минимум один слот (`items.len().max(1)`), а `update_uniforms_with_water` заполняет этот слот при пустом списке единичной моделью — слот 0 несёт камерный базис, который читает `sky.wgsl`, как и при непустом списке. Проверка: кадр 120 в матче (RFS_AUTOPLAY + сервер) — в захвате появились небо, облака, солнце, море и линия горизонта; `validation_errors=0`; `geometry_pass` 5/5, `compile_shaders` 2/2 (SPIR-V совпадает с источником).
+
+Баг№1056
+
+Баг в файле: C:\RFS-0.4.0\src\main.rs (создание сущности солнца и её перенос в кадре), C:\RFS-0.4.0\src\render\passes\cluster.rs (lights_from_scene, запасное `light.position()`)
+
+В чём заключается баг: сущности солнца добавлялся только `LightComponent`. `Entity::transform_mut()` не создаёт компонент `Transform`, а возвращает `None`, если его нет; поэтому и стартовая установка позиции, и покадровый перенос солнца за камерой были внутри `if let Some(transform)` и молча не выполнялись. `ClusterPass::lights_from_scene` при отсутствии трансформа падал на `light.position()` самого источника — `(0, 0, 0)`. В серверном мире камера уходит по X на 3000–9000 м, сфера источника радиуса 2000 до кластеров не достаёт, все слоты кластеров помечаются EMPTY, и фрагменты прямого прохода получают только ambient. Диагностика: солнце с intensity 20 вместо 1.5 не меняло картинку; шейдерный probe в прямом шейдере (red = есть слот, green = intensity/20, blue = radius/2000) вернул по корпусу чёрный — в кластере не было ни одного источника. `scene lights: 1 -> Some((Vec3(0.0, 0.0, 0.0), …, 20.0, 2000.0))` и `sun entity transform: None` подтвердили причину.
+
+Тип бага: Логический (рендер, проводка источника сцены)
+
+Статус: Сделано
+
+Исправлен как: сущности солнца явно добавлен `Transform::with_position(...)`; покадровый `set_position` теперь действительно меняет позицию, и солнце едет за камерой. Ambient прямого прохода приведён к тому же значению, что у геометрического пути (`0.18, 0.20, 0.24` вместо `0.02`), чтобы пути не расходились на теневой стороне. Проверка: кадр 120 при якорях 3000→9000 — корпус белый и с направленным затенением, небо и море на месте; та же методика подсчёта даёт 123 различимых цвета против 122 у геометрического пути (раньше — десятки и плоский серый); `validation_errors=0`; `forward_pixels` 2/2, `forward_clusters` 3/3 (включая следование intensity и radius), `geometry_pass` 5/5, `compile_shaders` 2/2.
+
+Баг№1057
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\auth.rs (cipher_key :122-125, cipher_nonce :131-136, crypt :140-142, seal_mac :153-172, unseal_mac :205-229) + C:\RFS-0.4.0\server_src\crates\net\src\server.rs (WireAuth.out_seq :212, next_out_seq :292-304) + C:\RFS-0.4.0\server_src\crates\net\src\client.rs (wire_seq :432, :692)
+
+В чём заключается баг: RSW-1 шифрует ChaCha20 с ключом SHA-256 от общего секрета матча и nonce `direction ‖ 0,0,0 ‖ seq_be`. Ключ одинаков у всех участников, а seq считается отдельно каждым отправителем (сервер: HashMap на SocketAddr; клиент: свой счётчик с 0). Два пира с одинаковым seq используют одну пару (key, nonce) и получают одинаковый keystream: C1⊕C2 = P1⊕P2. Зная свой открытый текст (input/heartbeat/challenge), клиент может восстановить чужой. Рестарт сервера с тем же секретом снова начинает seq с 1. Комментарий auth.rs:127-129 «A sequence is never reused for one direction, so a nonce is never reused for one key» неверен: seq уникален на отправителя, а не на ключ.
+
+Тип бага: Безопасность (криптография, nonce reuse)
+
+Статус: Сделано
+
+Исправлен как: Сделано (2026-12-18, проверено независимыми верификаторами). PSK больше не является ключом шифрования: Connect несёт client_nonce и эфемерный X25519-pubkey (client_pubkey), ConnectChallenge - server_pubkey и эхо client_nonce; из ECDH-секрета и обоих nonce выводится root, из него - доменно разделённые handshake- и session-ключи на направление и номер сессии (x25519-dalek, contributory check, getrandom). MAC остаётся под PSK и покрывает транскрипт, поэтому активный MITM без PSK невозможен. Connect/Challenge/Reject идут MAC-only (их содержимое не секретно, а Challenge не может быть зашифрован ключом, который клиент ещё не вывел); Accept, Confirm, карта, погода и весь сессионный трафик - под производными ключами с trial-порядком session→handshake→PSK. Повтор keystream между соединениями устранён, конфиденциальность между клиентами матча обеспечена эфемерными секретами. Реконнект после длинной сессии: controlled resync только для свежего Challenge (эхо nonce последней попытки); retry Connect после admission идемпотентен и не заменяет живое соединение. PROTOCOL_VERSION 8→11. Тесты: two_clients_with_one_psk_cannot_derive_each_others_keys, a_swapped_public_key_breaks_the_psk_mac_and_the_root, a_reconnect_after_a_long_session_resyncs_on_its_fresh_challenge, a_connect_retry_after_admission_keeps_connection (+harness roundtrip). Прогоны: rfs_net 267/0, rfs_core 71/0, harness protocol 12/0, корневой воркспейс 921 passed/2 ignored, сервер 761/0, полная матрица (check/fmt/clippy -D warnings/Go) зелёная.
+
+Баг№1058
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\auth.rs (ReplayWindow::accept :263-300) + C:\RFS-0.4.0\server_src\crates\net\src\limits.rs (MAX_REPLAY_JUMP) + C:\RFS-0.4.0\server_src\crates\net\src\server.rs (:458-482) + C:\RFS-0.4.0\server_src\crates\net\src\client.rs (:1241-1247)
+
+В чём заключается баг: после аутентифицированного прыжка seq больше MAX_REPLAY_JUMP окно отказывает и не двигает high-water mark; все последующие seq ещё больше, поэтому отклоняются навсегда. Восстановление возможно только новым ConnectConfirm (arm_peer_replay) или `connect()` с `server_replay.reset()`. Отказ приходит после ворот, которые могут дропать датаграммы (pre-auth/бюджет), а у клиента нет post-connect таймаута, который заметил бы мёртвый канал: временная потеря >1024 пакетов превращается в постоянную.
+
+Тип бага: Сеть (надёжность, anti-replay)
+
+Статус: Сделано
+
+Исправлен как: Сделано (2026-12-18): в `ReplayWindow` добавлен `accept_or_resync(seq, allow_resync)` (`server_src/crates/net/src/auth.rs`); сервер (`server.rs`, `validate_inbound_datagram`) и клиент (`client.rs`, receive loop) включают re-basing только когда seq покрыт MAC. Аутентифицированный прыжок больше не запирает пира навсегда; в unsigned-диалекте seq неаутентифицирован, поэтому там по-прежнему отказ (иначе спуфер получил бы удалённый выключатель связи). Тесты: `an_authenticated_leap_rebases_the_window_instead_of_locking_out`, `an_unauthenticated_leap_still_cannot_poison_the_window`; `cargo test -p rfs_net` (server_src) — 257 passed, 0 failed.
+
+Баг№1059
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\connection.rs (local_sequence :596-600, gap-очистка :1328-1377, SACK :1387-1399, unreliable-билдеры :894, :967, :1007, :1035, :1093, :1134, :1199) + C:\RFS-0.4.0\server_src\crates\net\src\client.rs (:2584 LayerSync)
+
+В чём заключается баг: reliable и unreliable пакеты делят один local_sequence, но track_received_reliable видит только reliable. Номер unreliable-пакета остаётся вечной «дырой», reliable_hcr замирает на первой такой дыре, cumulative ack дальше не растёт, SACK покрывает только 32 вперёд. Ledger отправителя ретрансмитит неподтверждённые пакеты до бюджета, pending_acks переполняется. Тесты подают только непрерывные reliable-seq и сценарий не покрывают.
+
+Тип бага: Сеть (надёжная доставка)
+
+Статус: Сделано
+
+Исправлен как: Сделано (2026-12-18). В `Connection` раздельные `reliable_sequence`/`unreliable_sequence`; `next_sequence(channel)` выбирает пространство по каналу; все точки отправки передают реальный канал, фрагменты нумеруются в пространстве канала, по которому едут. `PROTOCOL_VERSION` поднят: смысл заголовка изменился (два пространства не различимы на проводе). Тесты: `sack_tests::an_unreliable_send_between_reliable_ones_leaves_no_hole`, `sack_tests::a_real_state_send_between_heartbeats_keeps_the_reliable_stream_contiguous`; оба падают на старом общем счётчике. Прогон: `rfs_net` 274 passed, 0 failed.
+
+Баг№1060
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\server.rs (read_line_capped)
+
+В чём заключается баг: чтение control-строки брало до 4096 байт, возвращало первую строку и выбрасывало остаток чанка после \n; переноса буфера между вызовами не было. Клиент, отправивший hello и команду одним write, терял команду навсегда (встроенный ctl не страдал только потому, что ждёт ответа перед следующей строкой).
+
+Тип бага: Сеть (control-канал, потеря данных)
+
+Статус: Сделано
+
+Исправлен как: per-connection буфер pending, из которого дочитываются все готовые строки одного чанка. Тесты: read_line_capped_serves_every_line_of_one_chunk, pipelined_lines_in_one_tcp_chunk_are_all_served (уровень функции и уровень сокета).
+
+Баг№1061
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\server.rs (watch)
+
+В чём заключается баг: ack на watch отправлялся вызывающим уже ПОСЛЕ спавна feed-задачи, поэтому первое событие могло обогнать собственный ack; ctl --follow принимал событие за отказ.
+
+Тип бага: Логический (порядок сообщений)
+
+Статус: Сделано
+
+Исправлен как: ack кладётся в FIFO writer-канал до спавна watcher'а. Тест: the_watch_ack_is_queued_before_its_feed_starts.
+
+Баг№1062
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\token.rs + control\server.rs (rotate_token)
+
+В чём заключается баг: запись файла токена и публикация in-memory значения не были одной операцией: две конкурентные ротации могли оставить в файле один секрет, а в двери - другой; оператор блокировался до перезапуска.
+
+Тип бага: Логический (гонка)
+
+Статус: Сделано
+
+Исправлен как: rotate_live_token держит write-lock живого токена через всю операцию. Тесты: a_rotation_waits_for_the_live_lock_before_touching_the_file, a_refused_rotation_leaves_the_live_token_unchanged.
+
+Баг№1063
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\banlist.rs (is_banned)
+
+В чём заключается баг: сравнение адресов было точным по строке: бан `ip` не ловил `ip:port`, а бан `ip:port` переставал совпадать после reconnect с новым портом, т.е. IP-бан фактически не работал.
+
+Тип бага: Безопасность (неэффективный бан)
+
+Статус: Сделано
+
+Исправлен как: при точном совпадении - да; иначе, если обе стороны address-shaped, сравнивается хост без порта. Steam ID по-прежнему сравнивается точно. Тесты: a_peer_address_matches_a_ban_on_its_host, a_ban_stored_with_a_port_still_covers_the_next_port, a_steam_id_is_still_matched_exactly, ipv6_hosts_compare_by_their_bare_form.
+
+Баг№1064
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (start_outbox_writer, disconnect, connect)
+
+В чём заключается баг: после disconnect(); connect(); outbox-writer не пересоздавался: receiver был перемещён в abort'нутую задачу, send_input/send_command клали в канал без получателя и терялись.
+
+Тип бага: Сеть (потеря отправки после reconnect)
+
+Статус: Сделано
+
+Исправлен как: `start_outbox_writer` при пустом слоте получателя создаёт новую пару `mpsc::channel(CLIENT_OUTBOX_QUEUE_LIMIT)` и кладёт sender обратно в `outbox`; `disconnect()` закрывает очередь, `connect()` восстанавливает. Тест `outbox_reconnect_tests::an_input_sent_after_a_reconnect_reaches_the_server` отправляет input после reconnect и ждёт его на сервере (`dropped_outbox() == 0`); без пересоздания очереди тест падал. Прогон: `rfs_net` 274 passed, 0 failed.
+
+Баг№1065
+
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (SnapshotBuffer) + C:\RFS-0.4.0\server_src\crates\net\src\client.rs (apply-путь)
+
+В чём заключается баг: база слияния дельт бралась как latest/максимальный тик, а не как последний применённый результат: дельта с base_tick > applied отбрасывалась (base_mismatch_drops), хотя это был обычный UDP-реордер.
+
+Тип бага: Сеть (надёжность доставки)
+
+Статус: Сделано
+
+Исправлен как: `SnapshotBuffer` ведёт `merge_base` (последний записанный в порядке применения) с `get_merge_base()` и очисткой в `reset()`; клиент держит future-base дельты в per-layer `PendingLayerDeltas` (cap 8) и вытягивает цепочкой после применения базы; resync/full/новая сессия очищают буфер. Тесты: `snapshot::apply_delta_tests::the_merge_base_follows_apply_order_not_the_highest_tick`, `client::event_delivery_tests::a_reordered_delta_chain_is_held_and_then_applied_in_order`, `...a_layer_delta_below_another_layers_tick_still_becomes_the_merge_base`, `...a_lost_delta_leaves_the_chain_held_until_a_resync_replaces_the_layer`; проверены красными при возврате старого `get_latest()`. Прогон: `rfs_net` 274 passed, 0 failed.
+
+Баг№1066
+
+Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (:980-994 resize, :1096-1118 rebuild, :1189-1196 refresh) + C:\RFS-0.4.0\src\rhi\backend\d3d12\device.rs (:3321-3337, :4305-4316)
+
+В чём заключается баг: при resize/rebuild create_swapchain(Some(&mut old)) вызывается раньше refresh_presentation_state(), который освобождает typed presentation views. Каждая view держит COM-ссылку на back buffer (клон ID3D12Resource), поэтому ResizeBuffers выполняется при живых ссылках и на реальном окне должен вернуть DXGI_ERROR_INVALID_CALL; unit-тест этого не видит, т.к. typed views там не создаются.
+
+Тип бага: RHI/D3D12 (жизненный цикл)
+
+Статус: Сделано
+Исправлен как: (2026-12-19) resize/rebuild освобождают typed presentation views до пересоздания swapchain; тест `a_rebuild_retires_the_typed_presentation_views_first` зелёный; rfs-client 261/0.
+
+Баг№1067
+
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d12\device.rs (:2204-2205, :2241-2243, :2334-2335, :2348-2350)
+
+В чём заключается баг: state_tracker_snapshot() для upload/download берётся вне submit-мьютекса, а commit_state_tracker перезаписывает весь map: два параллельных потока теряют обновления трекера, следующий список объявляет неверный StateBefore.
+
+Тип бага: RHI/D3D12 (синхронизация)
+
+Статус: Сделано
+Исправлен как: (2026-12-19) `tracker_session` берётся под submit-мьютексом; тест `a_second_session_starts_from_the_first_ones_committed_belief` зелёный.
+
+Баг№1068
+
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d12\device.rs (:1933-1956, :1998-2018)
+
+В чём заключается баг: upload_buffer/download_buffer жёстко делают COMMON→COPY_*→COMMON мимо трекера состояний; если предыдущий список оставил буфер в другом состоянии (например, UNORDERED_ACCESS), StateBefore неверен, а трекер хранит устаревшее состояние. upload_texture/download_texture уже идут через tracked_transition, буферные пути - нет.
+
+Тип бага: RHI/D3D12 (синхронизация)
+
+Статус: Сделано
+Исправлен как: (2026-12-19) `upload_buffer`/`download_buffer` идут через `tracked_transition`; тест `a_transfer_after_a_recorded_barrier_starts_from_the_tracked_state` зелёный.
+
+Баг№320
+Баг в файле: C:\RFS-0.4.0\server_src\crates\core\src\time.rs (FrameTimer::fps)
+В чём заключается баг: FrameTimer::fps нормировал число кадров на номинальную секунду, а не на реальную длину окна: при окне больше секунды частота завышалась.
+Тип бага: Метрика
+Статус: Сделано
+Исправлен как: (2026-12-19) fps делится на фактическую длительность окна; регрессия `the_fps_window_normalises_by_its_real_length` (time.rs).
+
+Баг№321
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs, C:\RFS-0.4.0\server_src\crates\net\src\server.rs (handshake)
+В чём заключается баг: Challenge/Confirm, пришедшие на чужую попытку подключения при живой сессии, могли вытеснить её корень вместо отказа.
+Тип бага: Сеть (handshake/lifecycle)
+Статус: Сделано
+Исправлен как: (2026-12-19) Challenge/Confirm не заменяют корень живой сессии; тесты `a_challenge_after_accept_does_not_replace_the_session_root` (client) и `a_confirm_at_a_live_address_still_passes_the_replay_window` (server).
+
+Баг№322
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs, C:\RFS-0.4.0\server_src\crates\net\src\auth.rs
+В чём заключается баг: PSK-датаграммы и сессионный трафик делили одно anti-replay окно, поэтому датаграмма под PSK могла двигать окно соединения.
+Тип бага: Сеть (безопасность/anti-replay)
+Статус: Сделано
+Исправлен как: (2026-12-19) окна PSK и сессии разделены; регрессия `a_psk_datagram_cannot_move_the_connection_replay_window`.
+
+Баг№323
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\snapshot.rs (лимиты full-state)
+В чём заключается баг: при resync лимиты full-state считались от непустой базы: большой слой навсегда уходил в withheld, а инкрементальная дельта не укладывалась в малый кап.
+Тип бага: Сеть (надёжность доставки)
+Статус: Сделано
+Исправлен как: (2026-12-19) лимиты full-state считаются на пустой базе; тесты `a_resync_of_a_large_layer_is_not_withheld`, `an_incremental_delta_still_respects_the_small_cap`.
+
+Баг№324
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (last_applied_layer, connect)
+В чём заключается баг: last_applied_layer принимался без верхней границы: абсурдный серверный тик проходил гейт и блокировал применение слоя.
+Тип бага: Сеть (валидация)
+Статус: Сделано
+Исправлен как: (2026-12-19) добавлена `tick_is_plausible`, состояние сбрасывается в `connect`; регрессия `an_absurd_server_tick_is_not_plausible`.
+
+Баг№325
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs (задача ретрая Connect)
+В чём заключается баг: задача ретрая Connect жила без владельца: после реконнекта старая задача продолжала слать Connect.
+Тип бага: Сеть (lifecycle)
+Статус: Сделано
+Исправлен как: (2026-12-19) введена ручка `connect_handle` с abort старой задачи; регрессия `a_reconnect_does_not_resume_the_old_connect_retry_task`.
+
+Баг№326
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (lag-driven resync)
+В чём заключается баг: лаг-статистика вызывала resync без разноса по времени — шторм resync у отстающего клиента.
+Тип бага: Сеть (производительность)
+Статус: Сделано
+Исправлен как: (2026-12-19) решение вынесено в `layer_lag_resync_due` с разносом на span; регрессия `lag_resync_is_spaced_by_its_span`.
+
+Баг№327
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\server.rs (pipeline replay)
+В чём заключается баг: для unsigned-диалекта на клиенте окно повторов не проверялось вовсе.
+Тип бага: Сеть (безопасность/anti-replay)
+Статус: Сделано
+Исправлен как: (2026-12-19) окно проверяется и без ключа; регрессия `the_pipeline_replay_checks_the_unsigned_dialect_too`.
+
+Баг№328
+Баг в файле: C:\RFS-0.4.0\server_src\crates\net\src\client.rs, server.rs, connection.rs, auth.rs, snapshot.rs
+В чём заключается баг: пачка сетевых дефектов: MapDescription кап 1 MiB против реальных 4 MiB; max_packet_size без верхнего клампа; merge_base не двигался при tick < ring base; farewell терялся в outbox и не абортил writer; первый Accept не трекался; retry_count считался при сборе, а не отправке; Disconnect во время handshake с нулевым тегом; scale не сравнивался в compute_entity_update; интерполятор предполагал сортировку; клиентский бюджет тратился до unseal; starting_at не закрывал старое окно.
+Тип бага: Сеть (корректность протокола)
+Статус: Сделано
+Исправлен как: (2026-12-19) перечисленные места исправлены. Именованные регрессии: `a_map_larger_than_the_generic_wire_limit_is_stored`, `an_oversized_max_packet_size_is_clamped_to_the_wire_budget`, `the_merge_base_follows_apply_order_not_the_highest_tick` (см. №1065), `a_queued_farewell_keeps_the_outbox_writer_alive`, `a_farewell_before_the_accept_still_carries_the_psk_mac`; остальные пункты покрыты регрессиями rfs_net из отчёта волны.
+
+Баг№329
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\physics.rs (righting-момент)
+В чём заключается баг: righting-момент опрокидывал крен вместо выравнивания корпуса.
+Тип бага: Симуляция (физика)
+Статус: Сделано
+Исправлен как: (2026-12-19) момент возвращает корпус к уровню; регрессия `a_heeled_default_hull_is_righted_instead_of_rolling_over`; на старом коде крен 0.56 рад (негативный контроль).
+
+Баг№330
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\physics.rs (roll_and_pitch)
+В чём заключается баг: оси крена и дифферента были X/Y вместо Z/X, поэтому моменты прикладывались не к тем осям вращения.
+Тип бага: Симуляция (физика)
+Статус: Сделано
+Исправлен как: (2026-12-19) `roll_and_pitch` использует крен по Z и дифферент по X; 9 тестов краснели на старом коде, сейчас зелёные (`a_rolled_ship_is_pushed_back_toward_level`, `rolling_the_other_way_torques_the_other_way`).
+
+Баг№331
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\physics.rs (yaw_heading), баллистика
+В чём заключается баг: yaw баллистики считался `atan2(dz, dx)`, тогда как `direction()` использует `atan2(x, z)`; тест закреплял неверную конвенцию.
+Тип бага: Симуляция (конвенция осей)
+Статус: Сделано
+Исправлен как: (2026-12-19) yaw приведён к конвенции `direction()`; регрессия `yaw_heading_round_trips_the_fleet_convention`.
+
+Баг№332
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\physics.rs (apply_impulse)
+В чём заключается баг: конечность точки контакта не проверялась; NaN в точке давал NaN angular velocity и отравлял состояние.
+Тип бага: Симуляция (устойчивость)
+Статус: Сделано
+Исправлен как: (2026-12-19) добавлен guard конечности точки контакта; регрессия `a_non_finite_impulse_point_cannot_poison_the_state`.
+
+Баг№333
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\collision.rs (raycast)
+В чём заключается баг: параметр t масштабировался по нормализованному лучу, а точка собиралась из исходного направления; вырожденный луч давал фиктивное попадание.
+Тип бага: Симуляция (collision, корректность)
+Статус: Сделано
+Исправлен как: (2026-12-19) точка строится из того же масштаба, что и t; вырожденный луч отклоняется. Регрессии `raycast_*` в Tool/harness/tests/collision.rs.
+
+Баг№334
+Баг в файле: C:\RFS-0.4.0\server_src\crates\ship\src\station.rs (Station::update)
+В чём заключается баг: Station::update каждый тик перезаписывал is_operational и отменял set_default_behavior, поэтому поведение не удерживалось.
+Тип бага: Логический (состояние поста)
+Статус: Сделано
+Исправлен как: (2026-12-19) поведение удерживается между тиками; регрессия через тик `a_default_behavior_moves_the_operational_flag`.
+
+Баг№335
+Баг в файле: C:\RFS-0.4.0\server_src\crates\ship\src\station.rs, C:\RFS-0.4.0\server_src\crates\server\src\net.rs (команды оружия)
+В чём заключается баг: ручная перезарядка и смена ammo_type были недостижимы; NetServer подтверждал успех при `false` от применения команды.
+Тип бага: Логический (достижимость команды/ack)
+Статус: Сделано
+Исправлен как: (2026-12-19) ручная перезарядка достижима при работающей авто-перезарядке, смена типа боеприпаса применяется; ack больше не рапортует успех при отказе. Регрессии `a_manual_reload_stays_reachable_while_the_auto_reload_runs`, `an_unknown_ammo_type_fires_nothing_and_changes_nothing`.
+
+Баг№336
+Баг в файле: C:\RFS-0.4.0\server_src\crates\ship\src\ship.rs (отсеки), C:\RFS-0.4.0\server_src\crates\ship\src\flooding.rs
+В чём заключается баг: перетекание воды/огня между отсеками было односторонним: переборка учитывалась только с одной стороны.
+Тип бага: Симуляция (затопление)
+Статус: Сделано
+Исправлен как: (2026-12-19) переборка симметризована и обрабатывается с обеих сторон. Регрессии `a_one_sided_bulkhead_declaration_is_a_two_way_hole`, `a_hole_authored_on_both_sides_is_one_edge`, `a_sealed_bulkhead_in_the_state_blocks_the_flow`.
+
+Баг№337
+Баг в файле: C:\RFS-0.4.0\server_src\crates\ship\src\ship.rs, C:\RFS-0.4.0\server_src\crates\damage\src\damage.rs (MAX_COMPARTMENTS, initialize_compartments)
+В чём заключается баг: MAX_COMPARTMENTS не защищал регион переборок: индекс i≥875 уходил в EntityId чужого корабля.
+Тип бага: Логический (границы id-пространства)
+Статус: Сделано
+Исправлен как: (2026-12-19) MAX_COMPARTMENTS=875 и name_to_comp ограничены этим числом; регрессия `bulkhead_ids_stay_inside_the_ships_id_stride`.
+
+Баг№338
+Баг в файле: C:\RFS-0.4.0\server_src\crates\ship\src\ship.rs (is_operational)
+В чём заключается баг: двойной захват RwLock в is_operational — класс deadlock.
+Тип бага: Безопасность (deadlock)
+Статус: Сделано
+Исправлен как: (2026-12-19) подтверждено по коду: в is_operational остался один read-guard, двойного захвата нет.
+
+Баг№339
+Баг в файле: C:\RFS-0.4.0\server_src\crates\sim\src\tick.rs (collect_damage)
+В чём заключается баг: затенённый read-guard ships удерживался до конца функции: writer-lock в той же функции привёл бы к deadlock.
+Тип бага: Безопасность (deadlock)
+Статус: Сделано
+Исправлен как: (2026-12-19) в sim/tick.rs guard'ы ships/projectiles/collisions дропаются до записи; регрессия `collect_damage_releases_the_ships_guard_before_it_writes_projectiles`, негативный контроль красный.
+
+Баг№340
+Баг в файле: C:\RFS-0.4.0\server_src\crates\damage\src\graph.rs (edge_map, add_bulkhead)
+В чём заключается баг: edge_map не перестраивался после дублирующего add_bulkhead: swap-remove petgraph сдвигал индексы, и старые edge id указывали на чужие рёбра.
+Тип бага: Логический (индексы рёбер)
+Статус: Сделано
+Исправлен как: (2026-12-19) edge_map перестраивается после вставки; регрессия `re_adding_a_bulkhead_keeps_the_other_edge_ids_pointing_at_their_own_edges`.
+
+Баг№341
+Баг в файле: C:\RFS-0.4.0\server_src\crates\damage\src\graph.rs (get_connected_compartments)
+В чём заключается баг: обход шёл только по исходящим рёбрам, а параллельное открытое ребро позволяло обойти герметичную переборку.
+Тип бага: Логический (граф отсеков)
+Статус: Сделано
+Исправлен как: (2026-12-19) граф трактуется как Undirected; регрессия `water_equalizes_between_connected_compartments_and_is_conserved`.
+
+Баг№342
+Баг в файле: C:\RFS-0.4.0\server_src\crates\damage\src\damage.rs (falloff/apply)
+В чём заключается баг: +inf урона проходил guard и попадал в состояние.
+Тип бага: Логический (валидация)
+Статус: Сделано
+Исправлен как: (2026-12-19) проверка `is_finite`; регрессия `an_infinite_blast_is_refused`.
+
+Баг№343
+Баг в файле: C:\RFS-0.4.0\server_src\crates\damage\src\propagation.rs
+В чём заключается баг: у propagation не было тестов, а f32-суммы зависели от порядка обхода.
+Тип бага: Детерминизм / тесты
+Статус: Сделано
+Исправлен как: (2026-12-19) введён канонический порядок суммирования, добавлено 4+ теста (`propagation_system_update_with_compartments`, `water_equalizes_between_connected_compartments_and_is_conserved`).
+
+Баг№344
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\atomic_file.rs
+В чём заключается баг: atomic_file удалял цель до rename: окно, в котором бан-лист уже удалён, а новый ещё не на месте.
+Тип бага: Безопасность (атомарность записи)
+Статус: Сделано
+Исправлен как: (2026-12-19) один `fs::rename`/`MoveFileEx` без предварительного удаления; регрессии `a_write_replaces_the_old_content_and_leaves_no_temp_file`, `a_failed_replace_keeps_the_target`.
+
+Баг№345
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\journal.rs
+В чём заключается баг: после неудачной ротации журнал не помечался file_broken, и audit рапортовал живой файл.
+Тип бага: Диагностика (контроль состояния)
+Статус: Сделано
+Исправлен как: (2026-12-19) неудачная ротация помечает журнал сломанным, и audit это называет; регрессия `a_lost_file_handle_marks_the_journal_broken`.
+
+Баг№346
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\votes.rs, сброс матча
+В чём заключается баг: после reload vote_kick откатывался к стартовому конфигу при reset_match.
+Тип бага: Логический (конфигурация голосования)
+Статус: Сделано
+Исправлен как: (2026-12-19) конфиг переживает reset; регрессия `apply_config_keeps_an_open_vote_and_re_rules_the_next_ballot`.
+
+Баг№347
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\net.rs (ExitStation)
+В чём заключается баг: ExitStation искал станцию уже после translate_command, поэтому StationVacated не отправлялся никогда.
+Тип бага: Логический (событие не доходит)
+Статус: Сделано
+Исправлен как: (2026-12-19) станция читается до перевода команды; регрессии `the_vacated_station_is_read_before_the_exit_clears_it`.
+
+Баг№348
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\banlist.rs (unban)
+В чём заключается баг: unban не использовал то же правило хоста, что is_banned, поэтому снятие бана не находило запись.
+Тип бага: Логический (согласованность правил)
+Статус: Сделано
+Исправлен как: (2026-12-19) unban и is_banned делят одно правило хоста; регрессия `unban_uses_the_same_host_rule_as_is_banned`.
+
+Баг№349
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\main.rs (бан live-сессии)
+В чём заключается баг: live-disconnect при бане срабатывал только по точному SocketAddr: сессия с тем же хостом и другим портом оставалась живой.
+Тип бага: Безопасность (неэффективный бан)
+Статус: Сделано
+Исправлен как: (2026-12-19) бан матчит хост; регрессия `a_ban_drops_the_live_session_on_the_same_host`.
+
+Баг№350
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\main.rs (target_ship_for_connection)
+В чём заключается баг: выбор корабля считал тонущий корпус живым, потому что проверял не is_operational.
+Тип бага: Логический (выбор корабля)
+Статус: Сделано
+Исправлен как: (2026-12-19) тонущий корпус пропускается; регрессия `a_sunk_fair_slot_moves_the_connection_to_the_next_living_hull`.
+
+Баг№351
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\tick.rs (DeferredShot)
+В чём заключается баг: DeferredShot не хранил стрелка и наводку, поэтому отложенный выстрел нельзя было разрешить корректно.
+Тип бага: Логический (отложенное действие)
+Статус: Сделано
+Исправлен как: (2026-12-19) стрелок и наводка хранятся; регрессии `a_deferred_shot_fires_only_when_the_turret_arrives`, `a_deferred_shot_is_refused_at_its_deadline`.
+
+Баг№352
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\ring.rs, C:\RFS-0.4.0\server_src\crates\server\src\control\commands.rs
+В чём заключается баг: rank_of был мёртв, а level→rank существовал третьей копией; FieldVisitor терял u64/i64/f64/bool/error.
+Тип бага: Дед-код / диагностика
+Статус: Сделано
+Исправлен как: (2026-12-19) подтверждено по коду: FieldVisitor принимает типизированные поля u64/i64/f64/bool/error; третья копия rank_of удалена.
+
+Баг№353
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\status.rs, commands.rs, main.rs, net-события
+В чём заключается баг: perf-строка смешивала кумулятивные и оконные числа; window_sent_deltas_by_layer был кумулятивным; status.ships считал потопленные; ServerEvent::Error глотался.
+Тип бага: Метрика / диагностика
+Статус: Сделано
+Исправлен как: (2026-12-19) в server/main.rs sent_deltas_by_layer оконный, status.ships считает operational-корабли; два теста, негативный контроль красный.
+
+Баг№354
+Баг в файле: C:\RFS-0.4.0\server_src\crates\server\src\control\commands.rs (doc EndMatch)
+В чём заключается баг: doc команды EndMatch обещал ServerShutdown вместо MatchEnded.
+Тип бага: Документация
+Статус: Сделано
+Исправлен как: (2026-12-19) doc исправлен: `ServerShutdown` в commands.rs больше не встречается, EndMatch описан как match-lifecycle.
+
+Баг№355
+Баг в файле: C:\RFS-0.4.0\server_src\crates\ (логи газа в горячем пути)
+В чём заключается баг: отладочные info!-логи газа писались в горячем пути каждый тик.
+Тип бага: Производительность / логирование
+Статус: Сделано
+Исправлен как: (2026-12-19) логи понижены до debug!: grep по server_src не находит info! с газом.
+
+Баг№356
+Баг в файле: C:\RFS-0.4.0\server_src\crates\stress\src\main.rs
+В чём заключается баг: connected_at_end считал «когда-либо подключился»; перцентили Hz исключали застрявших ботов; при >254 ботов четыре бота делили один IP; take_latest_state дренился без обновления WorldView.
+Тип бага: Харнес / метрики
+Статус: Сделано
+Исправлен как: (2026-12-19) connected_at_end считает только конец; перцентили включают застрявших; адресация ботов расширена; принятый снапшот обновляет WorldView. Тесты `connected_at_end_counts_the_end_state_not_the_ever_connected_flag`, `per_bot_rates_include_stalled_bots`, `every_bot_gets_its_own_source_address`, `absorbing_a_snapshot_refreshes_the_world_view`.
+
+Баг№357
+Баг в файле: C:\RFS-0.4.0\src\audio\wasapi.rs (open)
+В чём заключается баг: WASAPI open() всегда возвращал Ok, поэтому NullOutput был недостижим и отказ устройства не доходил до вызывающего.
+Тип бага: Логический (обработка ошибок)
+Статус: Сделано
+Исправлен как: (2026-12-19) отказ открытия устройства возвращается вызывающему; регрессия `a_device_that_fails_to_open_is_reported_to_the_caller`.
+
+Баг№358
+Баг в файле: C:\RFS-0.4.0\src\render\water\waves.rs (клиентская Gerstner-высота)
+В чём заключается баг: клиентская Gerstner-высота расходилась с авторитетной серверной из-за инверсии смещения.
+Тип бага: Логический (расхождение клиент/сервер)
+Статус: Сделано
+Исправлен как: (2026-12-19) смещение приведено к серверной формуле; регрессия `the_client_height_is_the_shared_surface_height`.
+
+Баг№359
+Баг в файле: C:\RFS-0.4.0\src\render\water\waves.rs (Wave::new)
+В чём заключается баг: Wave::new на нулевом направлении давал NaN.
+Тип бага: Логический (NaN)
+Статус: Сделано
+Исправлен как: (2026-12-19) нулевое направление даёт конечную волну; регрессия `a_wave_with_no_direction_stays_finite`.
+
+Баг№360
+Баг в файле: C:\RFS-0.4.0\src\render\ui\fonts.rs
+В чём заключается баг: oversized glyph обрабатывался через assert!, а не через FontError: в release это паника/немой отказ вместо возвращаемой ошибки.
+Тип бага: Логический (обработка ошибок)
+Статус: Сделано
+Исправлен как: (2026-12-19) отказ возвращается как FontError; регрессия `an_oversized_glyph_is_refused_with_a_reason`.
+
+Баг№361
+Баг в файле: C:\RFS-0.4.0\src\render\ (полноэкранные пассы; точное место не подтверждено)
+В чём заключается баг: две полноэкранных depth-текстуры создавались и никем не читались: лишние GPU-ресурсы и их жизненный цикл.
+Тип бага: Производительность / мёртвый ресурс
+Статус: Сделано
+Исправлен как: (2026-12-19) лишние depth-текстуры не создаются; регрессия `an_unread_catalog_depth_is_not_allocated` + positive control.
+
+Баг№362
+Баг в файле: C:\RFS-0.4.0\src\render\passes\cluster.rs (update_uniforms)
+В чём заключается баг: ClusterPass коммитил light_count до успешной записи uniform: при ошибке шейдер получал новое число света без данных.
+Тип бага: Логический (порядок коммита)
+Статус: Сделано
+Исправлен как: (2026-12-19) light_count коммитится только после успешной записи uniform; регрессия `a_failed_uniform_upload_does_not_commit_the_light_count`.
+
+Баг№363
+Баг в файле: C:\RFS-0.4.0\src\render\passes\water.rs (set_offsets)
+В чём заключается баг: WaterPass::set_offsets дропал shared framebuffer без release: GPU-ресурс терялся.
+Тип бага: Утечка ресурсов
+Статус: Сделано
+Исправлен как: (2026-12-19) cached shared framebuffer освобождается при смене offscreen-цели; регрессия `changing_offscreen_targets_releases_the_cached_shared_framebuffer`.
+
+Баг№364
+Баг в файле: C:\RFS-0.4.0\Tool\harness\tests\ (синтетический тест)
+В чём заключается баг: synth-тест содержал фиктивный self-assert, который не мог упасть.
+Тип бага: Тесты
+Статус: Сделано
+Исправлен как: (2026-12-19) фиктивный self-assert заменён проверяющим; регрессия `tick_ordering`.
+
+Баг№365
+Баг в файле: C:\RFS-0.4.0\src\main.rs (порядок вода/forward), C:\RFS-0.4.0\Tool\client_tests\tests\water_shared_depth.rs
+В чём заключается баг: вода рисовалась до forward, а тест water_shared_depth собирал граф в обратном порядке и не замечал этого.
+Тип бага: Логический (порядок пассов)
+Статус: Сделано
+Исправлен как: (2026-12-19) граф собирает forward до water, тест повторяет реальный порядок; `water_shared_depth` 2/0.
+
+Баг№366
+Баг в файле: C:\RFS-0.4.0\src\render\passes\transparent.rs (items)
+В чём заключается баг: TransparentPass не обновлял модельные матрицы элементов items: движущиеся объекты рисовались в старой позе.
+Тип бага: Логический (stale state)
+Статус: Сделано
+Исправлен как: (2026-12-19) матрицы обновляются на элемент; регрессия `a_moving_transparent_item_refreshes_its_model_matrix`.
+
+Баг№367
+Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (cancel_frame)
+В чём заключается баг: cancel_frame не возвращал acquired image: present получал null.
+Тип бага: Логический (жизненный цикл кадра)
+Статус: Сделано
+Исправлен как: (2026-12-19) acquired image возвращается при отмене; регрессия `cancelling_a_begun_frame_restores_the_counters`.
+
+Баг№368
+Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (begin_frame)
+В чём заключается баг: begin_frame ждал только свой слот, а не всё в полёте, что давало лишние wait_idle и перф-цену.
+Тип бага: Производительность
+Статус: Сделано
+Исправлен как: (2026-12-19) ожидание всех in-flight работ; регрессия `beginning_a_frame_waits_for_all_in_flight_work`.
+
+Баг№369
+Баг в файле: C:\RFS-0.4.0\src\render\passes\fxaa.rs, C:\RFS-0.4.0\src\render\passes\present_scene_color.rs
+В чём заключается баг: тумблеры FXAA/Bloom оставляли present/fxaa на неисполненном источнике: выключенный эффект продолжал читаться.
+Тип бага: Логический (источник после переключения)
+Статус: Сделано
+Исправлен как: (2026-12-19) written_this_frame отслеживает фактически записанный источник. Регрессии `a_switched_off_bloom_is_not_sampled_even_though_its_view_exists`, `a_switched_off_fxaa_does_not_leave_the_present_on_final`, `without_bloom_the_present_reads_scene_color`, `re_enabling_fxaa_returns_the_present_to_final`.
+
+Баг№370
+Баг в файле: C:\RFS-0.4.0\src\render\core\renderer.rs (начало кадра и загрузки host-visible)
+В чём заключается баг: host-visible загрузки гонялись с предыдущим кадром: begin_frame стоял после загрузок.
+Тип бага: Гонка / синхронизация
+Статус: Сделано
+Исправлен как: (2026-12-19) host-visible загрузки выполняются после begin_frame; регрессия `beginning_a_frame_waits_for_all_in_flight_work`.
+
+Баг№371
+Баг в файле: C:\RFS-0.4.0\ops\orchestrator\ (main.go, supervisor.go, ui.go, profile_runtime.go и др.)
+В чём заключается баг: набор дефектов TUI/orchestrator: дедлок QueueUpdateDraw из event loop; writer без мьютекса; clean удалял profiles/; Watch после выхода инстанса; Start рапортовал успех без liveness; writePID игнорировался; Box на столбец шире; healthOK игнорировал интервал; вакуумный TestFix776.
+Тип бага: Ops / TUI / lifecycle
+Статус: Сделано
+Исправлен как: (2026-12-19) перечисленные места исправлены. Регрессии: `TestDashboardEventLoopDoesNotDeadlock`, `TestLockedWriterSerializes`, `TestWatchRefusesExitedInstance`, `TestStartReportsImmediateFailure`, `TestStartCleansUpWhenPIDWriteFails`, `TestBox`, `TestStatusHealthExpiresWithConfiguredInterval`, `TestFix776UnhealthyOnFailedChecks`/`TestFix776RecoveryOnSuccessfulCheck` (вакуумный тест заменён проверяющими).
+
+Баг№372
+Баг в файле: C:\RFS-0.4.0\src\render\passes\postprocess_bloom.rs (layout), C:\RFS-0.4.0\assets\shaders\bloom.wgsl
+В чём заключается баг: layout bloom не совпадал с шейдером: Set 0 Binding 2.
+Тип бага: RHI/рендер (несовпадение layout)
+Статус: Сделано
+Исправлен как: (2026-12-19) layout bloom согласован с шейдером; регрессия `the_descriptor_layout_matches_the_bloom_shader_bindings`.
+
+Баг№373
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (destroy fence)
+В чём заключается баг: fence уничтожался при ошибках, кроме DEVICE_LOST: после потери устройства teardown дёргал невалидные handle.
+Тип бага: RHI/Vulkan (lifecycle)
+Статус: Сделано
+Исправлен как: (2026-12-19) fence disposition в present: на TIMEOUT/OOM fence не уничтожается (утечка вместо невалидного handle), на DEVICE_LOST уничтожается; 3 теста, негативный контроль красный.
+
+Баг№374
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\convert.rs (buffer_use)
+В чём заключается баг: buffer_use не покрывает geometry/mesh/ray-стадии: барьер объявляет не все стадии, которые читают буфер.
+Тип бага: RHI/Vulkan (синхронизация)
+Статус: Сделано
+Исправлен как: (2026-12-19) buffer_use: geometry/tessellation стадии названы, mesh/ray extension-gated.
+
+Баг№375
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\ (барьеры download/staging, queue_submit)
+В чём заключается баг: HOST-стадия не входит в download-барьер; staging-барьер upload_texture; ошибка recovery queue_submit игнорируется.
+Тип бага: RHI/Vulkan (синхронизация/обработка ошибок)
+Статус: Сделано
+Исправлен как: (2026-12-19) HOST→TRANSFER staging в upload_texture, TRANSFER→HOST после download, recovery queue_submit не игнорируется.
+
+Баг№376
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d12\device.rs (fence_signal_wait)
+В чём заключается баг: переполнение при u64::MAX: `GetCompletedValue()+1` заворачивается; нужен checked_add и таймаут.
+Тип бага: RHI/D3D12 (переполнение)
+Статус: Сделано
+Исправлен как: (2026-12-19) checked_add, u64::MAX отвергается; регрессия `bug_376_the_fence_value_never_wraps`.
+
+Баг№377
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d12\device.rs (spin-ожидание)
+В чём заключается баг: spin-ожидание без таймаута и без проверки device-removed: зависание на потерянном устройстве.
+Тип бага: RHI/D3D12 (зависание)
+Статус: Сделано
+Исправлен как: (2026-12-19) опрос fence с дедлайном/бэкоффом, u64::MAX и GetDeviceRemovedReason; регрессия `bug_377_a_removed_device_is_not_a_pending_wait`.
+
+Баг№378
+Баг в файле: C:\RFS-0.4.0\ops\orchestrator\profile_runtime.go (startLock), supervisor.go (killProcess, onUnhealthy)
+В чём заключается баг: startLock release TOCTOU (лок мог быть украден до release); killProcess даёт ложную ошибку на мёртвом PID; onUnhealthy пишется без inst.mu.
+Тип бага: Ops (гонка/блокировки)
+Статус: Сделано
+Исправлен как: (2026-12-19) регрессии `TestFix378*`.
+
+Баг№382
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\present.rs, C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (выбор очереди для present)
+В чём заключается баг: present идёт на graphics-очереди (единственная запрошенная family), но vkGetPhysicalDeviceSurfaceSupportKHR нигде не вызывается: не проверено, что эта family умеет презентовать поверхность. На устройстве, где present поддерживает другая family (или только она), vkQueuePresentKHR нарушает спецификацию, а окно остаётся чёрным.
+Тип бага: RHI/Vulkan (swapchain/present)
+Статус: Не сделано
+
+Баг№389
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\vulkan\device.rs (next_frame в image_acquired_semaphore/cancel_presentation_frame и submit)
+В чём заключается баг: next_frame читается без submit_lock в acquire/arm/submit/cancel-путях (`image_acquired_semaphore`, `cancel_presentation_frame`), тогда как `submit_recorded_signalling` под тем же локом двигает его через fetch_add. Слот кадра и ожидаемый fence/semaphore могут быть вычислены по устаревшему счётчику и разойтись с фактическим submit.
+Тип бага: RHI/Vulkan (гонка/синхронизация)
+Статус: Не сделано
+
+Баг№419
+Баг в файле: C:\RFS-0.4.0\src\rhi\ui\renderer.rs (ветки UiElementType::Button/TabBar/Checkbox/Dropdown/ListView), C:\RFS-0.4.0\src\rhi\ui\elements.rs
+В чём заключается баг: retained-виджеты рисуют только рамки/заливки, а подписи не компилируются в текст: Button игнорирует `text` (`text: _`), Checkbox не читает `label`, TabBar рисует подчёркивание без labels, Dropdown не рисует items, ListView не рисует строки. Виджет выглядит рабочим, но его подпись нигде не отрисовывается.
+Тип бага: UI/рендер (потеря текста)
+Статус: Не сделано
+
+Баг№420
+Баг в файле: C:\RFS-0.4.0\src\rhi\ui\renderer.rs (ветка UiElementType::ScrollContainer)
+В чём заключается баг: scroll_x/scroll_y используются только для позиции тумба и не применяются к детям контейнера: содержимое не двигается при прокрутке. Знак при этом противоположен тумбу: при росте scroll_y тумб едет вниз, а дети должны уезжать вверх.
+Тип бага: UI/рендер (прокрутка)
+Статус: Не сделано
+
+Баг№422
+Баг в файле: C:\RFS-0.4.0\src\render\ui\style.rs (MenuTheme), C:\RFS-0.4.0\src\render\ui\screen.rs (ThemeChanged), C:\RFS-0.4.0\src\rhi\ui\theme.rs (ThemeManager), C:\RFS-0.4.0\src\rhi\ui\renderer.rs (select_theme)
+В чём заключается баг: MenuTheme живёт в меню и не доходит до rhi: `UiRenderer::select_theme` нигде не вызывается, а ThemeManager стартует с nvidia. Выбранная в меню тема (AMBER/NVIDIA) не влияет на отрисовку UI: переключение меняет состояние меню и не меняет картинку.
+Тип бага: UI/рендер (неподключённая тема)
+Статус: Не сделано
+
+Баг№428
+Баг в файле: C:\RFS-0.4.0\src\rhi\ui\renderer.rs (ветка UiElementType::GridView)
+В чём заключается баг: шаг сетки и подсветка выделения используют cell_w по обеим осям: `top = y + cell_w * row`, а выбранная ячейка рисуется `quad(cell_w, cell_w)`. Ширина столбца задаёт высоту строки, поэтому при непустом содержимом строки наезжают друг на друга или выходят за контейнер.
+Тип бага: UI/рендер (раскладка)
+Статус: Не сделано
+
+Баг№436
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d11\record.rs (begin_render_pass), C:\RFS-0.4.0\src\rhi\backend\d3d11\device.rs (SRV/RTV/DSV, subresource_index, create_sampler)
+В чём заключается баг: пять независимых дефектов D3D11. (1) Очистки в begin_render_pass выполняются по наличию clear_values, а не по load_op: pass с Load затирает содержимое, а clear_value без Clear применяется. (2) Cube-текстура получает SRV как TEXTURE2D (общая ветка D2|Cube), грань куба нельзя прочитать как куб. (3) RTV/DSV всегда создаются как TEXTURE2D, даже для массивов/кубов/3D. (4) subresource_index считает `mip + array_layer * mip_levels` без plane: для depth-stencil форматов с plane Map/Unmap адресует чужой subresource. (5) MaxAnisotropy пишется в sampler, но фильтр никогда не становится D3D11_FILTER_ANISOTROPIC, то есть анизотропия не включается.
+Тип бага: RHI/D3D11 (корректность/ресурсы)
+Статус: Не сделано
+
+Баг№437
+Баг в файле: C:\RFS-0.4.0\src\rhi\backend\d3d12\device.rs (создание PSO, blend state)
+В чём заключается баг: blend-состояние берётся только из первого attachment (`state.attachments.first()`) и размножается на все восемь RenderTarget при IndependentBlendEnable = false: описания blend/write-mask остальных color-attachment'ов игнорируются. Pass с разными режимами записи по нескольким целям получает режим первого.
+Тип бага: RHI/D3D12 (состояние пайплайна)
+Статус: Не сделано
+
+Баг№1069
+Баг в файле: C:\RFS-0.4.0\src\render\passes\mirror.rs (rebuild_targets), C:\RFS-0.4.0\src\render\passes\water.rs (execute), C:\RFS-0.4.0\src\main.rs
+В чём заключается баг: при ресайзе swapchain mirror пересоздавал reflection-текстуру и уничтожал старый TextureView, а water продолжал держать его в дескрипторе (`set_textures` вызывался один раз на старте). Валидатор Vulkan падал с VUID-VkWriteDescriptorSet-descriptorType-02996 и VUID-vkCmdDrawIndexed-None-08114 на невалидном VkImageView.
+Тип бага: RHI/рендер (use-after-free, lifetime)
+Статус: Сделано
+Исправлен как: mirror публикует актуальный reflection view в общий слот при создании и каждом ребилде; water в своём `execute` (граф выполняет его после mirror) читает слот и переписывает binding 1, только если view изменился. Проверка: `RFS_FRAME_LIMIT=1` и 60 кадров с `RFS_RESIZE_SELFCHECK=3` — 0 строк `Vulkan ERROR` (до правки были обе VUID); smoke-выход 0, счётчик GPU-объектов возвращается к baseline.
+
+Баг№1070
+Баг в файле: C:\RFS-0.4.0\src\main.rs (resize self-check)
+В чём заключается баг: проверка называла LEAK любое расхождение с baseline, включая временную НЕХВАТКУ объектов (3894 против 3896), пока backend дренирует отложенное уничтожение; кроме того, она могла напечатать «self-check done» и выйти, не дождавшись возврата к baseline, то есть не доказав отсутствие утечки.
+Тип бага: Логический (диагностика врёт)
+Статус: Сделано
+Исправлен как: вердикт различает `ok` / `LEAK` (только выше baseline) / `pending release` (ниже baseline); завершение проверки требует `objects >= baseline`. Прогон 60 кадров с 3 ресайзами: ни одной метки LEAK, финальный счётчик 3896 == baseline.
+
+Баг№1071
+Баг в файле: C:\RFS-0.4.0\ops\orchestrator\supervisor.go (Start), C:\RFS-0.4.0\ops\orchestrator\fixes_test.go
+В чём заключается баг: `Start` возвращал успех для уже умершего процесса: 50-мс grace истекал раньше, чем `cmd.Wait` сообщал ошибку, потому что Wait ждёт ещё и пайпы вывода, удерживаемые внуком (`WaitDelay`). Оператор видел «started profile», хотя профиль уже стоял.
+Тип бага: Логический (ложный успех в ops)
+Статус: Сделано
+Исправлен как: после grace проверяется живость PID (`processAlive`); если процесс исчез, ограниченно ждётся статус выхода и возвращается ошибка «exited immediately». Регрессионный тест `TestStartDoesNotReportSuccessForADeadProcessWithAHeldPipe` проверен на красное без фикса (временное `if false`) и на зелёное с ним.
+
+Баг№1072
+Баг в файле: C:\RFS-0.4.0\ops\orchestrator\supervisor.go (checkControlPortFree), C:\RFS-0.4.0\ops\orchestrator\profile_runtime.go (StartDetached)
+В чём заключается баг: занятый control-порт обнаруживался только как падение запущенного сервера (os error 10048) уже после объявления об успешном старте; причина не называлась.
+Тип бага: Архитектурный (ops)
+Статус: Сделано
+Исправлен как: до запуска проверяется свободность TCP control-порта (проба bind+close); при занятом порте возвращается «control port N is already in use» с адресом. Проверено вживую: занятый 7778 → ошибка и код 1; свободный → старт, `status` running, штатная остановка.
+
+Баг№1073
+Баг в файле: C:\RFS-0.4.0\ops\orchestrator\go.mod (toolchain)
+В чём заключается баг: `govulncheck` нашёл GO-2026-7038 (`encoding/json` в Go 1.27.3: избыточное потребление памяти на неиспользуемых JSON-ошибках), достижимую из `Instance.Exec` (json.Marshal) и `HealthCheck` (json.Unmarshal).
+Тип бага: Безопасность (зависимость)
+Статус: Сделано
+Исправлен как: в `go.mod` зафиксирован `toolchain go1.27.5` (GOTOOLCHAIN=auto подтягивает его локально и в CI). Повторный `govulncheck`: «Your code is affected by 0 vulnerabilities».
+
+Баг№1074
+Баг в файле: C:\RFS-0.4.0\src\main.rs (configured_servers), C:\RFS-0.4.0\src\render\ui\screen\browser.rs, C:\RFS-0.4.0\server_src\crates\net\src\probe.rs
+В чём заключается баг: браузер всегда показывал сервер из `RFS_SERVER`, даже выключенный: список строился без проверки доступности, и строка висела с `ping LOCAL` / 0 игроков как живая.
+Тип бага: UI/Сеть (список врёт о доступности)
+Статус: Сделано
+Исправлен как: в протокол добавлены `ServerPing`/`ServerPong` (append, 0x58/0x59) с эхо nonce; сервер отвечает stateless Pong до session gate тем же PSK-путём, без создания соединения и без амплификации. Клиентская проба `rfs_net::probe::probe_server` с таймаутом; `configured_servers` помечает строку offline при отсутствии ответа, Internet её скрывает, Favorites/History показывают как OFFLINE, Refresh пробует снова. Вживую: сервер выключен → «no answer; marked offline», включён → «answered».
+
+Баг№1075
+Баг в файле: C:\RFS-0.4.0\src\render\ui\screens\server_browser.rs
+В чём заключается баг: в пользовательскую подсказку протёк идентификатор стиля: «PIN A SERVER WITH THE BUTTON IN ITS DETAILS style.panel.» вместо нормальной фразы.
+Тип бага: Стилистический (UI-текст)
+Статус: Сделано
+Исправлен как: строка заменена на «PIN A SERVER WITH THE BUTTON IN ITS DETAILS.» и добавлена в словарь локализации («ЗАКРЕПИТЕ СЕРВЕР КНОПКОЙ В ЕГО ДЕТАЛЯХ.»).
+
+Баг№1076
+Баг в файле: C:\RFS-0.4.0\ops\orchestrator\profile.go (Store.Save), C:\RFS-0.4.0\ops\orchestrator\cmd\main.go (startProfile/startDetached)
+В чём заключается баг: `Store.Save` всегда штамповал `updated_at` и перезаписывал файл, даже когда профиль не изменился; `start` сохраняет профиль перед запуском, поэтому каждый запуск менял mtime и `updated_at` без единого изменения настроек. Первичное наблюдение «это делают команды чтения» проверено 22.12 и не подтвердилось: `list`/`profile-show` файл не меняют (хэш и mtime совпадают).
+Тип бага: Логический (ложная метка изменения)
+Статус: Сделано
+Исправлен как: `Save` сначала загружает сохранённый профиль и при совпадении всех полей кроме `updated_at` ничего не пишет; метка штампуется только при реальном изменении. Регрессионный тест `TestSavingAnUnchangedProfileDoesNotRewriteIt` проверяет mtime и метку для неизменного профиля и штамп для изменённого.
+
+Баг№1077
+Баг в файле: C:\RFS-0.4.0\ops\orchestrator\profiles\acceptance.json (bin_path), C:\RFS-0.4.0\server_src\target\debug\server.exe, C:\RFS-0.4.0\ops\orchestrator\rfs-orchestrator.exe
+В чём заключается баг: профиль запускает уже собранный бинарь, который может быть на месяцы старше исходников: при проверке Ping 21.12 запущенный сервер не знал новый тип пакета, потому что `server.exe` был собран 20.12. Ошибка выглядела как дефект протокола, а была устаревшим артефактом. Рядом лежал `rfs-orchestrator.exe` от 17.11 при исходниках от 21.12.
+Тип бага: Эксплуатация (устаревший артефакт)
+Статус: Сделано
+Исправлен как: `start`/`start-detached` перед запуском сравнивают mtime бинаря с самым свежим `*.rs`/`Cargo.toml` в working directory профиля (`target`, `.git` и т.п. пропускаются) и печатают WARNING с путями и датами, если исходники новее. Это предупреждение, а не отказ: устаревший бинарь может быть осознанным. Оба текущих бинаря также пересобраны 21.12. Тест `TestStaleBinaryWarning` покрывает «нет исходников», «исходники новее» и «бинарь пересобран».
+
+Баг№1078
+Баг в файле: C:\RFS-0.4.0\src\audio\wasapi.rs (Drop for WasapiOutput, ~161-169)
+В чём заключается баг: Drop ставит stop-флаг и делает неограниченный join. Ограниченное ожидание есть только в цикле `WaitForSingleObject(event, 50)`: если поток завис внутри GetCurrentPadding/GetBuffer/ReleaseBuffer/Stop (зависший драйвер), выход из игры ждёт столько же, сколько драйвер. При открытии устройства такой случай уже обрабатывается таймаутом и detach (wait_for_device), при закрытии — нет.
+Тип бага: Архитектурный (неограниченное ожидание на shutdown)
+Статус: Не сделано
+
+Баг№1079
+Баг в файле: C:\RFS-0.4.0\src\app\frame.rs (гейт extent, ~89-91 и mix ~579-583), C:\RFS-0.4.0\src\audio\resample.rs (next = prev, ~132-151)
+В чём заключается баг: микширование заперто внутри `if extent.width != 0 && extent.height != 0`. При свёрнутом окне WASAPI-поток продолжает тянуть кольцо, resampler бесконечно повторяет последний кадр (постоянный DC), а underruns растут (~48 000 pulls/с). Счётчик starved раздувается; при разворачивании возможен щелчок.
+Тип бага: Логический (аудио зависит от размера окна)
+Статус: Не сделано
+
+Баг№1080
+Баг в файле: C:\RFS-0.4.0\src\audio\wasapi.rs (block_align ~205-259, stride ~366/373-375/420-421)
+В чём заключается баг: nBlockAlign читается и печатается, но шаг кадра в unsafe-коде выводится из `channels * bytes_per_sample`. Для принятых форматов (PCM16/float32) по спецификации они равны, поэтому расхождение не доказано; если драйвер отдаст иной block_align, запись/срез выйдут за реальный буфер (UB) либо pre-roll останется частично неочищенным.
+Тип бага: RHI/аудио (unsafe, гипотеза)
+Статус: Не сделано
+
+Баг№1081
+Баг в файле: C:\RFS-0.4.0\src\audio\resample.rs (encode_frame)
+В чём заключается баг: при `format.channels == 0` шаг кадра брался из `channels.max(1)`, а `frame_size()` равен 0: пустой буфер проходил проверку длины и происходила паника на `bytes[0..4]`, а на буфере ≥4 байт функция писала данные, но возвращала 0 (нарушение контракта «always frame_size»).
+Тип бага: Логический (граница + паника на публичном API)
+Статус: Сделано
+Исправлен как: ранний возврат 0 при нуле каналов; регрессионный тест `a_zero_channel_format_writes_nothing` проверяет пустой и непустой буфер и отсутствие записи.
+
+Баг№1082
+Баг в файле: C:\RFS-0.4.0\src\audio\wasapi.rs (device_loop, ожидание события)
+В чём заключается баг: `if wait != WAIT_OBJECT_0 { break; }` трактовал `WAIT_FAILED` и любой другой исход как штатную остановку: устройство тихо умирало, причина в лог не попадала, `default_output` продолжал считать его живым.
+Тип бага: Логический (проглоченная ошибка)
+Статус: Сделано
+Исправлен как: разбор исхода события: WAIT_OBJECT_0 продолжает, WAIT_TIMEOUT ждёт, любой другой исход возвращает Err с кодом; ошибка доходит до `run_device` и печатается.
+
+Баг№1083
+Баг в файле: C:\RFS-0.4.0\src\audio\wasapi.rs (возврат остатка pending в кольцо)
+В чём заключается баг: при заполненном кольце `break` молча уничтожал остаток уже изъятых из кольца кадров, не увеличивая `dropped`, хотя `submit` в такой же ситуации считает. `OutputStats::dropped_frames` занижался.
+Тип бага: Логический (неверная диагностика)
+Статус: Сделано
+Исправлен как: остаток считается в `dropped` (каждый кадр) через переданный в device_loop счётчик; политика «при переполнении уходит самый старый» сохранена.

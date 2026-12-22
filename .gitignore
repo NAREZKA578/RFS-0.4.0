@@ -39,6 +39,9 @@ control_token.json
 control_actions.jsonl
 control_bans.json
 server_config.local.json
+# Per-machine client choices (language, volumes, video switches), written by
+# the running game next to the executable.
+rfs_client_settings.json
 
 
 # Packaging output (scripts/package.ps1) and operator key material. The

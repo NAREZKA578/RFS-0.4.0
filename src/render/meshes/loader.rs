@@ -146,7 +146,9 @@ impl MeshLoader {
                         face_indices.push((vertices.len() - 1) as u32);
                     }
 
-                    for i in 1..face_indices.len() - 1 {
+                    // A bare `f` line leaves the list empty; `len() - 1` would
+                    // underflow (a panic in debug, a wild range in release).
+                    for i in 1..face_indices.len().saturating_sub(1) {
                         indices.push(face_indices[0]);
                         indices.push(face_indices[i]);
                         indices.push(face_indices[i + 1]);

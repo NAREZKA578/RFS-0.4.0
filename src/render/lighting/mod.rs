@@ -80,6 +80,19 @@ mod tests {
         assert!(ok.get_probe(Vec3::new(f32::INFINITY, 0.0, 0.0)).is_none());
     }
 
+    /// Bug №183: three axes just past `2^32` make the usize product wrap to
+    /// zero in release, so the old cap test let the grid through and the
+    /// constructor tried to allocate `2^32 * 2^32 * 2^32` probes. The count
+    /// must be measured with checked arithmetic.
+    #[test]
+    fn a_grid_whose_probe_count_overflows_usize_is_rejected() {
+        let huge = Vec3::new(4_294_967_296.0, 4_294_967_296.0, 4_294_967_296.0);
+        assert!(
+            LightProbeGrid::try_new(LightProbeConfig::default(), huge, Vec3::ONE).is_none(),
+            "an overflowing grid must be refused, not wrapped into a small count"
+        );
+    }
+
     /// Bug №184: a light direction parallel to the up-vector used to collapse
     /// the `look_at` basis to NaN, poisoning every cascade matrix.
     #[test]
@@ -111,7 +124,7 @@ mod tests {
         for dir in [Vec3::Y, Vec3::NEG_Y, Vec3::new(0.0, 1.0, 0.0), Vec3::X] {
             let mut csm = CascadedShadowMap::new(CascadedShadowConfig::default(), dir);
             let view = Mat4::look_at_rh(Vec3::new(5.0, 5.0, 5.0), Vec3::ZERO, Vec3::Y);
-            let proj = Mat4::perspective_rh_gl(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 500.0);
+            let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 500.0);
             csm.update(
                 view,
                 proj,
@@ -132,7 +145,7 @@ mod tests {
     #[test]
     fn cascades_follow_the_camera() {
         let cfg = CascadedShadowConfig::default();
-        let proj = Mat4::perspective_rh_gl(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 500.0);
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, 16.0 / 9.0, 0.1, 500.0);
 
         let mut at_origin = CascadedShadowMap::new(cfg.clone(), Vec3::new(0.3, -1.0, 0.2));
         at_origin.update(
@@ -165,7 +178,7 @@ mod tests {
     fn degenerate_cascade_distances_are_handled() {
         let cfg = CascadedShadowConfig::default();
         let mut csm = CascadedShadowMap::new(cfg, Vec3::new(0.3, -1.0, 0.2));
-        let proj = Mat4::perspective_rh_gl(std::f32::consts::FRAC_PI_4, 1.0, 0.1, 100.0);
+        let proj = Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, 1.0, 0.1, 100.0);
         let view = Mat4::look_at_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
         // Unsorted, equal and non-finite distances.
         csm.update(view, proj, &[10.0, 10.0, f32::NAN, -5.0, 0.0]);

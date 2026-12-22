@@ -190,27 +190,32 @@ fn cascade_shadow(cascade: u32, world_position: vec3<f32>, distance_to_light: f3
     let matrix = frame.light_space[cascade];
     let light_space = matrix * vec4<f32>(world_position, 1.0);
     let ndc = light_space.xyz / light_space.w;
-    if (ndc.x <= 0.0 || ndc.x >= 1.0 || ndc.y <= 0.0 || ndc.y >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+    // Vulkan NDC is [-1, 1] in x and y and [0, 1] in z. Treating x/y as [0, 1]
+    // (as this used to) silently skipped half the map and squeezed the rest.
+    if (abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         // Outside the map there is no shadow: a fragment beyond the light's
         // frustum is lit, not black.
         return 1.0;
     }
     // The map's row 0 is the top of the image, and the light's space has y
-    // growing upwards.
-    let uv = vec2<f32>(ndc.x, 1.0 - ndc.y);
+    // growing upwards, so NDC y runs the other way.
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     // The bias: a surface shadows itself, and without a bias every lit
     // surface is its own shadow. It is a depth in the light's units, so it
     // grows with the distance to the light.
     let bias = 0.0015 * max(distance_to_light, 1.0);
     let reference = ndc.z - bias;
+    // `...Level`, not the implicit-LOD form: the cascade comes from a storage
+    // buffer and differs per fragment, so this branch is divergent and
+    // derivatives are undefined in it.
     if (cascade == 0u) {
-        return textureSampleCompare(shadow_map_0, shadow_sampler, uv, reference);
+        return textureSampleCompareLevel(shadow_map_0, shadow_sampler, uv, reference);
     } else if (cascade == 1u) {
-        return textureSampleCompare(shadow_map_1, shadow_sampler, uv, reference);
+        return textureSampleCompareLevel(shadow_map_1, shadow_sampler, uv, reference);
     } else if (cascade == 2u) {
-        return textureSampleCompare(shadow_map_2, shadow_sampler, uv, reference);
+        return textureSampleCompareLevel(shadow_map_2, shadow_sampler, uv, reference);
     }
-    return textureSampleCompare(shadow_map_3, shadow_sampler, uv, reference);
+    return textureSampleCompareLevel(shadow_map_3, shadow_sampler, uv, reference);
 }
 
 @vertex
@@ -254,9 +259,16 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
         // The attenuation: inverse square, and the radius fades the light out
         // at its edge instead of letting it reach infinity.
+        //
+        // The inverse-square is relative to the light's own reach, not to an
+        // absolute metre scale: with the fixed 0.05·d² term a wide-radius light
+        // (the sun, radius in kilometres) contributed ~0.0004 at 200 m and lit
+        // nothing, while a small lamp kept its character. `d/radius` is the
+        // same curve for every light, and the falloff still ends it at the rim.
         let radius = max(light.radius, 0.0001);
         let falloff = clamp(1.0 - distance_to_light / radius, 0.0, 1.0);
-        let attenuation = falloff * falloff / (1.0 + distance_to_light * distance_to_light * 0.05);
+        let relative = distance_to_light / radius;
+        let attenuation = falloff * falloff / (1.0 + relative * relative * 4.0);
 
         lit = lit + light.color * light.intensity * ndotl * attenuation * shadow;
     }

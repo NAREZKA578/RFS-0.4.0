@@ -55,6 +55,10 @@ pub struct CompartmentState {
 
 /// A pending water move between two compartments (Bug №90). The ship applies
 /// both sides of the transfer so volume is conserved.
+///
+/// Compatibility API: this belongs to the per-compartment helper model below.
+/// The live ship tick runs the shared propagation model
+/// (`crate::flooding::advance`) instead.
 #[derive(Debug, Clone, Copy)]
 pub struct WaterTransfer {
     pub from: EntityId,
@@ -68,11 +72,14 @@ impl CompartmentState {
     // divide) so this file's existing semantics stay byte-for-byte: what was
     // `water_level > max * 0.9` is now `water_level > max * FLOODED_FILL_RATIO`.
     pub fn is_flooded(&self) -> bool {
-        self.water_level > self.max_water_level * rfs_damage::graph::FLOODED_FILL_RATIO
+        // Fill ratio, not `water_level > max * ratio`: with a negative
+        // max_water_level, zero water compared greater than the negative
+        // threshold and read as flooded while `fill_ratio` answered 0.
+        self.fill_ratio() > rfs_damage::graph::FLOODED_FILL_RATIO
     }
 
     pub fn is_critical(&self) -> bool {
-        self.water_level > self.max_water_level * rfs_damage::graph::CRITICAL_FILL_RATIO
+        self.fill_ratio() > rfs_damage::graph::CRITICAL_FILL_RATIO
     }
 
     pub fn fill_ratio(&self) -> f32 {
@@ -137,7 +144,20 @@ impl Compartment {
         &mut self.config
     }
 
+    /// Per-compartment intake / pump / fire decay.
+    ///
+    /// Compatibility API (Tool/harness): the live ship tick no longer calls
+    /// this. Bug №1034 unified the runtime on the shared propagation model
+    /// (`crate::flooding::advance`), and this helper is kept only because the
+    /// external harness pins its standalone behaviour.
     pub fn update(&self, dt: f32, state: &mut CompartmentState) {
+        // Scan finding: dt reached this path unvalidated. NaN slips through
+        // `(water + 10*NaN).min(max)` because `f32::min` returns the second
+        // operand for NaN, so the compartment filled instantly; a negative
+        // step drained water below zero at the pump branch.
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         if state.is_breached && !state.is_sealed {
             let intake_rate = 10.0;
             state.water_level = (state.water_level + intake_rate * dt).min(state.max_water_level);
@@ -156,6 +176,9 @@ impl Compartment {
     /// Bug №90: compute how much water this compartment wants to push into
     /// each open neighbour. The caller applies the transfers to the real map,
     /// so the receiver actually gains what the source loses.
+    ///
+    /// Compatibility API (Tool/harness): see [`Compartment::update`] — the
+    /// live tick uses the propagation model, this stays for the harness.
     pub fn compute_water_spread(
         &self,
         state: &CompartmentState,
@@ -163,25 +186,43 @@ impl Compartment {
         dt: f32,
     ) -> Vec<WaterTransfer> {
         let mut transfers = Vec::new();
-        if self.get_water_volume(state) <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
+            return transfers;
+        }
+        // The budget is the source's own water: every neighbour used to be
+        // capped by the FULL level, so two neighbours could each take a full
+        // share from one source (scan finding).
+        let mut remaining = self.get_water_volume(state);
+        if remaining <= 0.0 {
             return transfers;
         }
         for &connected_id in &state.connected_compartments {
             if let Some(other) = all_compartments.get(&connected_id) {
+                // The hole may be declared on either side of the pair: a
+                // bulkhead is two-way, so looking only at this compartment's
+                // list made flow one-way whenever the neighbour authored it.
                 let bulkhead = state
                     .bulkhead_states
                     .iter()
-                    .find(|b| b.connects_to == connected_id);
+                    .find(|b| b.connects_to == connected_id)
+                    .or_else(|| {
+                        other
+                            .bulkhead_states
+                            .iter()
+                            .find(|b| b.connects_to == self.entity_id)
+                    });
                 if let Some(bh) = bulkhead {
                     if !bh.is_sealed || bh.is_destroyed {
                         let diff = self.get_fill_ratio(state) - other.fill_ratio();
                         if diff > 0.0 {
                             let flow = diff * 50.0 * dt;
-                            // Cap by what the receiver has room for; the
-                            // caller additionally caps by the source water.
+                            // Cap by what the receiver has room for and by
+                            // what is left of the source after the transfers
+                            // already promised to earlier neighbours.
                             let room = (other.max_water_level - other.water_level).max(0.0);
-                            let transfer = flow.min(state.water_level).min(room);
+                            let transfer = flow.min(remaining).min(room);
                             if transfer > 0.0 {
+                                remaining -= transfer;
                                 transfers.push(WaterTransfer {
                                     from: self.entity_id,
                                     to: connected_id,
@@ -198,6 +239,9 @@ impl Compartment {
 
     /// Bug №90: fire spreads to open neighbours instead of the old dead code
     /// that computed `_spread_chance` and threw it away.
+    ///
+    /// Compatibility API (Tool/harness): see [`Compartment::update`] — the
+    /// live tick uses the propagation model, this stays for the harness.
     pub fn fire_spread(
         &self,
         state: &CompartmentState,
@@ -213,17 +257,26 @@ impl Compartment {
             return spreads;
         }
         for &connected_id in &state.connected_compartments {
-            if let Some(_other) = all_compartments.get(&connected_id) {
-                let bulkhead = state
-                    .bulkhead_states
-                    .iter()
-                    .find(|b| b.connects_to == connected_id);
-                if let Some(bh) = bulkhead {
-                    if !bh.is_sealed || bh.is_destroyed {
-                        let amount = rfs_damage::unit_or_zero(intensity * 0.1 * dt);
-                        if amount > 0.0 {
-                            spreads.push((connected_id, amount));
-                        }
+            let Some(other) = all_compartments.get(&connected_id) else {
+                continue;
+            };
+            // Two-way like the water path: the bulkhead may be authored on
+            // the neighbour's side.
+            let bulkhead = state
+                .bulkhead_states
+                .iter()
+                .find(|b| b.connects_to == connected_id)
+                .or_else(|| {
+                    other
+                        .bulkhead_states
+                        .iter()
+                        .find(|b| b.connects_to == self.entity_id)
+                });
+            if let Some(bh) = bulkhead {
+                if !bh.is_sealed || bh.is_destroyed {
+                    let amount = rfs_damage::unit_or_zero(intensity * 0.1 * dt);
+                    if amount > 0.0 {
+                        spreads.push((connected_id, amount));
                     }
                 }
             }
@@ -394,8 +447,9 @@ mod tests {
 
     /// The whole point of the compartment seal: a breached compartment takes
     /// water only while it is open; sealing stops the intake, unsealing lets
-    /// it back. This rides the live tick path (`update` is called by the
-    /// ship every frame).
+    /// it back. This is the compatibility helper's contract (the live tick
+    /// runs `crate::flooding::advance`), pinned because Tool/harness still
+    /// drives it.
     #[test]
     fn a_sealed_breach_stops_taking_water() {
         let (comp, mut cs) = empty_state();
@@ -422,5 +476,91 @@ mod tests {
         assert!(cs.pump_active);
         comp.deactivate_pump(&mut cs);
         assert!(!cs.pump_active);
+    }
+
+    /// Scan finding: `water_level > max_water_level * ratio` read a negative
+    /// max as flooded at zero water, contradicting `fill_ratio` (which is 0).
+    #[test]
+    fn a_negative_max_water_level_is_never_flooded() {
+        let cs = CompartmentState {
+            water_level: 0.0,
+            max_water_level: -10.0,
+            is_sealed: false,
+            is_breached: false,
+            fire_intensity: 0.0,
+            pump_active: false,
+            pump_capacity: 0.0,
+            bulkhead_states: Vec::new(),
+            connected_compartments: Vec::new(),
+        };
+        assert_eq!(cs.fill_ratio(), 0.0);
+        assert!(!cs.is_flooded(), "an empty compartment read as flooded");
+        assert!(!cs.is_critical());
+    }
+
+    /// Scan finding: `update` trusted `dt`. NaN turned into an instant fill
+    /// (`f32::min` returns the second operand for NaN) and a negative step
+    /// drained the compartment below zero.
+    #[test]
+    fn a_non_finite_or_negative_step_changes_nothing() {
+        let (comp, mut cs) = empty_state();
+        comp.breach(&mut cs);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5] {
+            comp.update(bad, &mut cs);
+            assert_eq!(cs.water_level, 0.0, "dt={bad} moved the water");
+        }
+        cs.water_level = 5.0;
+        cs.pump_active = true;
+        comp.update(f32::NAN, &mut cs);
+        assert_eq!(cs.water_level, 5.0, "a NaN step ran the pump");
+    }
+
+    /// Scan finding: each neighbour was capped by the FULL source level, so
+    /// with two neighbours the promised transfers could exceed the source.
+    #[test]
+    fn the_spread_promises_no_more_than_the_source_holds() {
+        let (comp, mut cs) = empty_state();
+        let first = EntityId::new(2);
+        let second = EntityId::new(3);
+        cs.water_level = 60.0;
+        cs.max_water_level = 100.0;
+        cs.connected_compartments = vec![first, second];
+        cs.bulkhead_states = vec![
+            BulkheadState {
+                connects_to: first,
+                is_sealed: false,
+                ..Default::default()
+            },
+            BulkheadState {
+                connects_to: second,
+                is_sealed: false,
+                ..Default::default()
+            },
+        ];
+        let mut all = HashMap::new();
+        for id in [first, second] {
+            all.insert(
+                id,
+                CompartmentState {
+                    water_level: 0.0,
+                    max_water_level: 100.0,
+                    ..cs.clone()
+                },
+            );
+        }
+
+        let transfers = comp.compute_water_spread(&cs, &all, 1.0);
+        let total: f32 = transfers.iter().map(|t| t.amount).sum();
+        assert_eq!(transfers.len(), 2);
+        assert!(
+            total <= cs.water_level + 1e-4,
+            "the spread promised {total} from a source holding {}",
+            cs.water_level
+        );
+        assert!(transfers.iter().all(|t| t.amount > 0.0));
+
+        // A broken step promises nothing at all.
+        assert!(comp.compute_water_spread(&cs, &all, f32::NAN).is_empty());
+        assert!(comp.compute_water_spread(&cs, &all, -1.0).is_empty());
     }
 }

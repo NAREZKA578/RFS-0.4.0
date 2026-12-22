@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
 )
 
@@ -88,6 +89,36 @@ func TestBox(t *testing.T) {
 	}
 	if !strings.Contains(out, "line two") {
 		t.Error("box should contain second line")
+	}
+	// Every row of the box must have the same visible width: the body used
+	// to be one column wider than the top and bottom borders.
+	want := -1
+	for _, line := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		got := len([]rune(line))
+		if want < 0 {
+			want = got
+			continue
+		}
+		if got != want {
+			t.Errorf("box line %q is %d columns wide, want %d", line, got, want)
+		}
+	}
+
+	// A title longer than every line is the case that used to widen the top
+	// border by one: the loop above only proves anything when a body line is
+	// the longest.
+	buf.Reset()
+	Box(&buf, "A VERY LONG TITLE", []string{"x"})
+	want = -1
+	for _, line := range strings.Split(strings.TrimRight(buf.String(), "\n"), "\n") {
+		got := len([]rune(line))
+		if want < 0 {
+			want = got
+			continue
+		}
+		if got != want {
+			t.Errorf("title-wide box line %q is %d columns, want %d", line, got, want)
+		}
 	}
 }
 
@@ -300,3 +331,95 @@ func TestUIWidgetTree(t *testing.T) {
 }
 
 var _ = tview.NewApplication
+
+// TestDashboardEventLoopDoesNotDeadlock runs a real tview Application on a
+// SimulationScreen and drives the handlers that used to call the blocking
+// QueueUpdateDraw from inside the event loop: Enter in the command line, F3
+// (action with no selection) and F5. A deadlock shows up as a timeout.
+func TestDashboardEventLoopDoesNotDeadlock(t *testing.T) {
+	screen := tcell.NewSimulationScreen("UTF-8")
+	if err := screen.Init(); err != nil {
+		t.Fatalf("screen.Init: %v", err)
+	}
+	app := tview.NewApplication().SetScreen(screen)
+
+	ui := NewUI()
+	ui.app = app
+	ui.buildUI()
+	app.SetRoot(ui.pages, true)
+	app.SetFocus(ui.cmdInput)
+	ui.mu.Lock()
+	ui.started = true
+	ui.running = true
+	ui.mu.Unlock()
+
+	commandRan := make(chan string, 1)
+	ui.onCommand = func(line string) (string, error) {
+		commandRan <- line
+		return "", nil
+	}
+	refreshed := make(chan struct{}, 1)
+	ui.onRefresh = func() {
+		select {
+		case refreshed <- struct{}{}:
+		default:
+		}
+	}
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = app.Run()
+	}()
+	t.Cleanup(func() {
+		app.Stop()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	// Barrier: QueueUpdateDraw from this (non-event-loop) goroutine proves
+	// the loop is running and is executed as soon as it is idle.
+	barrier := make(chan struct{})
+	go func() {
+		app.QueueUpdateDraw(func() { close(barrier) })
+	}()
+	select {
+	case <-barrier:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the application event loop did not start")
+	}
+
+	app.QueueUpdateDraw(func() { ui.cmdInput.SetText("help") })
+	screen.InjectKey(tcell.KeyEnter, 0, tcell.ModNone)
+	select {
+	case got := <-commandRan:
+		if got != "help" {
+			t.Errorf("command = %q, want %q", got, "help")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Enter deadlocked the event loop")
+	}
+
+	// F3 with an empty profile list hits the SetError path; F5 afterwards
+	// proves the loop is still processing events.
+	screen.InjectKey(tcell.KeyF3, 0, tcell.ModNone)
+	screen.InjectKey(tcell.KeyF5, 0, tcell.ModNone)
+	select {
+	case <-refreshed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("F3/F5 deadlocked the event loop")
+	}
+}
+
+// The table widths are measured in runes; padding must agree, or a Cyrillic
+// name gets no padding at all (two bytes per character).
+func TestPadRightCountsRunes(t *testing.T) {
+	if got := padRight("Ж", 3); got != "Ж  " {
+		t.Errorf("padRight(Ж, 3) = %q, want %q", got, "Ж  ")
+	}
+	if got := padRight("ЖУК", 2); got != "ЖУК" {
+		t.Errorf("a string already at width must pass through, got %q", got)
+	}
+}

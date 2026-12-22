@@ -1,13 +1,14 @@
 # server_src — выделенный сервер
 
-The dedicated server: the `rfs_server` binary and the crates it is built
-from. Build and run from this directory:
+The dedicated server: the `server` binary (package `rfs_server`) and the
+crates it is built from. Build and run from this directory:
 
-    cargo run
+    cargo run -p rfs_server --bin server
 
 ## Authentication dialect
 
-The shipped `server_config.json` runs the **unsigned** dialect
+The shipped `server_config.json` (at the repository root) runs the
+**unsigned** dialect
 (`allow_unsigned: true`, blank token): every datagram is accepted on
 framing alone. A fresh clone starts and connects with no setup — the
 client needs neither a config nor a token (`RFS_TOKEN` unset).
@@ -18,8 +19,9 @@ bug №700). To run it:
 1. Generate your own 32-byte secret (64 hex characters) — for example
    `openssl rand -hex 32`, or in PowerShell:
    `$b = New-Object byte[] 32; [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object { $_.ToString('x2') })`
-2. Copy `server_config.example.json` to `server_config.local.json`
-   (gitignored) and put the secret into `auth_token`.
+2. Copy the repository's `server_config.json` to `server_config.local.json`
+   (gitignored) and put the secret into `auth_token`. There is no
+   `server_config.example.json`; the shipped file is the template.
 3. Start the server with that file:
    `cargo run -- --config server_config.local.json`
 4. Give every client the same secret through the `RFS_TOKEN`
@@ -29,6 +31,51 @@ Rotating the wire secret: write the new one into
 `server_config.local.json` and restart the server. Never commit the
 secret: the shipped config stays unsigned, and operator secrets live
 only in gitignored files.
+
+### RSW-1 (RFS Secure Wire)
+
+The block above authenticates every datagram (HMAC-SHA256, truncated) and
+binds it to a sequence number; it does not make the payload unreadable.
+**RSW-1** is the project's own answer to that: ChaCha20 (our own
+implementation, checked against the RFC 8439 vectors in
+`crates/net/src/cipher.rs`) followed by the same HMAC, in encrypt-then-MAC
+order, keyed from the connection root the handshake agrees on. The sealing
+and the key derivation live in `crates/net/src/auth.rs`.
+
+It is **enabled for the keyed dialect**: when both sides hold the secret,
+every datagram is encrypted before its MAC is computed and decrypted only
+after the MAC verified. Verified on a live keyed server/client pair: the
+world is accepted and the client runs with zero Vulkan validation errors.
+The unsigned dialect (no secret) is unaffected.
+
+The connect handshake does perform a key exchange (bug №1057): each side
+generates an ephemeral X25519 pair, the shared secret is mixed with both
+handshake nonces into a connection root, and the per-direction handshake and
+session keys are derived from it. The pre-shared secret authenticates that
+transcript; it is still distributed by hand on the server (`auth_token`) and
+to each client through `RFS_TOKEN`, and rotating it means restarting both
+sides with the new value. The server has no identity of its own yet, so a
+match participant impersonating the server stays outside the threat model
+(see the header of `crates/net/src/auth.rs`).
+
+## Wire protocol notes (NET-12)
+
+Two packet types look "unauthenticated" at a glance; both are intentional and
+must not be patched as if they were missing a check:
+
+- **`EventAck`** is a delivery receipt for `Event` ids. It carries no session
+  because it is a report of what the client already received, not a command:
+  the server treats it as a no-op (`net/src/connection.rs`), so there is no
+  state it could mutate under a forged echo. Its comments say so at the
+  definition (`core/src/packet.rs`).
+- **`Fragment`** is pure framing and carries no session of its own. The
+  reassembled message keeps its original type and is put through the same
+  session gate **again** with the nested echo before dispatch
+  (`net/src/server.rs`). The outer fragment is not the authenticated unit; the
+  nested message is.
+
+Neither exemption is a hole, and neither should gain a second auth scheme: the
+check belongs exactly where the bytes it authenticates are.
 
 ## Control channel
 

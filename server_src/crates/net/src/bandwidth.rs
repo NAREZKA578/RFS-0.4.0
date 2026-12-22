@@ -69,7 +69,12 @@ impl BandwidthTracker {
     }
 
     fn prune_history(&self, history: &mut VecDeque<(Instant, usize)>, now: Instant) {
-        let cutoff = now - self.window;
+        // A window longer than the process has been up cannot be subtracted
+        // from `now` (Instant underflow panics), but it also means no sample
+        // has aged out yet: keep everything.
+        let Some(cutoff) = now.checked_sub(self.window) else {
+            return;
+        };
         while let Some((time, _)) = history.front() {
             if *time < cutoff {
                 history.pop_front();
@@ -89,13 +94,15 @@ impl BandwidthTracker {
             return true;
         }
         let now = Instant::now();
-        let cutoff = now - self.window;
+        let cutoff = now.checked_sub(self.window);
         let mut history = self.received_history.lock();
-        while let Some((time, _)) = history.front() {
-            if *time < cutoff {
-                history.pop_front();
-            } else {
-                break;
+        if let Some(cutoff) = cutoff {
+            while let Some((time, _)) = history.front() {
+                if *time < cutoff {
+                    history.pop_front();
+                } else {
+                    break;
+                }
             }
         }
         let current: usize = history.iter().map(|(_, size)| *size).sum();
@@ -113,11 +120,10 @@ impl BandwidthTracker {
         if history.is_empty() {
             return 0.0;
         }
-        let now = Instant::now();
-        let cutoff = now - self.window;
+        let cutoff = Instant::now().checked_sub(self.window);
         let total: usize = history
             .iter()
-            .filter(|(t, _)| *t >= cutoff)
+            .filter(|(t, _)| cutoff.is_none_or(|cutoff| *t >= cutoff))
             .map(|(_, b)| *b)
             .sum();
         total as f64 / self.window.as_secs_f64()
@@ -128,11 +134,10 @@ impl BandwidthTracker {
         if history.is_empty() {
             return 0.0;
         }
-        let now = Instant::now();
-        let cutoff = now - self.window;
+        let cutoff = Instant::now().checked_sub(self.window);
         let total: usize = history
             .iter()
-            .filter(|(t, _)| *t >= cutoff)
+            .filter(|(t, _)| cutoff.is_none_or(|cutoff| *t >= cutoff))
             .map(|(_, b)| *b)
             .sum();
         total as f64 / self.window.as_secs_f64()
@@ -392,6 +397,23 @@ mod limiter_tests {
         tracker.record_sent(100);
         let rate = tracker.sent_bps();
         assert!(rate.is_finite(), "the zero window guard failed: {rate}");
+    }
+
+    /// The other degenerate window: a huge one from configuration is longer
+    /// than the process has been up, so `Instant - window` underflows and
+    /// panics on every record and every rate read. Nothing has aged out in
+    /// that window, which is exactly what the tracker must answer.
+    #[test]
+    fn a_window_longer_than_uptime_does_not_panic() {
+        let tracker = BandwidthTracker::with_window(Duration::from_secs(u64::MAX));
+        tracker.record_sent(10);
+        tracker.record_received(20);
+
+        assert_eq!(tracker.sent_bytes_total(), 10);
+        assert!(tracker.sent_bps().is_finite());
+        assert!(tracker.received_bps().is_finite());
+        assert!(tracker.admit_received(1, 1_000.0));
+        assert_eq!(tracker.stats().sent_bytes_total, 10);
     }
 
     /// The counters' only exit is `stats()`: totals, packet counts and the

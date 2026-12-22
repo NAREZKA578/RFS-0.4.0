@@ -9,13 +9,20 @@
 //! ## Architecture
 //!
 //! The render graph declares the passes below; the live frame is drawn by
-//! the geometry pass with the water and sky draws on top of it, the rest
-//! is scaffolding the live configuration does not execute yet:
-//! - Geometry Pass (live)
-//! - Water Pass (live)
-//! - Sky (live)
-//! - GBuffer / Shadow / Lighting / Transparent / Post-Process / UI —
-//!   declared, not executed in the live configuration
+//! the geometry pass (sky only), the water pass (the sea, with the mirror's
+//! reflection), the forward+ pass (the lit opaque scene), the transparent
+//! pass, the particle pass with its composite, the bloom slice and the UI, in
+//! that order:
+//! - Geometry Pass (live: the sky; `RFS_GEOMETRY_PATH=1` gives it the whole
+//!   picture again)
+//! - Water + Mirror (live: reflection rendered, water composed)
+//! - Forward+ (live: clustered lights and shadow maps over the frame)
+//! - Shadow / Cluster (live producers)
+//! - Particles + particles composite (live in the application's main loop)
+//! - Bloom (live slice) and UI (live)
+//! - Transparent (wired; it has no transparent objects to draw yet)
+//! - The standalone post-process chain — the manager's effects are real,
+//!   but the chain is not in the live frame
 //!
 //! ## Features
 //!
@@ -23,10 +30,13 @@
 //! - Dynamic Water with Waves and Reflections (live)
 //! - PBR Materials
 //! - GPU-Driven Particle System
-//! - Cascaded Shadow Mapping
+//! - Shadow Mapping: one manual orthographic cascade is live; the
+//!   `CascadedShadowMap` / `cascade_matrices` path is a scaffold, not wired
 //! - Screen Space Effects (SSAO, SSR)
 //! - LOD System
-//! - Frustum/Occlusion Culling
+//! - Frustum culling at item-build time; the visible set is fixed for the
+//!   pass's lifetime, so moving the camera does not re-cull it. Occlusion
+//!   culling is a placeholder that never culls
 //! - Instanced Rendering
 //!
 //! ## Settings
@@ -44,6 +54,7 @@ pub mod core;
 pub mod diagnostics;
 pub mod game_loop;
 pub mod graph;
+pub mod graph_setup;
 pub mod lighting;
 pub mod materials;
 pub mod meshes;
@@ -51,6 +62,7 @@ pub mod particles;
 pub mod passes;
 pub mod postprocess;
 pub mod scene;
+pub mod shaders;
 pub mod textures;
 pub mod ui;
 pub mod water;
@@ -70,7 +82,7 @@ pub use postprocess::{
 };
 pub use scene::{Entity, Renderable, Scene, Transform};
 pub use textures::{SamplerDesc, Texture, TextureLibrary};
-pub use ui::{HUDAlignment, Menu, MenuItem, MenuItemType, MenuType, Minimap, HUD};
+pub use ui::{HUDAlignment, Menu, MenuItem, MenuItemType, MenuType, HUD};
 pub use water::{ReflectionQuality, WaterConfig, WaterRenderer, WaveMethod, WaveSystem};
 
 /// Maximum number of ships visible on screen

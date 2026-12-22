@@ -6,6 +6,7 @@ pub mod compile;
 pub mod convert;
 mod device;
 mod instance;
+pub mod present;
 mod record;
 
 pub use device::D3D11Device;

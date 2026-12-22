@@ -272,6 +272,38 @@ fn render_with_light(device: &Arc<rhi::Device>, light_position: Vec3) -> f32 {
     (pixel[0] as f32 + pixel[1] as f32 + pixel[2] as f32) / (3.0 * 255.0)
 }
 
+/// The item list is built once, the scene moves every frame: the models must
+/// be refreshed from the entities or the pass draws a frozen world.
+#[test]
+fn the_forward_items_follow_the_scene() {
+    let device = open_device();
+    let mut items = scene_items(&device);
+    let mut scene = Scene::new("mover");
+    let mut entity = rfs_client::render::Entity::new("mover");
+    entity.add_component(rfs_client::render::Transform::with_position(Vec3::new(
+        1.0, 2.0, 3.0,
+    )));
+    let id = scene.add_entity(entity);
+    items[0].entity_id = Some(id);
+
+    let (_forward, state) =
+        ForwardPass::create(&device, items, rhi::Format::RGBA8_UNORM, FORWARD_SHADER)
+            .expect("forward pass");
+    let before = state.lock().expect("state").items[0].model;
+
+    scene
+        .get_entity_mut(id)
+        .expect("entity")
+        .transform_mut()
+        .expect("transform")
+        .set_position(Vec3::new(9.0, 9.0, 9.0));
+    let updated = ForwardPass::update_models(&state, &scene);
+    assert_eq!(updated, 1, "the item with a live entity was not refreshed");
+    let after = state.lock().expect("state").items[0].model;
+    assert_ne!(before, after, "the model did not move with the entity");
+    assert_eq!(after.w_axis.truncate(), Vec3::new(9.0, 9.0, 9.0));
+}
+
 #[test]
 fn the_forward_pass_lights_the_scene_and_reads_the_shadow_map() {
     let device = open_device();

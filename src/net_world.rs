@@ -39,12 +39,15 @@
 //! pass re-culls, so a slot can claim a transform anywhere in the server
 //! world and be drawn there.
 //!
-//! Pool sizes follow the server's interest radii (a client only ever
-//! receives what is within them): ships within 5 km of the player's hull on
-//! a 3 km spawn line (a handful), players within 100 m (the crew of one
-//! hull), projectiles within 3 km (shells in flight). Overflow is logged
-//! once and the excess entity is honestly not drawn rather than silently
-//! overwriting an occupied slot.
+//! Pool sizes follow the server's replication envelope (a client only ever
+//! receives what is within its interest radii): every hull within 5 km, the
+//! whole crew of its own hull (the same-ship radius covers the interior),
+//! and every shell within 3 km. A pool that is still too small for the
+//! traffic is not silent: the entities it cannot draw are counted per kind,
+//! the stats line names the totals, and stderr repeats the warning at a
+//! bounded rate instead of going quiet after the first line. The excess
+//! entity is honestly not drawn rather than silently overwriting an
+//! occupied slot.
 //!
 //! ## Client space
 //!
@@ -80,8 +83,8 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 
-use rfs_core::packet::EntityType;
-use rfs_net::snapshot::{EntitySnapshot, ProjectileSnapshot};
+use rfs_core::packet::{EntityFlags, EntityType};
+use rfs_net::snapshot::{EntitySnapshot, ProjectileSnapshot, StationSnapshotData};
 use rfs_net::Snapshot;
 
 use crate::render::game_loop::{model_fit, ModelFit};
@@ -93,15 +96,22 @@ use crate::rhi::{Device, RhiResult};
 // ------------------------------------------------------------- constants
 
 /// How many server ships the pool can draw at once. Interest keeps a client
-/// to the ships within 5 km of its hull — two or three neighbours on the 3 km
-/// spawn line plus its own; eight leaves headroom for drifting.
-pub const SERVER_SHIP_POOL: usize = 8;
-/// How many server players the pool can draw at once. Interest is 100 m:
-/// the crew of the hull the client's player stands on.
-pub const SERVER_PLAYER_POOL: usize = 8;
-/// How many server projectiles the pool can draw at once. Interest is 3 km:
-/// shells in flight around the hull.
-pub const SERVER_PROJECTILE_POOL: usize = 16;
+/// to every ship within 5 km of its hull; a 200-bot stress run spreads the
+/// bots over roughly 16 hulls on the 3 km spawn line, and a busy match can
+/// add more, so the pool holds 32 hulls. Every slot is one permanent draw
+/// item, so the size is a budget: what does not fit is counted and reported
+/// (see [`ServerWorldView::drawn_summary`]), never dropped silently.
+pub const SERVER_SHIP_POOL: usize = 32;
+/// How many server players the pool can draw at once. The default frigate
+/// declares `crew_max = 40` and the same-hull interest radius replicates the
+/// whole crew, so the pool holds a full frigate crew plus room for crews of
+/// nearby hulls.
+pub const SERVER_PLAYER_POOL: usize = 64;
+/// How many server projectiles the pool can draw at once. Interest is 3 km
+/// and one delta carries at most 512 projectile changes; a sustained barrage
+/// is hundreds of shells in flight. A full-state resync can carry more
+/// (2048), and that excess is then honestly counted as dropped.
+pub const SERVER_PROJECTILE_POOL: usize = 512;
 
 /// The length a server ship is drawn at, in world metres. The wire carries
 /// no hull dimensions; the frigate class's compartments span roughly 90 m
@@ -121,6 +131,35 @@ pub const SERVER_WAKE_RADIUS: f32 = 12.0;
 /// How strongly a hull tilts with the wave normal — the same blend the local
 /// showcase ship uses, so server hulls bob the way the sea under them does.
 const HULL_TILT_BLEND: f32 = 0.55;
+
+/// A still-full pool repeats its warning at most once per this many applied
+/// snapshots (about ten seconds at the server's 30 Hz tick). The old
+/// once-per-session flag went silent after its first line, which made a
+/// permanently saturated pool invisible.
+const OVERFLOW_REPORT_INTERVAL: u64 = 300;
+
+/// Our hull's numbers as the HUD shows them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OurShipHud {
+    pub health: f32,
+    pub max_health: f32,
+    pub speed: f32,
+    pub max_speed: f32,
+    pub fuel: f32,
+    pub max_fuel: f32,
+    pub heading: f32,
+    pub throttle: f32,
+}
+
+/// One station of our own hull, as the snapshot describes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OwnStation {
+    pub id: u64,
+    pub station_type: rfs_core::packet::StationType,
+    pub occupied: bool,
+    pub operational: bool,
+    pub position: Vec3,
+}
 
 // ------------------------------------------------------------- slots
 
@@ -177,6 +216,29 @@ pub struct ServerWorldView {
     our_connection: Option<u32>,
     /// Our player's hull, once seen in a snapshot.
     our_ship: Option<u64>,
+    /// The station our crew member occupies, as the snapshot reports it.
+    our_station: Option<u64>,
+    /// The station ids of our own hull, as the hull snapshot lists them.
+    our_ship_stations: Vec<u64>,
+    /// World position of each of our hull's stations, refreshed per snapshot.
+    station_positions: HashMap<u64, Vec3>,
+    /// Our crew member's world position, for picking the nearest station.
+    our_player_position: Vec3,
+    /// Every player in view: connection id -> player entity id. The vote
+    /// command names a connection (what the players list speaks); the server
+    /// votes against an entity.
+    player_entities: HashMap<u32, u64>,
+    /// Our own player entity, as the snapshot reports it.
+    our_player_entity: Option<u64>,
+    /// Whether our player is dead as the server would judge it: no hull to
+    /// steer and no health left. Only then is `Respawn` a legal command.
+    our_player_needs_respawn: bool,
+    /// Our hull's live drive/health numbers, for the HUD.
+    our_ship_hud: Option<OurShipHud>,
+    /// The live state of the post we occupy, for the HUD.
+    our_station_state: Option<StationSnapshotData>,
+    /// Every station of our own hull, ordered by id.
+    our_station_rows: Vec<OwnStation>,
     /// Our hull's drawn position (buoyancy included), for the camera and the
     /// water shader's wake focus.
     anchor: Option<Vec3>,
@@ -190,8 +252,15 @@ pub struct ServerWorldView {
     drawn_ships: usize,
     drawn_players: usize,
     drawn_projectiles: usize,
-    /// Each pool kind reports a full pool once, then goes quiet.
-    overflow_reported: [bool; 3],
+    /// Entities the pool could not draw in the last snapshot, per kind
+    /// (ship, player, projectile).
+    overflow_dropped: [usize; 3],
+    /// Cumulative entities the pool could not draw since attach or reset.
+    overflow_total: [u64; 3],
+    /// The snapshot stamp of the last overflow warning, per kind. A still
+    /// full pool repeats its warning every [`OVERFLOW_REPORT_INTERVAL`]
+    /// snapshots instead of falling silent after the first.
+    overflow_warned_at: [Option<u64>; 3],
 }
 
 impl ServerWorldView {
@@ -231,11 +300,14 @@ impl ServerWorldView {
                 scale: 1.0,
             });
 
-        let ship_slots =
-            Self::spawn_pool(scene, "server ship", SERVER_SHIP_POOL, ship_mesh.cloned());
+        // Everything that can fail is built BEFORE the first entity is added
+        // to the scene: a failure halfway used to leave the ship pool behind
+        // with no view to own or park it.
         let player_mesh = Self::marker_mesh(device, "server-player", SERVER_PLAYER_SIZE)?;
         let projectile_mesh =
             Self::marker_mesh(device, "server-projectile", SERVER_PROJECTILE_SIZE)?;
+        let ship_slots =
+            Self::spawn_pool(scene, "server ship", SERVER_SHIP_POOL, ship_mesh.cloned());
         let player_slots = Self::spawn_pool(
             scene,
             "server player",
@@ -260,13 +332,25 @@ impl ServerWorldView {
             our_name: our_name.to_string(),
             our_connection: None,
             our_ship: None,
+            our_station: None,
+            our_ship_stations: Vec::new(),
+            station_positions: HashMap::new(),
+            our_player_position: Vec3::ZERO,
+            player_entities: HashMap::new(),
+            our_player_entity: None,
+            our_player_needs_respawn: false,
+            our_ship_hud: None,
+            our_station_state: None,
+            our_station_rows: Vec::new(),
             anchor: None,
             hull_drive: None,
             applied_snapshots: 0,
             drawn_ships: 0,
             drawn_players: 0,
             drawn_projectiles: 0,
-            overflow_reported: [false; 3],
+            overflow_dropped: [0; 3],
+            overflow_total: [0; 3],
+            overflow_warned_at: [None; 3],
         })
     }
 
@@ -316,6 +400,7 @@ impl ServerWorldView {
     /// one source of truth.
     pub fn apply(&mut self, snapshot: &Snapshot, ocean: &Ocean) {
         self.applied_snapshots += 1;
+        self.overflow_dropped = [0; 3];
 
         // Presence release: a slot whose entity is absent from this snapshot
         // is freed and parked. The merged snapshot the client builds is the
@@ -356,14 +441,34 @@ impl ServerWorldView {
         // are placed, or a snapshot that lists the player after its ship —
         // the wire makes no order promise — would report no anchor, and the
         // camera would wait a snapshot to move.
+        self.player_entities.clear();
         for entity in &snapshot.entities {
             if entity.entity_type == EntityType::Player {
                 self.take_player(entity, ocean);
             }
         }
+        // Our own hull is placed first. The pool is finite and the snapshot
+        // has no order promise, so a crowded view could otherwise spend every
+        // slot on other hulls and leave ours undrawn - the anchor would then
+        // keep pointing at where our previous hull was.
+        let our_ship = self.our_ship;
+        let mut our_hull_placed = false;
+        if let Some(id) = our_ship {
+            if let Some(entity) = snapshot
+                .entities
+                .iter()
+                .find(|e| e.entity_type == EntityType::Ship && e.entity_id.0 == id)
+            {
+                our_hull_placed = self.take_ship(entity, ocean);
+            }
+        }
         for entity in &snapshot.entities {
             match entity.entity_type {
-                EntityType::Ship => self.take_ship(entity, ocean),
+                EntityType::Ship => {
+                    if Some(entity.entity_id.0) != our_ship {
+                        self.take_ship(entity, ocean);
+                    }
+                }
                 EntityType::Player => {}
                 // Stations and compartments are gameplay state inside the
                 // hull: they are replicated for interaction, not for the
@@ -373,20 +478,19 @@ impl ServerWorldView {
             }
         }
         self.take_projectiles(&snapshot.projectiles);
+        self.take_own_stations(snapshot);
+        self.refresh_respawn_state(snapshot);
 
-        // The anchor is strictly this snapshot's answer. If our hull is not
-        // in the view — interest never drops our own hull, but a kick, a
-        // layer stall or a bug must not leave the camera chasing a ghost —
-        // it clears until the hull is seen again.
-        if !self.our_ship.is_some_and(|ship| {
-            snapshot
-                .entities
-                .iter()
-                .any(|entity| entity.entity_type == EntityType::Ship && entity.entity_id.0 == ship)
-        }) {
+        // The anchor is strictly this snapshot's answer: it is kept only when
+        // our hull was actually placed this frame. A hull that is absent, or
+        // present but without a slot, must not leave the camera chasing a
+        // ghost from an earlier snapshot.
+        if !our_hull_placed {
             self.anchor = None;
             self.hull_drive = None;
         }
+
+        self.report_overflow();
     }
 
     /// Release every slot whose id is absent from this snapshot's entities.
@@ -434,20 +538,47 @@ impl ServerWorldView {
             .inspect(|index| slots[*index].content = Some(PoolSlot::parked_transform()))
     }
 
-    /// Report a full pool once: the honest "this entity exists but the pool
-    /// is exhausted" line instead of a silent drop or a slot overwrite.
-    fn report_overflow(&mut self, kind: usize, label: &str) {
-        if !self.overflow_reported[kind] {
-            self.overflow_reported[kind] = true;
-            eprintln!("[net_world] {label} pool full: further entities this session are not drawn");
+    /// Count an entity the pool could not draw. The line is printed later,
+    /// once per snapshot and per kind, so a saturated pool costs one message
+    /// instead of one per entity.
+    fn note_overflow(&mut self, kind: usize) {
+        self.overflow_dropped[kind] += 1;
+        self.overflow_total[kind] += 1;
+    }
+
+    /// Whether a warning stamped at `last` is due again at `now`.
+    fn overflow_warning_due(last: Option<u64>, now: u64) -> bool {
+        last.is_none_or(|at| now.saturating_sub(at) >= OVERFLOW_REPORT_INTERVAL)
+    }
+
+    /// Report every kind that dropped entities in this snapshot, at most once
+    /// per [`OVERFLOW_REPORT_INTERVAL`] snapshots per kind. Unlike the old
+    /// once-per-session flag, a pool that stays full keeps saying so: silent
+    /// degradation was the defect, not the drop itself.
+    fn report_overflow(&mut self) {
+        for (kind, label) in ["ship", "player", "projectile"].iter().enumerate() {
+            let dropped = self.overflow_dropped[kind];
+            if dropped == 0 {
+                continue;
+            }
+            if Self::overflow_warning_due(self.overflow_warned_at[kind], self.applied_snapshots) {
+                self.overflow_warned_at[kind] = Some(self.applied_snapshots);
+                eprintln!(
+                    "[net_world] {label} pool full: {dropped} not drawn this snapshot, \
+                     {} total since connect",
+                    self.overflow_total[kind]
+                );
+            }
         }
     }
 
-    /// Map one ship onto a slot and compute its drawn transform.
-    fn take_ship(&mut self, entity: &EntitySnapshot, ocean: &Ocean) {
+    /// Map one ship onto a slot and compute its drawn transform. Returns
+    /// whether it was placed (a duplicate write of the same entity counts:
+    /// the slot already holds its real transform).
+    fn take_ship(&mut self, entity: &EntitySnapshot, ocean: &Ocean) -> bool {
         if self.ship_slots.is_empty() {
-            self.report_overflow(0, "ship");
-            return;
+            self.note_overflow(0);
+            return false;
         }
         let slot = match self.ships.get(&entity.entity_id.0) {
             Some(&slot) => slot,
@@ -457,8 +588,8 @@ impl ServerWorldView {
                     slot
                 }
                 None => {
-                    self.report_overflow(0, "ship");
-                    return;
+                    self.note_overflow(0);
+                    return false;
                 }
             },
         };
@@ -468,7 +599,7 @@ impl ServerWorldView {
             self.ship_slots[slot].content,
             Some(c) if c != PoolSlot::parked_transform()
         ) {
-            return;
+            return true;
         }
         let (target, rotation, scale) =
             Self::hull_transform(&entity.transform, &self.ship_fit, ocean);
@@ -490,7 +621,25 @@ impl ServerWorldView {
                 .ship_data
                 .as_ref()
                 .map(|data| (data.throttle, data.speed));
+            // The hull names its own stations; the station records later in
+            // the same snapshot carry where they are.
+            if let Some(data) = entity.ship_data.as_ref() {
+                self.our_ship_stations = data.stations.iter().map(|station| station.0).collect();
+                self.our_ship_hud = Some(OurShipHud {
+                    health: entity.health,
+                    max_health: entity.max_health,
+                    speed: data.speed,
+                    max_speed: data.max_speed,
+                    fuel: data.fuel,
+                    max_fuel: data.max_fuel,
+                    heading: data.heading,
+                    throttle: data.throttle,
+                });
+            } else {
+                self.our_ship_hud = None;
+            }
         }
+        true
     }
 
     /// Map one player onto a slot; remember whose hull is ours.
@@ -508,13 +657,36 @@ impl ServerWorldView {
             Some(id) => player_data.player_id == id,
             None => player_data.name.eq_ignore_ascii_case(&self.our_name),
         };
+        // Every player in view is addressable by the connection id the
+        // players list speaks; the vote command needs that mapping.
+        self.player_entities
+            .insert(player_data.player_id, entity.entity_id.0);
         if ours {
-            if let Some(ship) = player_data.current_ship {
-                self.our_ship = Some(ship.0);
+            // Assign unconditionally, including None: a crew member who left
+            // the hull must clear the anchor, exactly as the server clears
+            // ship_id on leave (№174). Writing only Some kept the camera on a
+            // hull we were no longer aboard.
+            let next_ship = player_data.current_ship.map(|ship| ship.0);
+            if self.our_ship != next_ship {
+                // The HUD and the station list describe the hull we just
+                // left; they must not outlive the binding.
+                self.our_ship_hud = None;
+                self.our_ship_stations.clear();
+                self.our_station_state = None;
             }
+            self.our_ship = next_ship;
+            // Same rule for the post: leaving it must clear it here too.
+            self.our_station = player_data.current_station.map(|station| station.0);
+            self.our_player_position = Vec3::from(entity.position_exact.to_vec3());
+            self.our_player_entity = Some(entity.entity_id.0);
+            // The binding is one half of the server's death test; the hull's
+            // own state is the other and is refreshed after the ships are
+            // mapped (`refresh_respawn_state`). The player's personal health
+            // is NOT part of it: the server judges the ship, not the crew.
+            self.our_player_needs_respawn = player_data.current_ship.is_none();
         }
         if self.player_slots.is_empty() {
-            self.report_overflow(1, "player");
+            self.note_overflow(1);
             return;
         }
         let slot = match self.players.get(&entity.entity_id.0) {
@@ -525,7 +697,7 @@ impl ServerWorldView {
                     slot
                 }
                 None => {
-                    self.report_overflow(1, "player");
+                    self.note_overflow(1);
                     return;
                 }
             },
@@ -556,12 +728,48 @@ impl ServerWorldView {
         self.drawn_players += 1;
     }
 
+    /// Whether a hull snapshot is operational, by the server's own test.
+    ///
+    /// `Ship::is_operational` is `health > 0 && !is_sinking`. The snapshot
+    /// carries the hull's health on the entity and the sinking flag in
+    /// `EntityFlags`, so the client can replicate the exact predicate instead
+    /// of guessing from the player's personal health (which the server's
+    /// respawn glue never looks at).
+    fn hull_is_operational(entity: &EntitySnapshot) -> bool {
+        entity.health > 0.0 && !entity.flags.contains(EntityFlags::SINKING)
+    }
+
+    /// Replicate the server's respawn precondition for our player: the hull
+    /// binding is gone (the wreck was removed) or the bound hull is not
+    /// operational. `handle_respawn` refuses the command otherwise.
+    fn refresh_respawn_state(&mut self, snapshot: &Snapshot) {
+        if self.our_player_entity.is_none() {
+            return;
+        }
+        let Some(ship_id) = self.our_ship else {
+            self.our_player_needs_respawn = true;
+            return;
+        };
+        let operational = snapshot
+            .entities
+            .iter()
+            .find(|entity| entity.entity_type == EntityType::Ship && entity.entity_id.0 == ship_id)
+            .is_some_and(Self::hull_is_operational);
+        self.our_player_needs_respawn = !operational;
+    }
+
     /// Map this snapshot's shells onto slots.
+    ///
+    /// A shell that cannot get a slot is skipped and counted; the loop goes
+    /// on. Breaking there lost every later shell too: all still-claimed
+    /// slots were parked at the start of the frame, so the tail of the list
+    /// stayed parked even though it had slots, and the overflow counter
+    /// named one loss for all of them.
     fn take_projectiles(&mut self, shells: &[ProjectileSnapshot]) {
         for shell in shells {
             if self.projectile_slots.is_empty() {
-                self.report_overflow(2, "projectile");
-                break;
+                self.note_overflow(2);
+                continue;
             }
             let slot = match self.projectiles.get(&shell.entity_id.0) {
                 Some(&slot) => slot,
@@ -571,8 +779,8 @@ impl ServerWorldView {
                         slot
                     }
                     None => {
-                        self.report_overflow(2, "projectile");
-                        break;
+                        self.note_overflow(2);
+                        continue;
                     }
                 },
             };
@@ -585,18 +793,65 @@ impl ServerWorldView {
                 continue;
             }
             // A shell flies above the sea: the level shift aligns it with
-            // everything else, the wave does not chase it.
+            // everything else, the wave does not chase it. This is the one
+            // scene boundary: f64 arrives on the wire and turns f32 here.
+            let position = shell.position.to_vec3();
             self.projectile_slots[slot].content = Some(StoredTransform {
-                position: Vec3::new(
-                    shell.position.x,
-                    shell.position.y + OCEAN_LEVEL,
-                    shell.position.z,
-                ),
+                position: Vec3::new(position.x, position.y + OCEAN_LEVEL, position.z),
                 rotation: Quat::IDENTITY,
                 scale: Vec3::ONE,
             });
             self.drawn_projectiles += 1;
         }
+    }
+
+    /// Remember where our hull's own stations are this snapshot.
+    ///
+    /// Stations are replicated for interaction, not for the picture, so
+    /// nothing is drawn for them. The ids and world positions are exactly what
+    /// the "press E to man the nearest post" rule needs: the hull names its
+    /// stations, these records say where they are.
+    fn take_own_stations(&mut self, snapshot: &Snapshot) {
+        self.station_positions.clear();
+        self.our_station_state = None;
+        self.our_station_rows.clear();
+        if self.our_ship_stations.is_empty() {
+            return;
+        }
+        for entity in &snapshot.entities {
+            if entity.entity_type != EntityType::Station {
+                continue;
+            }
+            if self.our_ship_stations.contains(&entity.entity_id.0) {
+                let position = Vec3::from(entity.position_exact.to_vec3());
+                self.station_positions.insert(entity.entity_id.0, position);
+                let data = entity.station_data.clone();
+                if self.our_station == Some(entity.entity_id.0) {
+                    self.our_station_state = data.clone();
+                }
+                let (station_type, occupied, operational) = match data {
+                    Some(data) => (
+                        data.station_type,
+                        data.occupant.is_some(),
+                        data.is_operational,
+                    ),
+                    // A station record without its state still exists; it is
+                    // listed as unusable rather than hidden.
+                    None => (rfs_core::packet::StationType::Gun, false, false),
+                };
+                self.our_station_rows.push(OwnStation {
+                    id: entity.entity_id.0,
+                    station_type,
+                    occupied,
+                    operational,
+                    position,
+                });
+            }
+        }
+        // The list is a menu: a HashMap-order list would move rows under the
+        // player's finger between frames.
+        self.our_station_rows
+            .sort_unstable_by_key(|station| station.id);
     }
 
     /// The drawn transform of a hull at server scale: the server transform,
@@ -677,6 +932,46 @@ impl ServerWorldView {
         self.anchor
     }
 
+    /// The station our crew member occupies, as the snapshot reports it.
+    pub fn our_station(&self) -> Option<u64> {
+        self.our_station
+    }
+
+    /// The station of our own hull nearest to us, for "press E to man it".
+    pub fn nearest_own_station(&self) -> Option<u64> {
+        nearest_station(&self.station_positions, self.our_player_position)
+    }
+
+    /// The live state of our post, when we hold one.
+    pub fn our_station_state(&self) -> Option<StationSnapshotData> {
+        self.our_station_state.clone()
+    }
+
+    /// Our hull's drive/health numbers for the HUD.
+    pub fn our_ship_hud(&self) -> Option<OurShipHud> {
+        self.our_ship_hud
+    }
+
+    /// Our own player entity id, for the commands that name us.
+    pub fn our_player_entity(&self) -> Option<u64> {
+        self.our_player_entity
+    }
+
+    /// Whether the server would accept a `Respawn` for us right now.
+    pub fn our_player_needs_respawn(&self) -> bool {
+        self.our_player_needs_respawn
+    }
+
+    /// The player entity behind a connection id, for the vote command.
+    pub fn player_entity(&self, connection_id: u32) -> Option<u64> {
+        self.player_entities.get(&connection_id).copied()
+    }
+
+    /// Every station of our own hull, ordered by id.
+    pub fn our_stations(&self) -> &[OwnStation] {
+        &self.our_station_rows
+    }
+
     /// Tell the view who we are on the wire: the server-assigned connection
     /// id the client learned from ConnectAccept. Call it once the link is up
     /// (the id is constant for the session; re-sending it is harmless).
@@ -697,12 +992,23 @@ impl ServerWorldView {
         self.applied_snapshots
     }
 
-    /// The stats line: how much of the server world is currently drawn.
+    /// The stats line: how much of the server world is currently drawn, and
+    /// how much the pools could not draw since the connection started. The
+    /// dropped part appears only when it is non-zero, so a healthy line stays
+    /// short while a saturated pool is visible instead of silent.
     pub fn drawn_summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "{} ships, {} players, {} projectiles",
             self.drawn_ships, self.drawn_players, self.drawn_projectiles
-        )
+        );
+        let dropped: u64 = self.overflow_total.iter().sum();
+        if dropped > 0 {
+            summary.push_str(&format!(
+                ", {dropped} dropped ({} ships, {} players, {} projectiles)",
+                self.overflow_total[0], self.overflow_total[1], self.overflow_total[2]
+            ));
+        }
+        summary
     }
 
     /// Drop the whole server world back to parked slots (the connection is
@@ -721,9 +1027,27 @@ impl ServerWorldView {
         }
         self.our_ship = None;
         self.our_connection = None;
+        self.our_station = None;
+        self.our_ship_stations.clear();
+        self.station_positions.clear();
+        self.our_player_position = Vec3::ZERO;
+        self.player_entities.clear();
+        self.our_player_entity = None;
+        self.our_player_needs_respawn = false;
+        self.our_ship_hud = None;
+        self.our_station_state = None;
+        self.our_station_rows.clear();
         self.anchor = None;
         self.hull_drive = None;
-        self.overflow_reported = [false; 3];
+        // The diagnostics are about this connection too: a new session must
+        // not inherit the previous one's snapshot and draw counts.
+        self.applied_snapshots = 0;
+        self.drawn_ships = 0;
+        self.drawn_players = 0;
+        self.drawn_projectiles = 0;
+        self.overflow_dropped = [0; 3];
+        self.overflow_total = [0; 3];
+        self.overflow_warned_at = [None; 3];
     }
 }
 
@@ -736,6 +1060,22 @@ impl StoredTransform {
         transform.set_scale(self.scale);
         transform
     }
+}
+
+/// The nearest station to `from`, ties going to the lower id.
+///
+/// A `HashMap` has no order, so without the id tie-break the chosen post would
+/// depend on the process's hash seed and a player standing exactly between two
+/// posts would be sent to a different one between runs.
+fn nearest_station(positions: &HashMap<u64, Vec3>, from: Vec3) -> Option<u64> {
+    positions
+        .iter()
+        .min_by(|(id_a, a), (id_b, b)| {
+            a.distance_squared(from)
+                .total_cmp(&b.distance_squared(from))
+                .then(id_a.cmp(id_b))
+        })
+        .map(|(id, _)| *id)
 }
 
 #[cfg(test)]
@@ -758,11 +1098,69 @@ mod tests {
         (scene, view)
     }
 
+    /// A backend that refuses every buffer creation, to exercise the attach
+    /// failure path.
+    struct RefusingBuffers;
+
+    impl crate::rhi::backend::common::BackendResource for RefusingBuffers {
+        fn as_raw(&self) -> *const () {
+            std::ptr::null()
+        }
+
+        fn backend_type(&self) -> crate::rhi::GraphicsApi {
+            crate::rhi::GraphicsApi::Vulkan
+        }
+
+        fn create_buffer(
+            &self,
+            _desc: &crate::rhi::BufferDesc,
+        ) -> crate::rhi::RhiResult<crate::rhi::Buffer> {
+            Err(crate::rhi::RhiError::BackendError(
+                "test: no buffers".into(),
+            ))
+        }
+    }
+
+    /// A failed attach must not leave half a pool in the scene: the entities
+    /// would never be parked or released by the view that failed to exist.
+    #[test]
+    fn a_failed_attach_leaves_the_scene_untouched() {
+        let mut scene = TestScene::new("failed attach");
+        let device = crate::rhi::Device::from_parts(
+            crate::rhi::PhysicalDevice {
+                name: "refusing buffers".into(),
+                vendor_id: 0,
+                device_id: 0,
+                device_type: crate::rhi::PhysicalDeviceType::Cpu,
+                features: Default::default(),
+                limits: Default::default(),
+                memory_properties: Default::default(),
+                queue_families: Vec::new(),
+            },
+            vec![crate::rhi::Queue {
+                family_index: 0,
+                index: 0,
+                flags: crate::rhi::QueueFlags::GRAPHICS,
+            }],
+            Box::new(RefusingBuffers),
+        );
+        let hull = Arc::new(Mesh::cube("hull", 1.0));
+        let before = scene.entities().len();
+        let result = ServerWorldView::attach_with(&mut scene, Some(&device), Some(&hull), "Player");
+        assert!(result.is_err(), "the refused buffers must fail the attach");
+        assert_eq!(
+            scene.entities().len(),
+            before,
+            "a failed attach left pool entities behind"
+        );
+    }
+
     fn ship_entity(id: u64, position: Vec3f) -> EntitySnapshot {
         EntitySnapshot {
             entity_id: EntityId(id),
             entity_type: EntityType::Ship,
             transform: ServerTransform::new(position, Quatf::IDENTITY, Vec3f::ONE),
+            position_exact: rfs_core::world_position::WorldPosition::from_vec3(position),
             velocity: Vec3f::ZERO,
             angular_velocity: Vec3f::ZERO,
             health: 1.0,
@@ -794,6 +1192,9 @@ mod tests {
                 Quatf::IDENTITY,
                 Vec3f::ONE,
             ),
+            position_exact: rfs_core::world_position::WorldPosition::from_vec3(Vec3f::new(
+                3002.0, 4.0, -8.0,
+            )),
             velocity: Vec3f::ZERO,
             angular_velocity: Vec3f::ZERO,
             health: 100.0,
@@ -818,7 +1219,7 @@ mod tests {
         ProjectileSnapshot {
             entity_id: EntityId(id),
             projectile_type: ProjectileType::ExplosiveShell,
-            position,
+            position: rfs_core::world_position::WorldPosition::from_vec3(position),
             velocity: Vec3f::ZERO,
             spawn_tick: 0,
             lifetime: 10.0,
@@ -1050,5 +1451,378 @@ mod tests {
             view.drawn_summary()
         );
         assert!(view.drawn_summary().contains("1 projectiles"));
+    }
+
+    /// The owner's target is up to 30 people on one hull; the pool must draw
+    /// all of them, not silently stop at the old eight.
+    /// Leaving the hull clears the anchor. The server clears `ship_id` when a
+    /// player leaves a ship (№174); the client used to keep following the old
+    /// hull because only `Some` was ever written.
+    #[test]
+    fn leaving_the_hull_clears_the_anchor() {
+        let (mut scene, mut view) = scene_with_pool("Player");
+        view.set_connection_id(7);
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let aboard = snapshot_at(
+            vec![
+                ship_entity(10, Vec3f::new(3000.0, 0.0, 0.0)),
+                player_entity_with(7, 1_000_001, "player", Some(10)),
+            ],
+            Vec::new(),
+        );
+        view.apply(&aboard, &ocean);
+        view.sync(&mut scene);
+        assert!(view.anchor().is_some(), "the fixture must start aboard");
+
+        let adrift = snapshot_at(
+            vec![
+                ship_entity(10, Vec3f::new(3000.0, 0.0, 0.0)),
+                player_entity_with(7, 1_000_001, "player", None),
+            ],
+            Vec::new(),
+        );
+        view.apply(&adrift, &ocean);
+        view.sync(&mut scene);
+        assert!(
+            view.anchor().is_none(),
+            "the anchor stayed on a hull the player left"
+        );
+    }
+
+    /// The owner's target is up to 30 people on one hull; the pool must draw
+    /// all of them, not silently stop at the old eight.
+    #[test]
+    fn the_player_pool_draws_a_full_thirty_person_crew() {
+        let (mut scene, mut view) = scene_with_pool("Player");
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let crew: Vec<EntitySnapshot> = (1..=30u32)
+            .map(|id| player_entity_with(id, 1_000_000 + u64::from(id), "player", None))
+            .collect();
+        view.apply(&snapshot_at(crew, Vec::new()), &ocean);
+        view.sync(&mut scene);
+
+        assert!(
+            view.drawn_summary().contains("30 players"),
+            "the pool must hold a 30-person crew, got {}",
+            view.drawn_summary()
+        );
+    }
+
+    /// The hull pool must cover a whole flotilla, not the old eight: a
+    /// 200-bot run spreads over roughly 16 hulls and a busy match can add
+    /// more. The count is literal on purpose — shrinking the pool below the
+    /// audited envelope must fail this test.
+    #[test]
+    fn the_ship_pool_draws_a_full_flotilla() {
+        let (mut scene, mut view) = scene_with_pool("Player");
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let flotilla: Vec<EntitySnapshot> = (0..32u64)
+            .map(|index| {
+                ship_entity(
+                    100 + index,
+                    Vec3f::new(3000.0 + index as f32 * 10.0, 0.0, 0.0),
+                )
+            })
+            .collect();
+        view.apply(&snapshot_at(flotilla, Vec::new()), &ocean);
+        view.sync(&mut scene);
+
+        assert!(
+            view.drawn_summary().contains("32 ships"),
+            "the pool must hold a full flotilla, got {}",
+            view.drawn_summary()
+        );
+    }
+
+    /// A sustained barrage fills every projectile slot, and leaving the world
+    /// releases them: the pool is sized for the envelope, and a released slot
+    /// parks again instead of drawing a stale shell.
+    #[test]
+    fn the_projectile_pool_draws_a_full_barrage_and_releases() {
+        let (mut scene, mut view) = scene_with_pool("Player");
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let barrage: Vec<ProjectileSnapshot> = (0..SERVER_PROJECTILE_POOL as u64)
+            .map(|index| shell_entity(500 + index, Vec3f::new(3100.0, 5.0, index as f32)))
+            .collect();
+        view.apply(&snapshot_at(Vec::new(), barrage.clone()), &ocean);
+        view.sync(&mut scene);
+
+        assert!(
+            view.drawn_summary()
+                .contains(&format!("{SERVER_PROJECTILE_POOL} projectiles")),
+            "the pool must hold a sustained barrage, got {}",
+            view.drawn_summary()
+        );
+
+        // Half the barrage leaves: those slots park again.
+        view.apply(
+            &snapshot_at(Vec::new(), barrage[..SERVER_PROJECTILE_POOL / 2].to_vec()),
+            &ocean,
+        );
+        view.sync(&mut scene);
+        assert!(
+            view.drawn_summary()
+                .contains(&format!("{} projectiles", SERVER_PROJECTILE_POOL / 2)),
+            "the remaining shells must stay drawn, got {}",
+            view.drawn_summary()
+        );
+        let (_, _, parked) = pool_transform(
+            &scene,
+            &format!("server projectile {}", SERVER_PROJECTILE_POOL - 1),
+        );
+        assert_eq!(
+            parked,
+            Vec3::ZERO,
+            "a released projectile slot must park at zero scale"
+        );
+    }
+
+    /// Our own hull is guaranteed a slot even when the snapshot is crowded
+    /// and lists it last: otherwise the finite pool spends every slot on
+    /// other hulls and the anchor keeps the previous hull's position.
+    #[test]
+    fn a_crowded_snapshot_still_places_our_hull_first() {
+        let (mut scene, mut view) = scene_with_pool("Player");
+        view.set_connection_id(7);
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let first = snapshot_at(
+            vec![
+                ship_entity(10, Vec3f::new(3000.0, 0.0, 0.0)),
+                player_entity_with(7, 1_000_001, "player", Some(10)),
+            ],
+            Vec::new(),
+        );
+        view.apply(&first, &ocean);
+        view.sync(&mut scene);
+        assert!(
+            (view.anchor().expect("our hull is seen").x - 3000.0).abs() < 1e-4,
+            "the fixture must start with the anchor on our first hull"
+        );
+
+        // A crowded view: a full pool of other hulls first, ours last.
+        let mut entities: Vec<EntitySnapshot> = (0..SERVER_SHIP_POOL as u64)
+            .map(|index| ship_entity(100 + index, Vec3f::new(6000.0 + index as f32, 0.0, 0.0)))
+            .collect();
+        entities.push(ship_entity(10, Vec3f::new(9000.0, 0.0, 0.0)));
+        entities.push(player_entity_with(7, 1_000_001, "player", Some(10)));
+        view.apply(&snapshot_at(entities, Vec::new()), &ocean);
+        view.sync(&mut scene);
+
+        let anchor = view.anchor().expect("our hull is in the view");
+        assert!(
+            (anchor.x - 9000.0).abs() < 1e-4,
+            "the anchor stayed on the previous hull instead of following ours: {anchor:?}"
+        );
+    }
+
+    /// A shell that cannot get a slot is skipped alone: the shells later in
+    /// the list keep their slots and are still drawn, and every loss is
+    /// counted.
+    #[test]
+    fn a_saturated_projectile_pool_skips_only_the_new_shells() {
+        let (mut scene, mut view) = scene_with_pool("Player");
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let existing: Vec<ProjectileSnapshot> = (0..SERVER_PROJECTILE_POOL as u64)
+            .map(|index| shell_entity(500 + index, Vec3f::new(3100.0, 5.0, index as f32)))
+            .collect();
+        view.apply(&snapshot_at(Vec::new(), existing.clone()), &ocean);
+
+        // The pool is full; five new shells come FIRST, the known ones after.
+        let mut shells: Vec<ProjectileSnapshot> = (0..5u64)
+            .map(|index| shell_entity(9000 + index, Vec3f::new(4000.0, 5.0, 0.0)))
+            .collect();
+        shells.extend(existing);
+        view.apply(&snapshot_at(Vec::new(), shells), &ocean);
+        view.sync(&mut scene);
+
+        assert!(
+            view.drawn_summary()
+                .contains(&format!("{SERVER_PROJECTILE_POOL} projectiles")),
+            "the known shells after the new ones must stay drawn, got {}",
+            view.drawn_summary()
+        );
+        assert!(
+            view.drawn_summary().contains("5 dropped"),
+            "every shell that got no slot must be counted, got {}",
+            view.drawn_summary()
+        );
+    }
+
+    /// Reset is a new connection: the diagnostics must not carry the old
+    /// session's counters into the new one.
+    #[test]
+    fn reset_clears_the_diagnostics_along_with_the_world() {
+        let (_scene, mut view) = scene_with_pool("Player");
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+        view.apply(
+            &snapshot_at(
+                vec![ship_entity(10, Vec3f::new(3000.0, 0.0, 0.0))],
+                Vec::new(),
+            ),
+            &ocean,
+        );
+        assert_eq!(view.applied_snapshots(), 1);
+        assert!(view.drawn_summary().contains("1 ships"));
+
+        view.reset();
+        assert_eq!(view.applied_snapshots(), 0);
+        assert!(
+            view.drawn_summary()
+                .starts_with("0 ships, 0 players, 0 projectiles"),
+            "the reset left the old draw counts: {}",
+            view.drawn_summary()
+        );
+    }
+
+    /// A pool that is still too small is not silent: every undrawn entity is
+    /// counted, the summary names the total, and the stderr warning is
+    /// rate-limited per kind instead of once per session.
+    #[test]
+    fn a_saturated_pool_counts_every_drop_and_keeps_warning() {
+        let (_scene, mut view) = scene_with_pool("Player");
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let crew: Vec<EntitySnapshot> = (0..=SERVER_PLAYER_POOL as u32)
+            .map(|id| player_entity_with(id, 1_000_000 + u64::from(id), "player", None))
+            .collect();
+        view.apply(&snapshot_at(crew.clone(), Vec::new()), &ocean);
+        assert!(view
+            .drawn_summary()
+            .contains(&format!("{SERVER_PLAYER_POOL} players")));
+        assert!(
+            view.drawn_summary().contains("1 dropped"),
+            "the one entity over the pool is named: {}",
+            view.drawn_summary()
+        );
+        assert_eq!(view.overflow_warned_at[1], Some(1));
+
+        // The same pressure next snapshot: the total grows, the warning waits
+        // for the interval instead of repeating per snapshot.
+        view.apply(&snapshot_at(crew, Vec::new()), &ocean);
+        assert!(view.drawn_summary().contains("2 dropped"));
+        assert_eq!(view.overflow_warned_at[1], Some(1));
+
+        // After the interval the warning is due again; before it, not.
+        assert!(!ServerWorldView::overflow_warning_due(
+            view.overflow_warned_at[1],
+            OVERFLOW_REPORT_INTERVAL
+        ));
+        assert!(ServerWorldView::overflow_warning_due(
+            view.overflow_warned_at[1],
+            1 + OVERFLOW_REPORT_INTERVAL
+        ));
+
+        // Reset is a new connection: the counters start over.
+        view.reset();
+        assert_eq!(view.overflow_total, [0; 3]);
+        assert!(!view.drawn_summary().contains("dropped"));
+    }
+
+    #[test]
+    fn our_player_identity_and_respawn_state_follow_the_snapshot() {
+        let (_scene, mut view) = scene_with_pool("Player");
+        view.set_connection_id(7);
+        let mut ocean = Ocean::new(40.0, 4, OCEAN_LEVEL);
+        ocean.waves_mut().set_height_scale(0.0);
+
+        let aboard = snapshot_at(
+            vec![
+                ship_entity(10, Vec3f::ZERO),
+                player_entity_with(7, 1_000_001, "player", Some(10)),
+            ],
+            Vec::new(),
+        );
+        view.apply(&aboard, &ocean);
+        assert_eq!(view.player_entity(7), Some(1_000_001));
+        assert_eq!(view.our_player_entity(), Some(1_000_001));
+        assert!(!view.our_player_needs_respawn());
+
+        // The hull's own state is the second half of the server's test:
+        // `is_operational` is health > 0 AND not sinking.
+        let mut wrecked = ship_entity(10, Vec3f::ZERO);
+        wrecked.health = 0.0;
+        view.apply(
+            &snapshot_at(
+                vec![
+                    wrecked,
+                    player_entity_with(7, 1_000_001, "player", Some(10)),
+                ],
+                Vec::new(),
+            ),
+            &ocean,
+        );
+        assert!(view.our_player_needs_respawn(), "a dead hull needs respawn");
+
+        let mut sinking = ship_entity(10, Vec3f::ZERO);
+        sinking.flags = EntityFlags::SINKING;
+        view.apply(
+            &snapshot_at(
+                vec![
+                    sinking,
+                    player_entity_with(7, 1_000_001, "player", Some(10)),
+                ],
+                Vec::new(),
+            ),
+            &ocean,
+        );
+        assert!(
+            view.our_player_needs_respawn(),
+            "a sinking hull needs respawn even at full health"
+        );
+
+        // The crew member's personal health is not the server's test: a
+        // healthy hull stays operational with a wounded player.
+        let mut wounded = player_entity_with(7, 1_000_001, "player", Some(10));
+        wounded.player_data.as_mut().expect("player data").health = 0.0;
+        view.apply(
+            &snapshot_at(vec![ship_entity(10, Vec3f::ZERO), wounded], Vec::new()),
+            &ocean,
+        );
+        assert!(
+            !view.our_player_needs_respawn(),
+            "the server judges the hull, not the player's health"
+        );
+
+        // The binding is gone: the server's own death test, so the client can
+        // offer Respawn.
+        let adrift = snapshot_at(
+            vec![player_entity_with(7, 1_000_001, "player", None)],
+            Vec::new(),
+        );
+        view.apply(&adrift, &ocean);
+        assert!(view.our_player_needs_respawn());
+        assert_eq!(view.player_entity(7), Some(1_000_001), "identity survives");
+        assert_eq!(view.player_entity(8), None);
+    }
+
+    #[test]
+    fn the_nearest_station_is_picked_deterministically() {
+        let mut positions = HashMap::new();
+        positions.insert(200u64, Vec3::new(5.0, 0.0, 0.0));
+        positions.insert(201u64, Vec3::new(-1.0, 0.0, 0.0));
+        positions.insert(202u64, Vec3::new(3.0, 0.0, 0.0));
+        assert_eq!(nearest_station(&positions, Vec3::ZERO), Some(201));
+
+        // A tie is broken by the id, not by the hash order of the map.
+        positions.insert(199u64, Vec3::new(1.0, 0.0, 0.0));
+        positions.insert(203u64, Vec3::new(-1.0, 0.0, 0.0));
+        assert_eq!(nearest_station(&positions, Vec3::ZERO), Some(199));
+
+        // Nothing in range: no post, no guess.
+        assert_eq!(nearest_station(&HashMap::new(), Vec3::ZERO), None);
     }
 }

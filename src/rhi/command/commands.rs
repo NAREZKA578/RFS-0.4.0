@@ -346,6 +346,45 @@ impl Command {
                         "render_area offset+extent must be > 0 (got right={right}, bottom={bottom})"
                     )));
                 }
+                // Clear values are positional (clear_values[i] describes
+                // attachment i), and the backends trust that: Vulkan hands the
+                // list to vkCmdBeginRenderPass as-is, and a missing entry for a
+                // Clear attachment reads past the array. Check the pairing
+                // here, once, for every backend.
+                let attachments = &info.render_pass.desc().attachments;
+                if info.clear_values.len() > attachments.len() {
+                    return Err(RhiError::ValidationError(format!(
+                        "the pass has {} attachments but {} clear values were given",
+                        attachments.len(),
+                        info.clear_values.len()
+                    )));
+                }
+                for (index, attachment) in attachments.iter().enumerate() {
+                    let clears = attachment.load_op == crate::command::pass::render::LoadOp::Clear
+                        || attachment.stencil_load_op
+                            == crate::command::pass::render::LoadOp::Clear;
+                    if !clears {
+                        continue;
+                    }
+                    let Some(value) = info.clear_values.get(index) else {
+                        return Err(RhiError::ValidationError(format!(
+                            "attachment {index} loads with Clear, but there is no clear \
+                             value at that position"
+                        )));
+                    };
+                    let is_depth = attachment.format.is_depth() || attachment.format.is_stencil();
+                    let matches = match value {
+                        ClearValue::Color { .. } => !is_depth,
+                        ClearValue::DepthStencil { .. } => is_depth,
+                    };
+                    if !matches {
+                        return Err(RhiError::ValidationError(format!(
+                            "attachment {index} ({:?}) loads with Clear, but clear value \
+                             {index} is of the wrong kind",
+                            attachment.format
+                        )));
+                    }
+                }
             }
             Command::ClearColor { rects, .. } => {
                 for (i, r) in rects.iter().enumerate() {

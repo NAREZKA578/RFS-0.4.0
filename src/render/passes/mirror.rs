@@ -118,6 +118,12 @@ pub struct MirrorPassState {
     pub lights_buffer: crate::rhi::Buffer,
     /// The configuration the pass was built with.
     pub config: MirrorConfig,
+    /// The reflection images no longer match `config` (a resize was reported).
+    /// `resize` has no device, so the rebuild happens in the next `execute`,
+    /// which has one.
+    pub targets_dirty: bool,
+    /// Where the current reflection view is published for the water pass.
+    reflection_slot: Option<std::sync::Arc<std::sync::Mutex<Option<crate::rhi::TextureView>>>>,
 }
 
 /// The mirror pass.
@@ -174,8 +180,8 @@ impl MirrorPass {
         items: Vec<GeometryItem>,
         config: MirrorConfig,
         color_format: crate::rhi::Format,
-        cluster_spirv: &[u8],
-        forward_spirv: &[u8],
+        cluster_spirv: impl Into<crate::rhi::ShaderStages>,
+        forward_spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, std::sync::Arc<std::sync::Mutex<MirrorPassState>>)>
     {
         use crate::rhi::error::RhiError;
@@ -312,6 +318,8 @@ impl MirrorPass {
             cluster: cluster_state,
             lights_buffer,
             config,
+            targets_dirty: false,
+            reflection_slot: None,
         };
         let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
 
@@ -337,6 +345,20 @@ impl MirrorPass {
             },
             shared,
         ))
+    }
+
+    /// Refresh the reflected scene's item models from the scene.
+    ///
+    /// The mirror's forward pass owns its own item list; without this it draws
+    /// every entity at its spawn transform while the mirrored camera moves.
+    pub fn update_models(
+        state: &std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
+        scene: &crate::render::scene::Scene,
+    ) -> usize {
+        match state.lock() {
+            Ok(state) => ForwardPass::update_models(&state.forward, scene),
+            Err(_) => 0,
+        }
     }
 
     /// The shadow maps the mirror camera reads.
@@ -461,6 +483,143 @@ impl MirrorPass {
         ClusterPass::update_lights(&state.cluster, device, lights)
     }
 
+    /// Rebuild the reflection target for `config` after a resize.
+    ///
+    /// Releases the old colour image, depth image, their views and the
+    /// framebuffer through the device: dropping them only parks them in the
+    /// backend's teardown list (bug class №289). Called from `execute`, which
+    /// is the first place that has the device after `resize` reported the new
+    /// size.
+    fn rebuild_targets(
+        state: &mut MirrorPassState,
+        device: &crate::rhi::Device,
+    ) -> Result<(), String> {
+        let width = state.config.width.max(1);
+        let height = state.config.height.max(1);
+        let color_format = state
+            .reflection_texture
+            .as_ref()
+            .map(|texture| texture.format())
+            .unwrap_or(crate::rhi::Format::RGBA8_UNORM);
+        let render_pass = state
+            .forward
+            .lock()
+            .map(|forward| forward.render_pass.clone())
+            .unwrap_or_default();
+
+        let mut batch: Vec<crate::rhi::core::device::Releasable<'_>> = Vec::new();
+        if let Some(old) = state.framebuffer.as_ref() {
+            batch.push(crate::rhi::core::device::Releasable::Framebuffer(old));
+        }
+        if let Some(old) = state.reflection_view.as_ref() {
+            batch.push(crate::rhi::core::device::Releasable::TextureView(old));
+        }
+        if let Some(old) = state.depth_view.as_ref() {
+            batch.push(crate::rhi::core::device::Releasable::TextureView(old));
+        }
+        if let Some(old) = state.reflection_texture.as_ref() {
+            batch.push(crate::rhi::core::device::Releasable::Texture(old));
+        }
+        if let Some(old) = state.depth_texture.as_ref() {
+            batch.push(crate::rhi::core::device::Releasable::Texture(old));
+        }
+        device.release_many(&batch);
+        state.framebuffer = None;
+        state.reflection_view = None;
+        state.depth_view = None;
+        state.reflection_texture = None;
+        state.depth_texture = None;
+
+        let reflection_texture = device
+            .create_texture(
+                width,
+                height,
+                1,
+                color_format,
+                crate::rhi::TextureUsage::COLOR_ATTACHMENT
+                    | crate::rhi::TextureUsage::SAMPLED
+                    | crate::rhi::TextureUsage::TRANSFER_SRC,
+                1,
+            )
+            .map_err(|e| format!("the reflection's image: {e}"))?;
+        let reflection_view = device
+            .create_texture_view(
+                &reflection_texture,
+                &crate::rhi::TextureViewDesc {
+                    texture: reflection_texture.clone(),
+                    format: None,
+                    view_type: crate::rhi::TextureViewType::D2,
+                    aspects: crate::rhi::TextureAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    mip_level_count: 1,
+                    base_array_layer: 0,
+                    array_layer_count: 1,
+                },
+            )
+            .map_err(|e| format!("the reflection's view: {e}"))?;
+        let depth_texture = device
+            .create_texture(
+                width,
+                height,
+                1,
+                crate::rhi::Format::D32_SFLOAT,
+                crate::rhi::TextureUsage::DEPTH_STENCIL_ATTACHMENT,
+                1,
+            )
+            .map_err(|e| format!("the reflection's depth image: {e}"))?;
+        let depth_view = device
+            .create_texture_view(
+                &depth_texture,
+                &crate::rhi::TextureViewDesc {
+                    texture: depth_texture.clone(),
+                    format: None,
+                    view_type: crate::rhi::TextureViewType::D2,
+                    aspects: crate::rhi::TextureAspectFlags::DEPTH,
+                    base_mip_level: 0,
+                    mip_level_count: 1,
+                    base_array_layer: 0,
+                    array_layer_count: 1,
+                },
+            )
+            .map_err(|e| format!("the reflection's depth view: {e}"))?;
+        let framebuffer = device
+            .create_gpu_framebuffer(&FramebufferDesc {
+                render_pass,
+                attachments: vec![
+                    FramebufferAttachment {
+                        texture_view: reflection_view.clone(),
+                        layer: 0,
+                        mip_level: 0,
+                    },
+                    FramebufferAttachment {
+                        texture_view: depth_view.clone(),
+                        layer: 0,
+                        mip_level: 0,
+                    },
+                ],
+                width,
+                height,
+                layers: 1,
+            })
+            .map_err(|e| format!("the mirror framebuffer: {e}"))?;
+
+        ForwardPass::set_framebuffer(&state.forward, Some(framebuffer.clone()));
+        // Publish before the view moves into the state: the water pass later
+        // in this frame reads the slot and re-points its descriptor.
+        if let Some(slot) = state.reflection_slot.as_ref() {
+            if let Ok(mut current) = slot.lock() {
+                *current = Some(reflection_view.clone());
+            }
+        }
+        state.reflection_texture = Some(reflection_texture);
+        state.reflection_view = Some(reflection_view);
+        state.depth_texture = Some(depth_texture);
+        state.depth_view = Some(depth_view);
+        state.framebuffer = Some(framebuffer);
+        state.targets_dirty = false;
+        Ok(())
+    }
+
     /// The reflection: the scene as the mirror camera saw it.
     pub fn reflection_view(
         state: &std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
@@ -469,6 +628,27 @@ impl MirrorPass {
             .lock()
             .ok()
             .and_then(|state| state.reflection_view.clone())
+    }
+
+    /// Publish the current reflection view into a shared slot and keep
+    /// publishing it whenever a resize rebuilds the target.
+    ///
+    /// The water pass reads the slot in its own `execute`, which the graph runs
+    /// after this one: the frame that rebuilt the reflection therefore draws
+    /// with the new view, not the destroyed old one.
+    pub fn share_reflection(
+        state: &std::sync::Arc<std::sync::Mutex<MirrorPassState>>,
+        slot: std::sync::Arc<std::sync::Mutex<Option<crate::rhi::TextureView>>>,
+    ) {
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        if let Some(view) = state.reflection_view.clone() {
+            if let Ok(mut current) = slot.lock() {
+                *current = Some(view);
+            }
+        }
+        state.reflection_slot = Some(slot);
     }
 }
 
@@ -510,6 +690,24 @@ impl crate::render::graph::node::RenderPass for MirrorPass {
 
         if !self.base.is_enabled() {
             return PassOutcome::skipped("disabled");
+        }
+        // A resize only updates `config` (its method has no device); the
+        // images are rebuilt here, where the device is.
+        if let Some(state_handle) = self.state.as_ref() {
+            let dirty = state_handle
+                .lock()
+                .map(|state| state.targets_dirty)
+                .unwrap_or(false);
+            if dirty {
+                let rebuilt = match state_handle.lock() {
+                    Ok(mut state) => Self::rebuild_targets(&mut state, context.device()),
+                    Err(_) => Err("the mirror state lock is poisoned".to_string()),
+                };
+                if let Err(e) = rebuilt {
+                    crate::error!("mirror", "the reflection target could not be rebuilt: {e}");
+                    return PassOutcome::skipped("the reflection target could not be rebuilt");
+                }
+            }
         }
         let Some(cluster_pass) = self.cluster_pass.as_mut() else {
             return PassOutcome::skipped("the pass has no clustering pass");
@@ -579,12 +777,9 @@ impl crate::render::graph::node::RenderPass for MirrorPass {
         // The reflection is about to be sampled by the water pass later in the
         // frame. The render pass leaves the image in `ColorAttachmentOptimal`
         // — the layout of the attachment it was drawn as — and a sampler
-        // cannot read that. The backend's layout map cannot see a render pass
-        // boundary (the known limit stated in the Vulkan backend), so this
-        // barrier does not ask the tracker: it names the layout the render
-        // pass itself declares as its `final_layout` — a fact from the pass's
-        // own description — and moves the image to where its consumer samples
-        // it.
+        // cannot read that. The tracker learns the pass's `final_layout`
+        // after submit, so `auto_layout` lets it supply the old layout; the
+        // named one stays as the fallback for when it has no single answer.
         if outcome.recorded {
             if let Some(state) = self.state.as_ref() {
                 if let Ok(state) = state.lock() {
@@ -601,6 +796,7 @@ impl crate::render::graph::node::RenderPass for MirrorPass {
                                     dst_access: AccessFlags::SHADER_READ,
                                     old_layout: TextureLayout::ColorAttachmentOptimal,
                                     new_layout: TextureLayout::ShaderReadOnlyOptimal,
+                                    auto_layout: true,
                                     ..Default::default()
                                 }],
                             },
@@ -616,6 +812,23 @@ impl crate::render::graph::node::RenderPass for MirrorPass {
         }
 
         outcome
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        if let Some(state) = self.state.as_ref() {
+            if let Ok(mut state) = state.lock() {
+                if state.config.width != width || state.config.height != height {
+                    state.config.width = width;
+                    state.config.height = height;
+                    // No device here: the old objects are released by the
+                    // rebuild in execute.
+                    state.targets_dirty = true;
+                }
+            }
+        }
     }
 
     fn is_enabled(&self) -> bool {

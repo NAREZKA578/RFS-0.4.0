@@ -144,28 +144,10 @@ pub type SharedState = Arc<Mutex<ForwardPassState>>;
 /// the description of the light — what the caller writes into that buffer and
 /// what the shadow's matrix is computed from.
 ///
-/// Bug #129: this is a pass-local light representation. The canonical scene/light
-/// model is [`crate::render::lighting::Light`]; conversion helpers exist on
-/// `Light` as a migration aid, but the forward pass does not currently consume
-/// this type in its render path.
-#[derive(Debug, Clone, Copy)]
-pub struct ForwardLight {
-    pub position: Vec3,
-    pub color: Vec3,
-    pub intensity: f32,
-    pub radius: f32,
-}
-
-impl Default for ForwardLight {
-    fn default() -> Self {
-        Self {
-            position: Vec3::new(0.0, 5.0, 5.0),
-            color: Vec3::ONE,
-            intensity: 1.0,
-            radius: 50.0,
-        }
-    }
-}
+/// Bug #129: this is re-exported from [`crate::render::lighting::light`], where
+/// it is now the single definition. The forward pass still does not consume it
+/// in its render path; the conversions on `Light` are the bridge.
+pub use crate::render::lighting::light::ForwardLight;
 
 /// Forward pass.
 pub struct ForwardPass {
@@ -222,14 +204,9 @@ impl ForwardPass {
         device: &crate::rhi::Device,
         items: Vec<GeometryItem>,
         color_format: crate::rhi::Format,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         use crate::rhi::error::RhiError;
-        use crate::rhi::pipeline::graphics::PrimitiveTopology;
-        use crate::rhi::{
-            DepthStencilState, GraphicsPipelineDesc, InputAssemblyState, MultisampleState,
-            PipelineShaderStage, RasterizerState, ShaderFormat, ShaderModuleDesc,
-        };
 
         let render_pass = device
             .create_gpu_render_pass(&crate::rhi::RenderPassDesc {
@@ -270,6 +247,80 @@ impl ForwardPass {
                 dependencies: vec![],
             })
             .map_err(|e| RhiError::BackendError(format!("the forward render pass: {e}")))?;
+
+        Self::create_with_render_pass(device, items, color_format, render_pass, spirv)
+    }
+
+    /// The render pass for composing over an existing frame.
+    ///
+    /// Colour and depth are **loaded**, not cleared: the sky and the sea were
+    /// drawn by earlier passes, and the forward pass adds the lit opaque scene
+    /// on top of them, tested against the same depth. The colour is left
+    /// readable for the post chain that samples it.
+    pub fn composition_render_pass_desc(
+        color_format: crate::rhi::Format,
+        depth_format: crate::rhi::Format,
+    ) -> crate::rhi::RenderPassDesc {
+        crate::rhi::RenderPassDesc {
+            attachments: vec![
+                crate::rhi::AttachmentDescription {
+                    format: color_format,
+                    samples: crate::rhi::SampleCount::X1,
+                    load_op: crate::rhi::LoadOp::Load,
+                    store_op: crate::rhi::StoreOp::Store,
+                    stencil_load_op: crate::rhi::LoadOp::DontCare,
+                    stencil_store_op: crate::rhi::StoreOp::DontCare,
+                    initial_layout: crate::rhi::TextureLayout::ShaderReadOnlyOptimal,
+                    final_layout: crate::rhi::TextureLayout::ShaderReadOnlyOptimal,
+                },
+                crate::rhi::AttachmentDescription {
+                    format: depth_format,
+                    samples: crate::rhi::SampleCount::X1,
+                    load_op: crate::rhi::LoadOp::Load,
+                    store_op: crate::rhi::StoreOp::Store,
+                    stencil_load_op: crate::rhi::LoadOp::DontCare,
+                    stencil_store_op: crate::rhi::StoreOp::DontCare,
+                    initial_layout: crate::rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                    final_layout: crate::rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                },
+            ],
+            subpasses: vec![crate::rhi::SubpassDescription {
+                pipeline_bind_point: crate::rhi::PipelineBindPoint::Graphics,
+                color_attachments: vec![crate::rhi::AttachmentReference {
+                    attachment: 0,
+                    layout: crate::rhi::TextureLayout::ColorAttachmentOptimal,
+                }],
+                depth_stencil_attachment: Some(crate::rhi::AttachmentReference {
+                    attachment: 1,
+                    layout: crate::rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                }),
+                ..Default::default()
+            }],
+            dependencies: vec![],
+        }
+    }
+
+    /// [`Self::create`] over a render pass the caller built.
+    ///
+    /// The caller owns the pass when the frame's composition does: an
+    /// offscreen forward target must end in the layout its consumers sample
+    /// (`ShaderReadOnlyOptimal`), while the built-in pass ends in
+    /// `ColorAttachmentOptimal` for a presentation it does not actually
+    /// perform. Sharing one render pass with the composed geometry path is
+    /// how the two agree without a second copy of the attachment description.
+    pub fn create_with_render_pass(
+        device: &crate::rhi::Device,
+        items: Vec<GeometryItem>,
+        color_format: crate::rhi::Format,
+        render_pass: crate::rhi::RenderPass,
+        spirv: impl Into<crate::rhi::ShaderStages>,
+    ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
+        use crate::rhi::error::RhiError;
+        use crate::rhi::pipeline::graphics::PrimitiveTopology;
+        use crate::rhi::{
+            DepthStencilState, GraphicsPipelineDesc, InputAssemblyState, MultisampleState,
+            PipelineShaderStage, RasterizerState, ShaderFormat, ShaderModuleDesc,
+        };
 
         // The descriptor layout: the item's uniform, the frame's uniform, the
         // four cascade maps, the comparison sampler, the lights and the
@@ -407,14 +458,24 @@ impl ForwardPass {
             descriptor_sets.push(set);
         }
 
+        // One module per stage: SPIR-V carries both entry points, DXIL not.
+        let stages: crate::rhi::ShaderStages = spirv.into();
         let module = device
             .create_shader_module(&ShaderModuleDesc {
-                code: spirv.to_vec(),
+                code: stages.vertex,
                 format: ShaderFormat::SpirV,
                 entry_point: Some("vs_main".into()),
                 name: Some("forward".into()),
             })
             .map_err(|e| RhiError::BackendError(format!("the forward shader module: {e}")))?;
+        let fragment_module = device
+            .create_shader_module(&ShaderModuleDesc {
+                code: stages.fragment,
+                format: ShaderFormat::SpirV,
+                entry_point: Some("fs_main".into()),
+                name: Some("forward fragment".into()),
+            })
+            .map_err(|e| RhiError::BackendError(format!("the forward fragment module: {e}")))?;
 
         let mut desc = GraphicsPipelineDesc {
             shader_stages: vec![
@@ -425,7 +486,7 @@ impl ForwardPass {
                 },
                 PipelineShaderStage {
                     stage: crate::rhi::ShaderStage::FRAGMENT,
-                    module,
+                    module: fragment_module,
                     entry_point: "fs_main".into(),
                 },
             ],
@@ -605,7 +666,11 @@ impl ForwardPass {
         state.offscreen_color_target = color_target;
         state.offscreen_depth_target = depth_target;
         if changed {
-            state.framebuffer = None;
+            // The framebuffer is NOT dropped here: this path has no device to
+            // release it with, and a dropped framebuffer stays in the backend's
+            // teardown list (bug class №289). Clearing the views and the image
+            // key is enough to make `resolve_target` rebuild it, and that path
+            // releases the old one first.
             state.framebuffer_pinned = false;
             state.framebuffer_image = None;
             state.offscreen_color_view = None;
@@ -663,6 +728,33 @@ impl ForwardPass {
         if let Ok(mut state) = state.lock() {
             state.depth = depth;
         }
+    }
+
+    /// Refresh the items' model matrices from the scene.
+    ///
+    /// The items are the meshes and they are built once; the transforms move
+    /// every frame (a sailing hull, a shell marker). Without this the pass
+    /// draws the scene as it stood when the pass was created, which is exactly
+    /// what a live match is not. Returns how many items were refreshed.
+    pub fn update_models(state: &SharedState, scene: &Scene) -> usize {
+        let Ok(mut state) = state.lock() else {
+            return 0;
+        };
+        let mut updated = 0;
+        for item in &mut state.items {
+            let Some(entity_id) = item.entity_id else {
+                continue;
+            };
+            let Some(entity) = scene.get_entity(entity_id) else {
+                continue;
+            };
+            let Some(transform) = entity.transform() else {
+                continue;
+            };
+            item.model = transform.matrix();
+            updated += 1;
+        }
+        updated
     }
 
     /// The camera's matrices, the cascades and the ambient term.
@@ -734,6 +826,13 @@ impl ForwardPass {
         }
         // The control: the light that casts the shadows, and the count again.
         frame[80] = shadow_light_index;
+        // The shader indexes both the cascade map and its matrix with this
+        // count: more cascades than either list has would sample a map that
+        // was never rendered with a matrix that was never written.
+        let cascade_count = cascade_count
+            .min(light_space.len())
+            .min(state.shadow_views.len().max(1))
+            .min(MAX_CASCADES);
         frame[81] = cascade_count as u32;
 
         let mut ok = true;
@@ -843,6 +942,9 @@ fn resolve_target(
                 return None;
             }
         };
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer = Some(framebuffer.clone());
         state.framebuffer_extent = Some((width, height));
         state.framebuffer_image = None;
@@ -859,12 +961,18 @@ fn resolve_target(
     if width == 0 || height == 0 {
         return None;
     }
+    // A cache key change releases the old framebuffer instead of dropping it
+    // (bug class №289: a dropped object lives until device teardown).
     if state.framebuffer_generation != Some(context.swapchain_generation) {
-        state.framebuffer = None;
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer_generation = Some(context.swapchain_generation);
     }
     if state.framebuffer_extent != Some((width, height)) {
-        state.framebuffer = None;
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer_extent = Some((width, height));
     }
     let Some(depth_view) = state.depth.view(device, width, height) else {
@@ -872,7 +980,9 @@ fn resolve_target(
     };
     let depth_generation = state.depth.generation();
     if state.framebuffer_depth_generation != Some(depth_generation) {
-        state.framebuffer = None;
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer_depth_generation = Some(depth_generation);
     }
     if state.framebuffer_image == Some(index) {
@@ -904,9 +1014,24 @@ fn resolve_target(
             return None;
         }
     };
+    // The cached slot may hold another acquired image's framebuffer; dropping
+    // it would leave it in the backend list until device teardown, one per
+    // image change (bug class №289).
+    if let Some(old) = state.framebuffer.take() {
+        device.release_framebuffer(&old);
+    }
     state.framebuffer_image = Some(index);
     state.framebuffer = Some(framebuffer.clone());
     Some(framebuffer)
+}
+
+/// Whether the recorded frame attached the shared [`DepthTarget`].
+///
+/// A pinned framebuffer carries its own attachments, and the offscreen path
+/// uses a graph depth view when one was named. Otherwise the depth attachment
+/// is the shared target, and this pass wrote it.
+fn attaches_shared_depth(pinned: bool, offscreen_depth: bool) -> bool {
+    !pinned && !offscreen_depth
 }
 
 impl RenderPass for ForwardPass {
@@ -1047,6 +1172,12 @@ impl RenderPass for ForwardPass {
                 old_layout: crate::rhi::TextureLayout::DepthStencilReadOnlyOptimal,
                 new_layout: crate::rhi::TextureLayout::DepthStencilReadOnlyOptimal,
                 subresource_range: crate::rhi::sync::barrier::TextureSubresourceRange::depth(),
+                // The shadow pass left the map in its attachment layout, so
+                // the named old layout above is not necessarily true. The
+                // tracker knows the real one per subresource, and this
+                // barrier's job is the memory dependency, not a guessed
+                // layout.
+                auto_layout: true,
                 ..Default::default()
             });
         }
@@ -1207,8 +1338,19 @@ impl RenderPass for ForwardPass {
             return PassOutcome::skipped("the encoder rejected a command");
         }
         // The depth now holds the opaque geometry's, and the transparent and
-        // the water passes are tested against it.
-        state.depth.mark_written();
+        // the water passes are tested against it. Only when this pass really
+        // used the shared depth: a pinned framebuffer carries its own, and an
+        // offscreen frame with a graph depth view attached that instead. An
+        // offscreen frame *without* one falls back to the shared depth, so it
+        // must be marked too - the old condition keyed off the colour target
+        // and skipped exactly that case, telling the readers there was nothing
+        // to read.
+        if attaches_shared_depth(
+            state.framebuffer_pinned,
+            state.offscreen_depth_target.is_some(),
+        ) {
+            state.depth.mark_written();
+        }
         PassOutcome::recorded()
     }
 
@@ -1227,3 +1369,29 @@ impl RenderPass for ForwardPass {
 /// number has to be the same on both sides: a shader that walked more slots
 /// than the buffer had would read past its end.
 pub const SLOTS_PER_CLUSTER: u32 = MAX_LIGHTS_PER_CLUSTER;
+
+#[cfg(test)]
+mod tests {
+    use super::attaches_shared_depth;
+
+    /// The shared depth is marked written exactly when it was the depth
+    /// attachment: the swapchain path always attaches it, the offscreen path
+    /// only when the graph did not supply its own depth view, and a pinned
+    /// framebuffer never does.
+    #[test]
+    fn the_shared_depth_is_marked_when_it_was_the_attachment() {
+        assert!(
+            attaches_shared_depth(false, false),
+            "the swapchain path and offscreen-without-depth attach the shared depth"
+        );
+        assert!(
+            !attaches_shared_depth(false, true),
+            "a graph depth view is not the shared depth"
+        );
+        assert!(
+            !attaches_shared_depth(true, false),
+            "a pinned framebuffer carries its own depth"
+        );
+        assert!(!attaches_shared_depth(true, true));
+    }
+}

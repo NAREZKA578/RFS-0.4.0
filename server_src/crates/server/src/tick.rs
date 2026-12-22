@@ -12,7 +12,7 @@ use rfs_ship::ship::Ship;
 use rfs_ship::station::FireResult;
 use rfs_sim::ballistics::{BallisticsCalculator, ProjectileConfig, TrajectoryPoint};
 use rfs_sim::tick::{GameEvent as SimGameEvent, Projectile, TickSystem};
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 use crate::match_::{current_helm_occupant, new_projectile_id};
 use crate::net::handle_station_interaction;
@@ -40,7 +40,8 @@ pub fn apply_input(sim: &TickSystem, ship: &Ship, player_id: EntityId, input: &I
         let applied = clamp_axis(input.move_forward);
         let previous = ship.throttle();
         if (previous - applied).abs() > f32::EPSILON {
-            info!(
+            // Debug, not info: this is a per-input trace in the hot path.
+            debug!(
                 "helm write: player {:?} input tick {} throttle {previous:+.3} -> {applied:+.3}",
                 player_id.0, input.tick
             );
@@ -88,7 +89,7 @@ pub fn spawn_projectile(
         velocity: world_vel,
         spawn_tick: sim.current_tick(),
         lifetime: 0.0,
-        max_lifetime: 12.0,
+        max_lifetime: config.flight_lifetime(),
         distance_traveled: 0.0,
         owner: ship.entity_id(),
         weapon,
@@ -277,6 +278,15 @@ pub const AIM_TIMEOUT_TICKS: u32 = 120;
 pub struct DeferredShot {
     pub ship: EntityId,
     pub station: EntityId,
+    /// Who booked the shot. The station must still be theirs at execution:
+    /// otherwise a player who left (or was replaced) fires through someone
+    /// else's seat.
+    pub shooter: EntityId,
+    /// The aim the shot was booked for, as the station held it. A
+    /// re-commanded turret invalidates the old shot instead of firing along
+    /// the new aim the shooter never asked for.
+    pub target_yaw: f32,
+    pub target_pitch: f32,
     /// Simulation ticks remaining before the shot is refused.
     pub ttl: u32,
 }
@@ -284,11 +294,25 @@ pub struct DeferredShot {
 /// Books, or re-books, a deferred shot for one station of one ship. An
 /// existing entry for the same station is dropped first so a superseded aim
 /// cannot fire after the shooter corrected the aim.
-pub fn defer_shot(pending: &mut Vec<DeferredShot>, ship: EntityId, station: EntityId) {
-    pending.retain(|shot| !(shot.ship == ship && shot.station == station));
+pub fn defer_shot(
+    pending: &mut Vec<DeferredShot>,
+    ship: &Ship,
+    shooter: EntityId,
+    station: EntityId,
+) {
+    pending.retain(|shot| !(shot.ship == ship.entity_id() && shot.station == station));
+    let (target_yaw, target_pitch) = ship
+        .get_state()
+        .station_states
+        .get(&station)
+        .map(|state| (state.target_yaw, state.target_pitch))
+        .unwrap_or_default();
     pending.push(DeferredShot {
-        ship,
+        ship: ship.entity_id(),
         station,
+        shooter,
+        target_yaw,
+        target_pitch,
         ttl: AIM_TIMEOUT_TICKS,
     });
 }
@@ -305,6 +329,33 @@ pub fn resolve_deferred_shots(sim: &TickSystem, pending: &mut Vec<DeferredShot>)
         let Some(ship) = sim.get_ship(shot.ship) else {
             return false;
         };
+        // The seat and the aim are re-checked against the live station: the
+        // booking is several ticks old and the world may have moved on.
+        let state = ship.get_state();
+        let Some(station) = state.station_states.get(&shot.station) else {
+            warn!(
+                "deferred shot on station {:?}: the station is gone; shot refused",
+                shot.station.0
+            );
+            return false;
+        };
+        if station.occupant != Some(shot.shooter) {
+            warn!(
+                "deferred shot on station {:?}: the shooter no longer holds it; shot refused",
+                shot.station.0
+            );
+            return false;
+        }
+        if (station.target_yaw - shot.target_yaw).abs() > f32::EPSILON
+            || (station.target_pitch - shot.target_pitch).abs() > f32::EPSILON
+        {
+            warn!(
+                "deferred shot on station {:?}: the aim was re-commanded; the old shot is refused",
+                shot.station.0
+            );
+            return false;
+        }
+        drop(state);
         if !ship.station_aim_reached(shot.station) {
             let left = shot.ttl.saturating_sub(1);
             if left == 0 {
@@ -461,13 +512,18 @@ mod deferred_shot_tests {
         let ship = frigate();
         let ship_id = ship.entity_id();
         let station = the_gun(&ship);
+        let shooter = EntityId::new(77);
+        assert!(
+            ship.occupy_station(station, shooter),
+            "the gunner takes the gun"
+        );
         ship.set_station_target_angles(station, std::f32::consts::FRAC_PI_2, 0.0);
         sim.add_ship(ship);
         let ship = sim.get_ship(ship_id).expect("ship registered");
         let ammo_full = ship.get_state().station_states[&station].ammo_count;
 
         let mut pending = Vec::new();
-        defer_shot(&mut pending, ship_id, station);
+        defer_shot(&mut pending, &ship, shooter, station);
         sim.tick();
         resolve_deferred_shots(&sim, &mut pending);
 
@@ -525,6 +581,11 @@ mod deferred_shot_tests {
         let ship = frigate();
         let ship_id = ship.entity_id();
         let station = the_gun(&ship);
+        let shooter = EntityId::new(77);
+        assert!(
+            ship.occupy_station(station, shooter),
+            "the gunner takes the gun"
+        );
         ship.set_station_target_angles(station, std::f32::consts::FRAC_PI_2, 0.0);
         let mut state = ship.get_state();
         state
@@ -534,9 +595,10 @@ mod deferred_shot_tests {
             .health = 0.0;
         ship.apply_state(state);
         sim.add_ship(ship);
+        let ship = sim.get_ship(ship_id).expect("ship registered");
 
         let mut pending = Vec::new();
-        defer_shot(&mut pending, ship_id, station);
+        defer_shot(&mut pending, &ship, shooter, station);
         // A compressed deadline: the logic under test is the expiry, not the
         // length of the production window.
         pending[0].ttl = 3;
@@ -553,6 +615,66 @@ mod deferred_shot_tests {
             sim.get_active_projectiles().is_empty(),
             "a refused shot must not have fired"
         );
+    }
+
+    /// The shooter may leave the seat while the turret is still slewing. The
+    /// booked shot must die with the seat, not fire for the next occupant.
+    #[test]
+    fn a_shot_is_refused_after_its_shooter_leaves_the_station() {
+        let sim = TickSystem::new();
+        let ship = frigate();
+        let ship_id = ship.entity_id();
+        let station = the_gun(&ship);
+        let shooter = EntityId::new(77);
+        assert!(
+            ship.occupy_station(station, shooter),
+            "the gunner takes the gun"
+        );
+        ship.set_station_target_angles(station, std::f32::consts::FRAC_PI_2, 0.0);
+        sim.add_ship(ship);
+        let ship = sim.get_ship(ship_id).expect("ship registered");
+
+        let mut pending = Vec::new();
+        defer_shot(&mut pending, &ship, shooter, station);
+        // Someone else takes the gun before the turret arrives.
+        assert!(ship.vacate_station(station).is_some());
+        assert!(ship.occupy_station(station, EntityId::new(99)));
+
+        resolve_deferred_shots(&sim, &mut pending);
+        assert!(
+            pending.is_empty(),
+            "a shot whose shooter left must be refused, not fired for the new occupant"
+        );
+        assert!(sim.get_active_projectiles().is_empty());
+    }
+
+    /// A re-commanded turret means the booked shot's aim is stale: firing it
+    /// would send the shell along an aim the shooter never asked for.
+    #[test]
+    fn a_re_commanded_aim_invalidates_the_booked_shot() {
+        let sim = TickSystem::new();
+        let ship = frigate();
+        let ship_id = ship.entity_id();
+        let station = the_gun(&ship);
+        let shooter = EntityId::new(77);
+        assert!(
+            ship.occupy_station(station, shooter),
+            "the gunner takes the gun"
+        );
+        ship.set_station_target_angles(station, std::f32::consts::FRAC_PI_2, 0.0);
+        sim.add_ship(ship);
+        let ship = sim.get_ship(ship_id).expect("ship registered");
+
+        let mut pending = Vec::new();
+        defer_shot(&mut pending, &ship, shooter, station);
+        ship.set_station_target_angles(station, 0.0, 0.0);
+
+        resolve_deferred_shots(&sim, &mut pending);
+        assert!(
+            pending.is_empty(),
+            "the shot booked for the old aim must not fire along the new one"
+        );
+        assert!(sim.get_active_projectiles().is_empty());
     }
 
     /// Stage II: the station names the aim DIRECTION, the round's own config
@@ -698,5 +820,78 @@ mod steering_authority_tests {
             (ship.rudder_angle() - 0.25).abs() < 1e-6,
             "the helmsman's rudder was dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod axis_clamp_tests {
+    use super::clamp_axis;
+
+    /// Bug №150: `f32::clamp` passes NaN through, and a NaN throttle poisons
+    /// the ship's whole transform. Every non-finite axis input is neutral.
+    #[test]
+    fn clamp_axis_bounds_and_neutralizes_non_finite_inputs() {
+        assert_eq!(clamp_axis(0.5), 0.5);
+        assert_eq!(clamp_axis(2.0), 1.0);
+        assert_eq!(clamp_axis(-2.0), -1.0);
+        assert_eq!(clamp_axis(f32::NAN), 0.0);
+        assert_eq!(clamp_axis(f32::INFINITY), 0.0);
+        assert_eq!(clamp_axis(f32::NEG_INFINITY), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod event_translation_tests {
+    use super::*;
+
+    /// The sim→wire translation is a field-by-field copy; a swapped field
+    /// compiles fine, so the payload is pinned here. (GameEvent has no
+    /// PartialEq, so the fields are matched and compared one by one.)
+    #[test]
+    fn a_ship_hit_keeps_every_field_of_its_payload() {
+        let event = SimGameEvent::ShipHit {
+            target: EntityId::new(1),
+            projectile: EntityId::new(2),
+            position: Vec3f::new(1.0, 2.0, 3.0),
+            normal: Vec3f::new(0.0, 1.0, 0.0),
+            damage: 12.5,
+            penetration: 3.0,
+            hit_compartment: Some(EntityId::new(4)),
+        };
+        match core_game_event(&event) {
+            CoreGameEvent::ShipHit {
+                target,
+                projectile,
+                position,
+                normal,
+                damage,
+                penetration,
+                hit_compartment,
+            } => {
+                assert_eq!(target, EntityId::new(1));
+                assert_eq!(projectile, EntityId::new(2));
+                assert_eq!(position, Vec3f::new(1.0, 2.0, 3.0));
+                assert_eq!(normal, Vec3f::new(0.0, 1.0, 0.0));
+                assert_eq!(damage, 12.5);
+                assert_eq!(penetration, 3.0);
+                assert_eq!(hit_compartment, Some(EntityId::new(4)));
+            }
+            other => panic!("the hit became the wrong wire event: {other:?}"),
+        }
+    }
+
+    /// Bug №701: the point of no return is world-visible; a translation that
+    /// dropped it would leave every viewer watching a ship sink unannounced.
+    #[test]
+    fn a_sinking_started_reaches_the_wire() {
+        let event = SimGameEvent::ShipSinkingStarted {
+            ship: EntityId::new(9),
+        };
+        match core_game_event(&event) {
+            CoreGameEvent::ShipSinkingStarted { ship } => {
+                assert_eq!(ship, EntityId::new(9));
+            }
+            other => panic!("the sinking became the wrong wire event: {other:?}"),
+        }
     }
 }

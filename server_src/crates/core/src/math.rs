@@ -282,11 +282,21 @@ impl Mul<Quatf> for Quatf {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
 pub struct Transform {
     pub position: Vec3f,
     pub rotation: Quatf,
     pub scale: Vec3f,
+}
+
+impl Default for Transform {
+    /// Identity, not the zeroed wire form. The derive gave scale ZERO, so
+    /// `Transform { position, ..Default::default() }` silently collapsed
+    /// every vector to a point; №50 asked for identity and nothing asserted
+    /// it, so the derive stayed.
+    fn default() -> Self {
+        Self::IDENTITY
+    }
 }
 
 impl Transform {
@@ -320,11 +330,36 @@ impl Transform {
         self.rotation.mul_vec3(vector * self.scale)
     }
 
-    pub fn inverse(&self) -> Self {
-        // A zero or non-finite scale component has no inverse — dividing by it
-        // fabricates inf/NaN and silently corrupts the transform. Guard at the
-        // door: a non-invertible transform falls back to IDENTITY, the same way
-        // Quatf::normalize returns IDENTITY for a degenerate quaternion.
+    /// Whether a diagonal scale commutes with a rotation (`S·R == R·S`).
+    ///
+    /// Composition and inversion of [`Transform`] are only closed when they
+    /// do: a non-uniform scale under a rotation produces a shear, and a shear
+    /// is neither a rotation nor an axis-aligned scale. Checked on the images
+    /// of the basis vectors, which is exactly the matrix identity without a
+    /// case analysis over rotation axes.
+    fn scale_commutes_with_rotation(scale: Vec3f, rotation: Quatf) -> bool {
+        let tolerance = 1e-5 * scale.length().max(1.0);
+        [Vec3f::RIGHT, Vec3f::UP, Vec3f::FORWARD]
+            .into_iter()
+            .all(|axis| {
+                let rotated_then_scaled = rotation.mul_vec3(axis) * scale;
+                let scaled_then_rotated = rotation.mul_vec3(axis * scale);
+                (rotated_then_scaled - scaled_then_rotated).length() <= tolerance
+            })
+    }
+
+    /// The exact inverse, or `None` when the transform has no inverse in this
+    /// representation.
+    ///
+    /// [`Transform`] applies scale first and rotation second:
+    /// `p -> R(S p) + t`. Its inverse is `p -> S⁻¹(R⁻¹ p) - S⁻¹R⁻¹t`, which
+    /// has the same shape only when `S⁻¹` commutes with `R⁻¹` (a uniform
+    /// scale, no rotation, or a rotation about an axis whose perpendicular
+    /// scales agree). Mixing a non-uniform scale with a rotation yields a
+    /// shear, and no `(rotation, axis-aligned scale)` pair can express it.
+    pub fn try_inverse(&self) -> Option<Self> {
+        // A zero or non-finite scale component has no inverse: dividing by it
+        // fabricates inf/NaN.
         if !self.scale.x.is_finite()
             || self.scale.x == 0.0
             || !self.scale.y.is_finite()
@@ -332,12 +367,46 @@ impl Transform {
             || !self.scale.z.is_finite()
             || self.scale.z == 0.0
         {
-            return Transform::IDENTITY;
+            return None;
+        }
+        if !Self::scale_commutes_with_rotation(self.scale, self.rotation) {
+            return None;
         }
         let inv_rot = self.rotation.inverse();
         let inv_scale = Vec3f::new(1.0 / self.scale.x, 1.0 / self.scale.y, 1.0 / self.scale.z);
-        let inv_pos = inv_rot.mul_vec3(-self.position * inv_scale);
-        Self::new(inv_pos, inv_rot, inv_scale)
+        // Written in the order that is actually the inverse: S⁻¹ applied to
+        // R⁻¹t. They coincide with R⁻¹(S⁻¹t) exactly when the two commute,
+        // which is the guard above.
+        let inv_pos = -(inv_rot.mul_vec3(self.position) * inv_scale);
+        Some(Self::new(inv_pos, inv_rot, inv_scale))
+    }
+
+    /// The inverse transform, or [`Transform::IDENTITY`] when it is not
+    /// representable (see [`Transform::try_inverse`]).
+    ///
+    /// The refusal mirrors the zero-scale guard that used to live here: a
+    /// wrong transform silently corrupts every caller, while IDENTITY is at
+    /// least an answer the caller can detect. Use `try_inverse` to tell the
+    /// two cases apart.
+    pub fn inverse(&self) -> Self {
+        self.try_inverse().unwrap_or(Transform::IDENTITY)
+    }
+
+    /// The exact composition `self ∘ rhs`, or `None` when the product has a
+    /// shear this representation cannot hold.
+    ///
+    /// `(R₁ S₁)(R₂ S₂) = R₁ R₂ (S₁ S₂)` only when `S₁` commutes with `R₂`
+    /// (see [`Transform::scale_commutes_with_rotation`]). The translation is
+    /// exact either way: `R₁ S₁ t₂ + t₁`.
+    pub fn try_mul(&self, rhs: &Self) -> Option<Self> {
+        if !Self::scale_commutes_with_rotation(self.scale, rhs.rotation) {
+            return None;
+        }
+        Some(Self::new(
+            self.transform_point(rhs.position),
+            self.rotation * rhs.rotation,
+            self.scale * rhs.scale,
+        ))
     }
 
     pub fn to_matrix(&self) -> Mat4 {
@@ -352,11 +421,11 @@ impl Transform {
 impl Mul<Transform> for Transform {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
-        Self::new(
-            self.transform_point(rhs.position),
-            self.rotation * rhs.rotation,
-            self.scale * rhs.scale,
-        )
+        // A non-uniform scale under a rotation is not representable as
+        // rotation + axis-aligned scale (see `try_mul`): refuse explicitly
+        // instead of returning a transform whose linear part is not the
+        // product. `try_mul` is the checked form for callers that care.
+        self.try_mul(&rhs).unwrap_or(Transform::IDENTITY)
     }
 }
 
@@ -624,10 +693,11 @@ mod tests {
         }
     }
 
-    /// A box with a NaN corner stays detectable as unusable, which is what the
-    /// downstream `is_finite` guards rely on.
+    /// A box with a NaN corner is not usable, even though `is_inverted()` is
+    /// false for it (`NaN > 1.0` is false): consumers must reject it through the
+    /// finiteness check, and this keeps that fact explicit.
     #[test]
-    fn a_nan_box_reports_itself_as_inverted() {
+    fn a_nan_box_stays_detectable_as_unusable() {
         // min.x is NaN so `NaN > 1.0` is false; the box is not "inverted", but
         // it is also not finite, and consumers must not treat it as valid.
         let b = Bounds::new(Vec3f::new(f32::NAN, 0.0, 0.0), Vec3f::new(1.0, 1.0, 1.0));
@@ -738,6 +808,18 @@ mod tests {
         assert_eq!(t.inverse(), Transform::IDENTITY);
     }
 
+    /// Default used to be the zeroed wire form (scale ZERO): every vector
+    /// through it collapsed to a point. The identity is the only sane default.
+    #[test]
+    fn the_default_transform_is_the_identity_not_a_zero_scale() {
+        assert_eq!(Transform::default(), Transform::IDENTITY);
+        assert_eq!(
+            Transform::default().transform_vector(Vec3f::new(2.0, 0.0, 0.0)),
+            Vec3f::new(2.0, 0.0, 0.0),
+            "a default transform must not collapse vectors"
+        );
+    }
+
     /// Inverting a well-formed transform is still exact.
     #[test]
     fn inverse_of_well_formed_transform_is_exact() {
@@ -749,5 +831,126 @@ mod tests {
         let inv = t.inverse();
         assert_eq!(inv.scale, Vec3f::new(0.5, 0.5, 0.5));
         assert_eq!(inv.position, Vec3f::new(-0.5, -1.0, -1.5));
+    }
+
+    /// The inverse of a non-uniform scale without rotation is exact too: the
+    /// scale and the rotation trivially commute.
+    #[test]
+    fn inverse_of_a_non_uniform_scale_without_rotation_is_exact() {
+        let t = Transform::new(
+            Vec3f::new(1.0, 2.0, 3.0),
+            Quatf::IDENTITY,
+            Vec3f::new(2.0, 4.0, 0.5),
+        );
+        let inv = t.inverse();
+        for p in [
+            Vec3f::ZERO,
+            Vec3f::new(4.0, 8.0, 1.0),
+            Vec3f::new(-2.0, 0.5, 6.0),
+        ] {
+            let round = inv.transform_point(t.transform_point(p));
+            assert!((round - p).length() < 1e-5, "roundtrip {p:?} -> {round:?}");
+        }
+    }
+
+    /// A uniform scale commutes with every rotation, so a rotated transform
+    /// still inverts exactly.
+    #[test]
+    fn inverse_of_a_rotated_uniform_scale_is_exact() {
+        let t = Transform::new(
+            Vec3f::new(3.0, -2.0, 5.0),
+            Quatf::from_euler(0.7, -0.3, 1.1),
+            Vec3f::new(2.0, 2.0, 2.0),
+        );
+        let inv = t.inverse();
+        for p in [
+            Vec3f::ZERO,
+            Vec3f::new(1.0, 2.0, 3.0),
+            Vec3f::new(-4.0, 0.5, 9.0),
+        ] {
+            let round = inv.transform_point(t.transform_point(p));
+            assert!((round - p).length() < 1e-4, "roundtrip {p:?} -> {round:?}");
+        }
+    }
+
+    /// The defect: with a non-uniform scale under a rotation the old inverse
+    /// answered `R⁻¹(S⁻¹p)`, which is not the inverse of `R(S p)`. The true
+    /// inverse has a shear and is not representable, so it is refused
+    /// explicitly (IDENTITY), never silently wrong.
+    #[test]
+    fn a_rotated_non_uniform_scale_has_no_representable_inverse() {
+        let t = Transform::new(
+            Vec3f::new(1.0, 2.0, 3.0),
+            Quatf::from_axis_angle(Vec3f::UP, std::f32::consts::FRAC_PI_4),
+            Vec3f::new(2.0, 1.0, 1.0),
+        );
+        assert_eq!(t.try_inverse(), None, "the shear was claimed as invertible");
+        assert_eq!(t.inverse(), Transform::IDENTITY);
+    }
+
+    /// A rotation about the axis whose perpendicular scales agree still
+    /// commutes with the scale, so it stays invertible.
+    #[test]
+    fn a_rotation_about_the_distinct_scale_axis_is_invertible() {
+        let t = Transform::new(
+            Vec3f::new(1.0, -1.0, 2.0),
+            Quatf::from_axis_angle(Vec3f::UP, 0.9),
+            Vec3f::new(1.0, 3.0, 1.0),
+        );
+        let inv = t
+            .try_inverse()
+            .expect("the scale commutes with the rotation");
+        for p in [
+            Vec3f::ZERO,
+            Vec3f::new(1.0, 2.0, 3.0),
+            Vec3f::new(-2.0, 0.5, 4.0),
+        ] {
+            let round = inv.transform_point(t.transform_point(p));
+            assert!((round - p).length() < 1e-4, "roundtrip {p:?} -> {round:?}");
+        }
+    }
+
+    /// Composition is exact whenever the linear parts commute: here the left
+    /// transform has a uniform scale, so it composes with any rotation.
+    #[test]
+    fn composition_with_a_uniform_scale_is_exact() {
+        let a = Transform::new(
+            Vec3f::new(1.0, 2.0, 3.0),
+            Quatf::from_euler(0.3, 0.2, 0.1),
+            Vec3f::new(2.0, 2.0, 2.0),
+        );
+        let b = Transform::new(
+            Vec3f::new(-1.0, 0.5, 2.0),
+            Quatf::from_euler(-0.4, 0.7, 0.2),
+            Vec3f::new(1.0, 3.0, 2.0),
+        );
+        let combined = a * b;
+        for p in [
+            Vec3f::ZERO,
+            Vec3f::new(0.3, -1.2, 4.0),
+            Vec3f::new(-5.0, 2.0, 0.5),
+        ] {
+            let expected = a.transform_point(b.transform_point(p));
+            let got = combined.transform_point(p);
+            assert!(
+                (got - expected).length() < 1e-4,
+                "composition {p:?}: expected {expected:?}, got {got:?}"
+            );
+        }
+    }
+
+    /// The same defect on the composition side: a rotated non-uniform scale
+    /// on the left is not representable, and the old code returned a
+    /// transform that looked composed but applied a different linear map.
+    #[test]
+    fn composing_a_rotated_non_uniform_scale_is_refused() {
+        let a = Transform::new(
+            Vec3f::ZERO,
+            Quatf::from_axis_angle(Vec3f::UP, 0.5),
+            Vec3f::new(2.0, 1.0, 1.0),
+        );
+        let b = Transform::from_rotation(Quatf::from_axis_angle(Vec3f::UP, 0.7));
+        assert_eq!(a.try_mul(&b), None, "the shear was claimed as composable");
+        assert_eq!(a * b, Transform::IDENTITY);
     }
 }

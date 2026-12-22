@@ -2,13 +2,15 @@
 
 Standalone Go program (outside the Rust workspace) that manages RFS server
 processes. Part of the server management interface per
-`.DOC/new/server-interface-plan.md` (sections 3, 5, 8).
+`.DOC/На будущие планы/TODO.md` (the old `server-interface-plan.md` was merged there).
 
 ## What it does
 
 - **Launch / stop / kill / restart** server profiles (each profile = server binary +
   config + arguments + control port).
 - **Auto-restart** on unexpected exit (`--auto-restart`, `--restart-delay`, `--max-restarts`).
+  Only the dashboard supervises processes; a detached `start` outlives the CLI and
+  nothing watches it, so the CLI warns that these flags have no effect there.
 - **Health-check** via control port `status` command; marks unhealthy instances.
 - **Monitor** each process: PID, state, uptime, memory, CPU, restart count.
 - **Read** server stdout/stderr and stream it on demand (`watch`).
@@ -17,7 +19,7 @@ processes. Part of the server management interface per
   `watch`, `say`, `kick`, `stop`, `reload`, `ban`, `unban`, `banlist`,
   `end_match`, `start_match`, `restart_match`).
 - **Mass operations**: `stop-all`, `kill-all`, `restart-all`, `say-all`,
-  `status-all`, `exec-all` via `exec`.
+  `status-all`.
 - **Store profiles** as JSON files in a profiles directory (survives
   supervisor restarts).
 - **Configure profiles** at runtime: `config-set`, `profile-create`,
@@ -82,9 +84,9 @@ go test ./...
 | `stop [name]` | Gracefully stop a profile |
 | `stop-all` | Stop all running profiles |
 | `kill [name]` | Kill a profile immediately |
-| `kill-all` | Kill all profiles immediately |
+| `kill-all` | Kill all running profiles immediately |
 | `restart [name]` | Restart a profile |
-| `restart-all` | Restart all profiles |
+| `restart-all` | Restart all running profiles (stopped ones stay stopped) |
 | `list` | List all profiles |
 | `status [name]` | Detailed status for a profile |
 | `status-all` | Status for all running profiles |
@@ -163,16 +165,17 @@ go test -v ./...
 
 ## Relation to the panel
 
-The supervisor is the middle tier between the panel window (Rust, `crates/panel`)
-and the RFS server processes:
+The supervisor is the middle tier between an operator panel and the RFS server
+processes:
 
 ```
-Panel window ──► Supervisor (Go) ──► RFS server: control port
+Panel ──► Supervisor (Go) ──► RFS server: control port
 ```
 
-The supervisor exposes every server command over the control port; the panel
-connects to it the same way `ctl` does. The supervisor itself can be driven
-from the command line today, before the panel UI exists.
+The supervisor exposes every server command over the control port; a panel
+connects to it the same way `ctl` does. No panel crate lives in this
+repository: the operator UI that ships here is the tview dashboard in `ui.go`,
+plus the CLI.
 
 ## Supervisor guide
 

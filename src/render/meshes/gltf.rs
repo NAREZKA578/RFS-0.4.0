@@ -337,9 +337,10 @@ fn buffer_view_bytes<'a>(
         .and_then(Value::as_u64)
         .ok_or(GltfError::BadBufferView)? as usize;
 
-    buffer
-        .get(offset..offset + length)
-        .ok_or(GltfError::BadBufferView)
+    // Checked: `offset` and `length` come from the file and a summed overflow
+    // is a panic in debug and a wrapped (in-bounds-looking) range in release.
+    let end = offset.checked_add(length).ok_or(GltfError::BadBufferView)?;
+    buffer.get(offset..end).ok_or(GltfError::BadBufferView)
 }
 
 /// Read a float accessor as `Vec3` values.
@@ -517,13 +518,20 @@ fn accessor_layout<'a>(
                     "byteStride smaller than one element",
                 ));
             }
-            if count > 0 && stride * (count - 1) + tight > slice.len() {
+            // Checked: `count` is the file's number and can be huge; an
+            // overflowing product must be a refusal, not a wrapped value small
+            // enough to pass the bound.
+            let end = stride
+                .checked_mul(count.saturating_sub(1))
+                .and_then(|span| span.checked_add(tight));
+            if count > 0 && end.is_none_or(|end| end > slice.len()) {
                 return Err(GltfError::BadAccessor("strided accessor overruns view"));
             }
             stride
         }
         _ => {
-            if count > 0 && tight * count > slice.len() {
+            let end = tight.checked_mul(count);
+            if count > 0 && end.is_none_or(|end| end > slice.len()) {
                 return Err(GltfError::BadAccessor("accessor overruns view"));
             }
             0

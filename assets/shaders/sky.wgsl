@@ -253,8 +253,22 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
     // The gradient spans hundreds of 8-bit steps across the screen, which
     // shows as horizontal bands on a flat sky. One LSB of noise turns the
     // bands into imperceptible grain.
-    let dither = fract(sin(dot(input.clip.xy, vec2<f32>(12.9898, 78.233))) * 43758.5453)
-        - 0.5;
+    //
+    // Bug #955: an ordered 4x4 Bayer matrix instead of the old
+    // fract(sin(dot(...))) hash. The sine hash is not a dither pattern: its
+    // distribution is arbitrary, it costs a sin per pixel, and on large
+    // framebuffer coordinates it loses precision and repeats. Bayer is the
+    // recursive 2x2 pattern doubled once, so it has the flat spectrum that
+    // makes banding disappear at the same amplitude, with no transcendental
+    // and exact integer indexing.
+    var bayer: array<f32, 16> = array<f32, 16>(
+        0.0, 8.0, 2.0, 10.0,
+        12.0, 4.0, 14.0, 6.0,
+        3.0, 11.0, 1.0, 9.0,
+        15.0, 7.0, 13.0, 5.0,
+    );
+    let pixel = vec2<u32>(input.clip.xy);
+    let dither = (bayer[(pixel.y % 4u) * 4u + pixel.x % 4u] + 0.5) / 16.0 - 0.5;
     color += vec3<f32>(dither * 1.5 / 255.0);
 
     return vec4<f32>(color, 1.0);

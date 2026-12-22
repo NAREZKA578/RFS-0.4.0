@@ -60,9 +60,11 @@ fn perspective_projection_maps_near_and_far_to_ndc() {
     let far_world = cam.position() + cam.forward() * cam.far_plane();
     let near_ndc = ndc(&vp, near_world);
     let far_ndc = ndc(&vp, far_world);
+    // Vulkan clip space maps the near plane to z = 0 and the far plane to
+    // z = 1; the renderer's shaders invert depth with exactly that range.
     assert!(
-        (near_ndc.z - (-1.0)).abs() < 0.01,
-        "near NDC z = {}",
+        near_ndc.z.abs() < 0.01,
+        "near NDC z = {} (Vulkan's near is 0)",
         near_ndc.z
     );
     assert!((far_ndc.z - 1.0).abs() < 0.01, "far NDC z = {}", far_ndc.z);
@@ -144,7 +146,8 @@ fn orthographic_projection_maps_near_and_far_to_ndc() {
     let vp = cam.view_projection_matrix();
     let near_world = cam.position() + cam.forward() * cam.near_plane();
     let far_world = cam.position() + cam.forward() * cam.far_plane();
-    assert!((ndc(&vp, near_world).z - (-1.0)).abs() < 0.01);
+    // Vulkan depth convention: near maps to 0, far to 1.
+    assert!((ndc(&vp, near_world).z - 0.0).abs() < 0.01);
     assert!((ndc(&vp, far_world).z - 1.0).abs() < 0.01);
 }
 
@@ -210,10 +213,15 @@ fn camera_controller_rotate_changes_rotation() {
     controller.update(Duration::from_secs_f32(1.0));
     controller.handle_keyboard(CameraKey::RotateRight, false);
 
-    assert!((controller.yaw - controller.rotate_speed).abs() < 0.001);
+    // Turning right is -yaw: a camera looking down +Z has screen-right at -X,
+    // and the arrows must turn the same way the mouse does.
+    assert!((controller.yaw + controller.rotate_speed).abs() < 0.001);
     let forward_after = controller.camera().forward();
     assert!((forward_before - forward_after).length() > 0.1);
-    assert!(forward_after.x > 0.1);
+    assert!(
+        forward_after.x < -0.1,
+        "rotate-right turned left: forward {forward_after:?}"
+    );
 }
 
 #[test]

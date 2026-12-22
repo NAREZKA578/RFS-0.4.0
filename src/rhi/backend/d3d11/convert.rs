@@ -2,16 +2,9 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
-use crate::pipeline::graphics::{
-    BlendFactor, BlendOp, CullMode, PolygonMode, PrimitiveTopology, StencilOp,
-};
-use crate::resource::{AddressMode, BorderColor, CompareOp, FilterMode};
-use crate::types::{ColorComponentFlags, Format, IndexType};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_LINESTRIP,
-    D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-};
+use crate::pipeline::graphics::{BlendFactor, BlendOp, CullMode, PolygonMode, StencilOp};
+use crate::resource::{AddressMode, CompareOp, FilterMode};
+use crate::types::{ColorComponentFlags, Format};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BLEND, D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_DEST_ALPHA, D3D11_BLEND_DEST_COLOR,
     D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_DEST_COLOR,
@@ -32,154 +25,28 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_MIRROR_ONCE,
     D3D11_TEXTURE_ADDRESS_MODE, D3D11_TEXTURE_ADDRESS_WRAP,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC2_UNORM,
-    DXGI_FORMAT_BC2_UNORM_SRGB, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
-    DXGI_FORMAT_BC4_SNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_SNORM, DXGI_FORMAT_BC5_UNORM,
-    DXGI_FORMAT_BC6H_SF16, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM,
-    DXGI_FORMAT_BC7_UNORM_SRGB, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
-    DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R11G11B10_FLOAT,
-    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16_FLOAT,
-    DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16_UINT,
-    DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_SNORM,
-    DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UNORM,
-    DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
-    DXGI_FORMAT_R32G32B32_SINT, DXGI_FORMAT_R32G32B32_UINT, DXGI_FORMAT_R32G32_FLOAT,
-    DXGI_FORMAT_R32G32_SINT, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G8X24_TYPELESS,
-    DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R32_SINT,
-    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_SINT,
-    DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8_SINT, DXGI_FORMAT_R8G8_SNORM,
-    DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8_SNORM,
-    DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+// The format table and the D3D-common mappings are shared with D3D12: one
+// table, re-exported under the names this backend's callers already use.
+pub use crate::backend::dxgi::{
+    d3d_border_color, d3d_index_format, d3d_topology, depth_srv_format, dxgi_format, row_pitch,
+    typeless_base,
 };
 
-/// RHI format to DXGI format. `None` means D3D11 has no mapping for the
-/// format: pure stencil (`S8_UINT`), the mobile-oriented ASTC/ETC2/EAC
-/// family, and `B8G8R8A8_SNORM`/`B8G8R8A8_UINT`, which DXGI never defined.
-pub fn dxgi_format(format: Format) -> Option<DXGI_FORMAT> {
-    use Format::*;
-    Some(match format {
-        R8_UNORM => DXGI_FORMAT_R8_UNORM,
-        R8_SNORM => DXGI_FORMAT_R8_SNORM,
-        R8_UINT => DXGI_FORMAT_R8_UINT,
-        R8_SINT => DXGI_FORMAT_R8_SINT,
-        R16_UNORM => DXGI_FORMAT_R16_UNORM,
-        R16_SNORM => DXGI_FORMAT_R16_SNORM,
-        R16_UINT => DXGI_FORMAT_R16_UINT,
-        R16_SINT => DXGI_FORMAT_R16_SINT,
-        R16_SFLOAT => DXGI_FORMAT_R16_FLOAT,
-        RG8_UNORM => DXGI_FORMAT_R8G8_UNORM,
-        RG8_SNORM => DXGI_FORMAT_R8G8_SNORM,
-        RG8_UINT => DXGI_FORMAT_R8G8_UINT,
-        RG8_SINT => DXGI_FORMAT_R8G8_SINT,
-        R32_UINT => DXGI_FORMAT_R32_UINT,
-        R32_SINT => DXGI_FORMAT_R32_SINT,
-        R32_SFLOAT => DXGI_FORMAT_R32_FLOAT,
-        RG16_UNORM => DXGI_FORMAT_R16G16_UNORM,
-        RG16_SNORM => DXGI_FORMAT_R16G16_SNORM,
-        RG16_UINT => DXGI_FORMAT_R16G16_UINT,
-        RG16_SINT => DXGI_FORMAT_R16G16_SINT,
-        RG16_SFLOAT => DXGI_FORMAT_R16G16_FLOAT,
-        RGBA16_UNORM => DXGI_FORMAT_R16G16B16A16_UNORM,
-        RGBA16_SFLOAT => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        RGBA8_UNORM => DXGI_FORMAT_R8G8B8A8_UNORM,
-        RGBA8_SNORM => DXGI_FORMAT_R8G8B8A8_SNORM,
-        RGBA8_UINT => DXGI_FORMAT_R8G8B8A8_UINT,
-        RGBA8_SINT => DXGI_FORMAT_R8G8B8A8_SINT,
-        RGBA8_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        B8G8R8A8_UNORM => DXGI_FORMAT_B8G8R8A8_UNORM,
-        B8G8R8A8_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-        R32G32_UINT => DXGI_FORMAT_R32G32_UINT,
-        R32G32_SINT => DXGI_FORMAT_R32G32_SINT,
-        R32G32_SFLOAT => DXGI_FORMAT_R32G32_FLOAT,
-        R32G32B32_UINT => DXGI_FORMAT_R32G32B32_UINT,
-        R32G32B32_SINT => DXGI_FORMAT_R32G32B32_SINT,
-        R32G32B32_SFLOAT => DXGI_FORMAT_R32G32B32_FLOAT,
-        RGBA32_UINT => DXGI_FORMAT_R32G32B32A32_UINT,
-        RGBA32_SINT => DXGI_FORMAT_R32G32B32A32_SINT,
-        RGBA32_SFLOAT => DXGI_FORMAT_R32G32B32A32_FLOAT,
-        // D3D11 has no stencil-only format and no D24 without stencil; the
-        // nearest legal equivalent is D24S8.
-        D16_UNORM => DXGI_FORMAT_D16_UNORM,
-        D24_UNORM => DXGI_FORMAT_D24_UNORM_S8_UINT,
-        D32_SFLOAT => DXGI_FORMAT_D32_FLOAT,
-        D24_UNORM_S8_UINT => DXGI_FORMAT_D24_UNORM_S8_UINT,
-        D32_SFLOAT_S8_UINT => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-        BC1_RGB_UNORM | BC1_RGBA_UNORM => DXGI_FORMAT_BC1_UNORM,
-        BC1_RGB_SRGB | BC1_RGBA_SRGB => DXGI_FORMAT_BC1_UNORM_SRGB,
-        BC2_UNORM => DXGI_FORMAT_BC2_UNORM,
-        BC2_SRGB => DXGI_FORMAT_BC2_UNORM_SRGB,
-        BC3_UNORM => DXGI_FORMAT_BC3_UNORM,
-        BC3_SRGB => DXGI_FORMAT_BC3_UNORM_SRGB,
-        BC4_UNORM => DXGI_FORMAT_BC4_UNORM,
-        BC4_SNORM => DXGI_FORMAT_BC4_SNORM,
-        BC5_UNORM => DXGI_FORMAT_BC5_UNORM,
-        BC5_SNORM => DXGI_FORMAT_BC5_SNORM,
-        BC6H_UFLOAT => DXGI_FORMAT_BC6H_UF16,
-        BC6H_SFLOAT => DXGI_FORMAT_BC6H_SF16,
-        BC7_UNORM => DXGI_FORMAT_BC7_UNORM,
-        BC7_SRGB => DXGI_FORMAT_BC7_UNORM_SRGB,
-        B10G11R11_UFLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
-        E5B9G9R9_UFLOAT => DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-        A8_UNORM => DXGI_FORMAT_A8_UNORM,
-        _ => return None,
-    })
-}
-
-/// The typeless base format every depth/stencil texture is created with.
+/// The DXGI format a texture resource is actually created with: the typed
+/// format for colour, the typeless base for depth/stencil (see
+/// `typeless_base`).
 ///
-/// D3D11 allows a DSV and shader read views to attach to the same resource
-/// only when the resource itself is typeless; the DSV and the SRV each carry
-/// the typed format. `None` for formats with no typeless base: `S8_UINT`, the
-/// applications-only format with no created resource.
-pub const fn typeless_base(format: Format) -> Option<DXGI_FORMAT> {
-    match format {
-        Format::D16_UNORM => Some(DXGI_FORMAT_R16_TYPELESS),
-        Format::D24_UNORM | Format::D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24G8_TYPELESS),
-        Format::D32_SFLOAT => Some(DXGI_FORMAT_R32_TYPELESS),
-        Format::D32_SFLOAT_S8_UINT => Some(DXGI_FORMAT_R32G8X24_TYPELESS),
-        _ => None,
+/// Staging resources that copy to or from a texture must use the same format
+/// the texture was created with. A typed staging against a typeless depth
+/// texture makes `CopyResource` (a void call) silently copy nothing.
+pub fn resource_format(format: Format) -> Option<DXGI_FORMAT> {
+    if format.is_depth() || format.is_stencil() {
+        typeless_base(format)
+    } else {
+        dxgi_format(format)
     }
-}
-
-/// How a shader reads a depth/stencil texture. Complementary to
-/// `typeless_base`; the DSV carries the typed format instead.
-pub const fn depth_srv_format(format: Format) -> Option<DXGI_FORMAT> {
-    match format {
-        Format::D16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
-        Format::D24_UNORM | Format::D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
-        Format::D32_SFLOAT => Some(DXGI_FORMAT_R32_FLOAT),
-        Format::D32_SFLOAT_S8_UINT => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
-        _ => None,
-    }
-}
-
-/// Bytes one row of a `width`-wide image occupies, honouring block
-/// compression the same way `pipeline::format_size` does.
-pub fn row_pitch(format: Format, width: u32) -> u32 {
-    match crate::pipeline::format_block(format) {
-        Some(block) => width.div_ceil(block.width) * block.bytes,
-        None => width * crate::pipeline::format_size(format),
-    }
-}
-
-/// The primitive topology, as D3D11 names it.
-///
-/// `None` for the modes D3D11 cannot draw: it has no triangle fan. Returning
-/// the adjacent-line value by rank or a list would both be silent wrong-geometry
-/// mappings — the caller must refuse a fan explicitly.
-pub fn d3d_topology(topology: PrimitiveTopology) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
-    Some(match topology {
-        PrimitiveTopology::PointList => D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
-        PrimitiveTopology::LineList => D3D_PRIMITIVE_TOPOLOGY_LINELIST,
-        PrimitiveTopology::LineStrip => D3D_PRIMITIVE_TOPOLOGY_LINESTRIP,
-        PrimitiveTopology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-        PrimitiveTopology::TriangleStrip => D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-        PrimitiveTopology::TriangleFan => return None,
-    })
 }
 
 /// The rasterizer's fill mode. `None` for `Point`: D3D11 has no point-mode
@@ -206,6 +73,13 @@ pub fn d3d_cull_mode(mode: CullMode) -> Option<D3D11_CULL_MODE> {
 }
 
 /// The blend factor, as D3D11 names it.
+///
+/// D3D11 has one constant blend factor, the four-component `BLEND_FACTOR`.
+/// `ConstantAlpha` and `OneMinusConstantAlpha` map onto it: in an alpha slot
+/// D3D11 reads the factor's alpha and the mapping is exact; in a colour slot
+/// it would read RGB instead of the constant alpha, which is why
+/// `d3d_blend_factor_color_exact` exists and `create_blend_state` refuses the
+/// combination rather than silently approximating it.
 pub fn d3d_blend_factor(factor: BlendFactor) -> D3D11_BLEND {
     match factor {
         BlendFactor::Zero => D3D11_BLEND_ZERO,
@@ -228,6 +102,19 @@ pub fn d3d_blend_factor(factor: BlendFactor) -> D3D11_BLEND {
         BlendFactor::OneMinusSrc1Color => D3D11_BLEND_INV_SRC1_COLOR,
         BlendFactor::OneMinusSrc1Alpha => D3D11_BLEND_INV_SRC1_ALPHA,
     }
+}
+
+/// Whether a blend factor reads exactly the same in a D3D11 *colour* slot.
+///
+/// Every factor but the constant-alpha pair does: D3D11's `BLEND_FACTOR` is
+/// the whole RGBA constant, so `ConstantAlpha` there would use the constant's
+/// RGB where the RHI asked for its alpha. The alpha slots stay exact and are
+/// not covered by this answer.
+pub fn d3d_blend_factor_color_exact(factor: BlendFactor) -> bool {
+    !matches!(
+        factor,
+        BlendFactor::ConstantAlpha | BlendFactor::OneMinusConstantAlpha
+    )
 }
 
 /// The blend operation, as D3D11 names it.
@@ -308,29 +195,6 @@ pub fn d3d_comparison_filter(min: FilterMode, mag: FilterMode, mip: FilterMode) 
     D3D11_FILTER(d3d_filter(min, mag, mip).0 | 0x80)
 }
 
-/// The index type, as the format D3D11's `IASetIndexBuffer` takes.
-///
-/// D3D11 has no index-format enum of its own: an index buffer's element size
-/// is given as a `DXGI_FORMAT`.
-pub fn d3d_index_format(index_type: IndexType) -> DXGI_FORMAT {
-    match index_type {
-        IndexType::U16 => DXGI_FORMAT_R16_UINT,
-        IndexType::U32 => DXGI_FORMAT_R32_UINT,
-    }
-}
-
-/// The border colour, as the four floats D3D11's sampler takes.
-pub fn d3d_border_color(color: BorderColor) -> [f32; 4] {
-    match color {
-        BorderColor::FloatTransparentBlack => [0.0, 0.0, 0.0, 0.0],
-        BorderColor::IntTransparentBlack => [0.0, 0.0, 0.0, 0.0],
-        BorderColor::FloatOpaqueBlack => [0.0, 0.0, 0.0, 1.0],
-        BorderColor::IntOpaqueBlack => [0.0, 0.0, 0.0, 1.0],
-        BorderColor::FloatOpaqueWhite => [1.0, 1.0, 1.0, 1.0],
-        BorderColor::IntOpaqueWhite => [1.0, 1.0, 1.0, 1.0],
-    }
-}
-
 /// The colour write mask, as D3D11 names it.
 pub fn d3d_color_write(mask: ColorComponentFlags) -> D3D11_COLOR_WRITE_ENABLE {
     let mut bits = 0i32;
@@ -352,6 +216,8 @@ pub fn d3d_color_write(mask: ColorComponentFlags) -> D3D11_COLOR_WRITE_ENABLE {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::graphics::PrimitiveTopology;
+    use crate::types::IndexType;
 
     #[test]
     fn a_common_format_maps_to_the_dxgi_format_of_the_same_name() {
@@ -448,6 +314,28 @@ mod tests {
         // D3D11 has no fan topology; mapping it to rank 6 would silently
         // select LINELIST_ADJ, which is not a fan.
         assert!(d3d_topology(PrimitiveTopology::TriangleFan).is_none());
+    }
+
+    #[test]
+    fn constant_alpha_is_exact_only_outside_colour_slots() {
+        use crate::pipeline::graphics::BlendFactor;
+        // D3D11 has one RGBA constant factor: the alpha slots read A and are
+        // exact, a colour slot would read RGB. The predicate is what
+        // create_blend_state uses to refuse the colour-slot case.
+        assert_eq!(
+            d3d_blend_factor(BlendFactor::ConstantAlpha),
+            D3D11_BLEND_BLEND_FACTOR
+        );
+        assert_eq!(
+            d3d_blend_factor(BlendFactor::OneMinusConstantAlpha),
+            D3D11_BLEND_INV_BLEND_FACTOR
+        );
+        assert!(!d3d_blend_factor_color_exact(BlendFactor::ConstantAlpha));
+        assert!(!d3d_blend_factor_color_exact(
+            BlendFactor::OneMinusConstantAlpha
+        ));
+        assert!(d3d_blend_factor_color_exact(BlendFactor::ConstantColor));
+        assert!(d3d_blend_factor_color_exact(BlendFactor::SrcAlpha));
     }
 
     #[test]

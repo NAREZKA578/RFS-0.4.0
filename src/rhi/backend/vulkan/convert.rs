@@ -54,7 +54,9 @@ pub(crate) fn format(fmt: Format) -> Option<vk::Format> {
         RGBA32_SINT => Vk::R32G32B32A32_SINT,
         RGBA32_SFLOAT => Vk::R32G32B32A32_SFLOAT,
         D16_UNORM => Vk::D16_UNORM,
-        D24_UNORM => Vk::D24_UNORM_S8_UINT,
+        // Depth-only, like the RHI format: the combined D24S8 silently added
+        // a stencil aspect and disagreed with utils::conversion's table.
+        D24_UNORM => Vk::X8_D24_UNORM_PACK32,
         D32_SFLOAT => Vk::D32_SFLOAT,
         D24_UNORM_S8_UINT => Vk::D24_UNORM_S8_UINT,
         D32_SFLOAT_S8_UINT => Vk::D32_SFLOAT_S8_UINT,
@@ -121,9 +123,10 @@ pub(crate) fn format(fmt: Format) -> Option<vk::Format> {
 pub(crate) fn format_from(vk_format: vk::Format) -> Option<Format> {
     use crate::types::Format::*;
     // Ordered so the unambiguous, commonly-negotiated formats are tried first.
-    const CANDIDATES: [Format; 14] = [
+    const CANDIDATES: [Format; 15] = [
         B8G8R8A8_SRGB,
         B8G8R8A8_UNORM,
+        RGBA8_SRGB,
         RGBA8_UNORM,
         RGBA8_SNORM,
         RGBA8_UINT,
@@ -170,6 +173,71 @@ pub(crate) fn buffer_usage(usage: BufferUsage) -> vk::BufferUsageFlags {
         flags |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
     }
     flags
+}
+
+/// Stages and accesses a buffer can be used at after a transfer wrote it.
+///
+/// V5: an upload ends with `TRANSFER_WRITE`, and the next use is decided by
+/// the buffer's usage flags. Missing one leaves the copy's write invisible to
+/// it, so the mapping is a union rather than a first match: one buffer can be
+/// vertex *and* storage data at the same time.
+pub(crate) fn buffer_use(usage: BufferUsage) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    // Bug №374: every shader stage that can read a buffer is named, not just
+    // vertex/fragment/compute. Geometry and tessellation are core Vulkan 1.0
+    // stages, so their bits are valid on every device. Mesh and ray-tracing
+    // stage bits are extension-gated (`VK_EXT_mesh_shader`,
+    // `VK_KHR_ray_tracing_pipeline`): naming them unconditionally would make
+    // the barrier invalid on a device without the extension, so the helper
+    // cannot include them without knowing the device's enabled extensions.
+    let shader_stages = vk::PipelineStageFlags::VERTEX_SHADER
+        | vk::PipelineStageFlags::FRAGMENT_SHADER
+        | vk::PipelineStageFlags::COMPUTE_SHADER
+        | vk::PipelineStageFlags::GEOMETRY_SHADER
+        | vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER
+        | vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER;
+    let mut stages = vk::PipelineStageFlags::empty();
+    let mut access = vk::AccessFlags::empty();
+    if usage.contains(BufferUsage::VERTEX) {
+        stages |= vk::PipelineStageFlags::VERTEX_INPUT;
+        access |= vk::AccessFlags::VERTEX_ATTRIBUTE_READ;
+    }
+    if usage.contains(BufferUsage::INDEX) {
+        stages |= vk::PipelineStageFlags::VERTEX_INPUT;
+        access |= vk::AccessFlags::INDEX_READ;
+    }
+    if usage.contains(BufferUsage::UNIFORM) {
+        stages |= shader_stages;
+        access |= vk::AccessFlags::UNIFORM_READ;
+    }
+    if usage.contains(BufferUsage::STORAGE) {
+        stages |= shader_stages;
+        access |= vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+    }
+    if usage.contains(BufferUsage::INDIRECT) {
+        stages |= vk::PipelineStageFlags::DRAW_INDIRECT;
+        access |= vk::AccessFlags::INDIRECT_COMMAND_READ;
+    }
+    if usage.contains(BufferUsage::SHADER_DEVICE_ADDRESS) {
+        stages |= shader_stages;
+        access |= vk::AccessFlags::SHADER_READ;
+    }
+    if usage.contains(BufferUsage::TRANSFER_SRC) {
+        stages |= vk::PipelineStageFlags::TRANSFER;
+        access |= vk::AccessFlags::TRANSFER_READ;
+    }
+    if usage.contains(BufferUsage::TRANSFER_DST) {
+        stages |= vk::PipelineStageFlags::TRANSFER;
+        access |= vk::AccessFlags::TRANSFER_WRITE;
+    }
+    if stages.is_empty() {
+        // No usage bits is not a legal buffer, but the barrier must still be
+        // valid: make the write visible to everything rather than nothing.
+        return (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_READ,
+        );
+    }
+    (stages, access)
 }
 
 /// Convert RHI texture usage flags to Vulkan usage flags.
@@ -581,6 +649,15 @@ pub(crate) fn shader_stage_flags(stage: crate::types::ShaderStage) -> vk::Shader
     if stage.contains(ShaderStage::COMPUTE) {
         flags |= vk::ShaderStageFlags::COMPUTE;
     }
+    if stage.contains(ShaderStage::GEOMETRY) {
+        flags |= vk::ShaderStageFlags::GEOMETRY;
+    }
+    if stage.contains(ShaderStage::TESSELLATION_CONTROL) {
+        flags |= vk::ShaderStageFlags::TESSELLATION_CONTROL;
+    }
+    if stage.contains(ShaderStage::TESSELLATION_EVALUATION) {
+        flags |= vk::ShaderStageFlags::TESSELLATION_EVALUATION;
+    }
     if stage.contains(ShaderStage::RAY_GEN) {
         flags |= vk::ShaderStageFlags::RAYGEN_KHR;
     }
@@ -722,5 +799,101 @@ pub(crate) fn stencil_op_state(state: &crate::pipeline::StencilOpState) -> vk::S
         compare_mask: state.compare_mask,
         write_mask: state.write_mask,
         reference: state.reference,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug №374: a buffer read in geometry or tessellation shading must be in
+    /// the barrier's shader scope. The scope used to name only
+    /// vertex/fragment/compute, so the dependency said the write was visible
+    /// to stages that never read it and not to the ones that do.
+    #[test]
+    fn bug_374_shader_reads_cover_geometry_and_tessellation_stages() {
+        let shader_reads = [
+            BufferUsage::UNIFORM,
+            BufferUsage::STORAGE,
+            BufferUsage::SHADER_DEVICE_ADDRESS,
+        ];
+        let stages = [
+            vk::PipelineStageFlags::VERTEX_SHADER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::GEOMETRY_SHADER,
+            vk::PipelineStageFlags::TESSELLATION_CONTROL_SHADER,
+            vk::PipelineStageFlags::TESSELLATION_EVALUATION_SHADER,
+        ];
+        for usage in shader_reads {
+            let (named, _) = buffer_use(usage);
+            for stage in stages {
+                assert!(
+                    named.contains(stage),
+                    "Bug №374: {usage:?} read in {stage:?} is not covered by \
+                     the barrier scope ({named:?})"
+                );
+            }
+        }
+    }
+
+    /// The fetch scopes stay at their own stage: adding shader stages to
+    /// vertex/index reads would widen every barrier that only moves geometry.
+    #[test]
+    fn bug_374_vertex_and_index_fetch_stay_at_vertex_input() {
+        let (stages, access) = buffer_use(BufferUsage::VERTEX | BufferUsage::INDEX);
+        assert!(stages.contains(vk::PipelineStageFlags::VERTEX_INPUT));
+        assert!(access.contains(vk::AccessFlags::VERTEX_ATTRIBUTE_READ));
+        assert!(access.contains(vk::AccessFlags::INDEX_READ));
+        assert!(!stages.contains(vk::PipelineStageFlags::FRAGMENT_SHADER));
+        assert!(!stages.contains(vk::PipelineStageFlags::GEOMETRY_SHADER));
+    }
+
+    /// Every usage bit, alone, produces a usable dependency pair; the empty
+    /// set keeps the documented all-commands fallback.
+    #[test]
+    fn bug_374_every_usage_bit_produces_a_non_empty_scope() {
+        let all = [
+            BufferUsage::TRANSFER_SRC,
+            BufferUsage::TRANSFER_DST,
+            BufferUsage::UNIFORM,
+            BufferUsage::STORAGE,
+            BufferUsage::INDEX,
+            BufferUsage::VERTEX,
+            BufferUsage::INDIRECT,
+            BufferUsage::SHADER_DEVICE_ADDRESS,
+        ];
+        for usage in all {
+            let (stages, access) = buffer_use(usage);
+            assert!(!stages.is_empty(), "{usage:?} names no stage");
+            assert!(!access.is_empty(), "{usage:?} names no access");
+        }
+        let (stages, access) = buffer_use(BufferUsage::empty());
+        assert_eq!(stages, vk::PipelineStageFlags::ALL_COMMANDS);
+        assert_eq!(access, vk::AccessFlags::MEMORY_READ);
+    }
+
+    /// The surface picks its format; the RHI has to describe it back. The
+    /// forward table knew `RGBA8_SRGB` but the round-trip candidate list did
+    /// not, so an `R8G8B8A8_SRGB` surface came back as `None` and the window
+    /// could not open even though the format was expressible.
+    #[test]
+    fn an_srgb_surface_format_round_trips_back() {
+        use crate::types::Format;
+        assert_eq!(
+            format_from(vk::Format::R8G8B8A8_SRGB),
+            Some(Format::RGBA8_SRGB)
+        );
+        assert_eq!(
+            format_from(vk::Format::B8G8R8A8_SRGB),
+            Some(Format::B8G8R8A8_SRGB)
+        );
+        // The non-sRGB sibling still round-trips to its own format.
+        assert_eq!(
+            format_from(vk::Format::R8G8B8A8_UNORM),
+            Some(Format::RGBA8_UNORM)
+        );
+        // An unknown code stays None rather than a near-miss.
+        assert_eq!(format_from(vk::Format::R64_UINT), None);
     }
 }

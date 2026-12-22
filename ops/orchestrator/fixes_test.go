@@ -337,6 +337,9 @@ func TestSupervisorHelperChild(t *testing.T) {
 		time.Sleep(60 * time.Second)
 	case "exit0":
 		// Exits immediately with code 0.
+	case "exit1":
+		// Exits immediately with a non-zero code.
+		os.Exit(3)
 	case "longline":
 		// One 200 KB line: bufio.Scanner's 64 KB cap would have dropped it.
 		fmt.Println(strings.Repeat("x", 200000))
@@ -351,6 +354,15 @@ func TestSupervisorHelperChild(t *testing.T) {
 		gc.Stdout = os.Stdout
 		gc.Stderr = os.Stderr
 		_ = gc.Run()
+	case "exit1_hold_pipe":
+		// Die with a non-zero code while a grandchild keeps the stdout
+		// handle open: cmd.Wait cannot return yet, but the process is gone,
+		// and Start must not call that a success.
+		gc := exec.Command("cmd", "/c", "ping", "-n", "3", "127.0.0.1")
+		gc.Stdout = os.Stdout
+		gc.Stderr = os.Stderr
+		_ = gc.Start()
+		os.Exit(3)
 	case "echo":
 		// Three lines, first one delayed so the parent can subscribe a
 		// watcher before any output exists.
@@ -461,11 +473,155 @@ func TestFix765GrandchildKeepsPipesOpen(t *testing.T) {
 		_, ok := sup.instances["wrapper"]
 		return !ok
 	})
-	if !fileMissing(sup.PIDFile("wrapper")) {
-		t.Error("PID file of a dead server should be removed despite the held pipe")
-	}
+	waitFor(t, 6*time.Second, "PID file removed despite the held pipe", func() bool {
+		return fileMissing(sup.PIDFile("wrapper"))
+	})
 	if s := out.String(); !strings.Contains(s, "exited") {
 		t.Errorf("output should report the exit, got:\n%s", s)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Start must not report a success it does not have
+// ---------------------------------------------------------------------------
+
+// The process dies at once with a non-zero code, but a grandchild keeps the
+// stdout handle open, so cmd.Wait cannot return within the liveness grace.
+// Liveness is still checkable, and "started" would be a lie.
+func TestStartDoesNotReportSuccessForADeadProcessWithAHeldPipe(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("the grandchild probe spawns cmd.exe")
+	}
+	out := &syncBuffer{}
+	sup, err := New("", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup.SetOutput(out)
+	t.Cleanup(func() { sup.Close() })
+
+	p := helperProfile(t, "dying", "exit1_hold_pipe")
+	err = sup.Start("dying", &p)
+	if err == nil {
+		t.Fatal("Start reported success for a process that already exited")
+	}
+	if !strings.Contains(err.Error(), "exited immediately") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// A taken control port is named before the process is spawned, instead of
+// being discovered as an opaque immediate exit after "started".
+func TestStartRefusesAnOccupiedControlPort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	out := &syncBuffer{}
+	sup, err := New("", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup.SetOutput(out)
+	t.Cleanup(func() { sup.Close() })
+
+	p := helperProfile(t, "busy", "hang")
+	p.ControlPort = uint16(port)
+	err = sup.Start("busy", &p)
+	if err == nil {
+		t.Fatal("Start accepted an occupied control port")
+	}
+	if !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// An unchanged profile must not be rewritten: `start` saves before launching,
+// and UpdatedAt is the "last changed" stamp, not "last touched".
+func TestSavingAnUnchangedProfileDoesNotRewriteIt(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	p := DefaultProfile("same", "server.exe")
+	if err := store.Save(p); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	first, err := store.Load("same")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	path := filepath.Join(dir, "same.json")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if err := store.Save(first); err != nil {
+		t.Fatalf("second Save: %v", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat after: %v", err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Error("an unchanged profile was rewritten")
+	}
+	second, err := store.Load("same")
+	if err != nil {
+		t.Fatalf("Load after: %v", err)
+	}
+	if !second.UpdatedAt.Equal(first.UpdatedAt) {
+		t.Error("an unchanged save changed updated_at")
+	}
+
+	first.Tags = append(first.Tags, "changed")
+	time.Sleep(20 * time.Millisecond)
+	if err := store.Save(first); err != nil {
+		t.Fatalf("changed Save: %v", err)
+	}
+	third, err := store.Load("same")
+	if err != nil {
+		t.Fatalf("Load changed: %v", err)
+	}
+	if !third.UpdatedAt.After(first.UpdatedAt) {
+		t.Error("a changed profile must be stamped")
+	}
+}
+
+func TestStaleBinaryWarning(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "server.exe")
+	if err := os.WriteFile(bin, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(bin, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if warning := staleBinaryWarning(bin, dir); warning != "" {
+		t.Fatalf("no sources should mean no warning, got %q", warning)
+	}
+	source := filepath.Join(dir, "main.rs")
+	if err := os.WriteFile(source, []byte("fn main() {}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if warning := staleBinaryWarning(bin, dir); warning == "" {
+		t.Fatal("a source newer than the binary must warn")
+	}
+	future := time.Now().Add(time.Minute)
+	if err := os.Chtimes(bin, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if warning := staleBinaryWarning(bin, dir); warning != "" {
+		t.Fatalf("a rebuilt binary must not warn, got %q", warning)
 	}
 }
 
@@ -697,7 +853,16 @@ func TestFix769LongLineSurvives(t *testing.T) {
 	if err := sup.Start("longline", &p); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	shrinkStopTimeout(t, sup, "longline", 500*time.Millisecond)
+	// The child may already have exited (and been reaped) by now; shrink the
+	// stop timeout only if it is still registered.
+	sup.mu.RLock()
+	inst := sup.instances["longline"]
+	sup.mu.RUnlock()
+	if inst != nil {
+		inst.mu.Lock()
+		inst.stopTimeout = 500 * time.Millisecond
+		inst.mu.Unlock()
+	}
 
 	waitFor(t, 5*time.Second, "longline reap", func() bool {
 		sup.mu.RLock()
@@ -836,7 +1001,9 @@ func TestFix771StopDetachedTimeoutKeepsRecord(t *testing.T) {
 
 	tokenPath := writeTokenFile(t, dir, "tok-detach")
 	p := helperProfile(t, "detach-me", "hang")
-	p.ControlPort = mock.port()
+	// The child is this test binary, not a server: it never binds a control
+	// port, so it starts without one. The mock stands in for that port only
+	// for the stop below.
 	p.TokenFile = tokenPath
 
 	info, err := sup.StartDetached("detach-me", &p, "")
@@ -859,6 +1026,7 @@ func TestFix771StopDetachedTimeoutKeepsRecord(t *testing.T) {
 
 	// The mock happily answers `stop`, but the child ignores it and keeps
 	// hanging: the timeout must surface as an error, not as success.
+	p.ControlPort = mock.port()
 	err = sup.StopDetached(&p, 1*time.Second)
 	if err == nil {
 		t.Fatal("StopDetached should report a still-running server as an error")
@@ -905,8 +1073,14 @@ func TestFix775ReadPIDRejectsMismatchedAndDead(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "PID reuse") {
 		t.Errorf("error should mention PID reuse, got: %v", err)
 	}
+	// ReadPID is a reader: it must not delete a record another start could
+	// own. The explicit cleanup does remove it, under the start lock.
+	if fileMissing(sup.PIDFile("mine")) {
+		t.Error("ReadPID itself must not remove the record")
+	}
+	sup.RemoveStalePID("mine")
 	if !fileMissing(sup.PIDFile("mine")) {
-		t.Error("rejected PID file should be removed")
+		t.Error("RemoveStalePID should remove a rejected PID file")
 	}
 
 	// Legacy records without a start timestamp keep the alive-only check.
@@ -925,17 +1099,22 @@ func TestFix775ReadPIDRejectsMismatchedAndDead(t *testing.T) {
 		t.Errorf("legacy record pid = %d, want %d", rec.PID, os.Getpid())
 	}
 
-	// A dead process is rejected and its record removed.
+	// A dead process is rejected; its record is removed by the explicit
+	// cleanup (a detached server has no monitor to do it), not by ReadPID.
 	p := helperProfile(t, "short", "exit0")
 	if _, err := sup.StartDetached("short", &p, ""); err != nil {
 		t.Fatalf("StartDetached: %v", err)
 	}
-	waitFor(t, 5*time.Second, "short child to die and its record to go", func() bool {
+	waitFor(t, 5*time.Second, "short child to die", func() bool {
 		_, err := sup.ReadPID("short")
 		return err != nil
 	})
+	if fileMissing(sup.PIDFile("short")) {
+		t.Error("ReadPID must leave the dead record for the locked cleanup")
+	}
+	sup.RemoveStalePID("short")
 	if !fileMissing(sup.PIDFile("short")) {
-		t.Error("PID file of a dead process should be removed")
+		t.Error("PID file of a dead process should be removed by RemoveStalePID")
 	}
 }
 
@@ -1114,26 +1293,34 @@ func TestFix776UnhealthyAutoRestartHonorsLimit(t *testing.T) {
 
 	sup.mu.RLock()
 	total := sup.restartTotals["sick"]
+	secondPID := 0
+	if cur, ok := sup.instances["sick"]; ok {
+		secondPID = cur.PID
+	}
 	sup.mu.RUnlock()
 	if total != 1 {
 		t.Errorf("restartTotals = %d, want 1", total)
 	}
+	if secondPID == 0 || secondPID == firstPID {
+		t.Fatalf("the restarted instance should have a new PID, got %d (first %d)", secondPID, firstPID)
+	}
 
 	// The second instance is unhealthy too, but the cumulative limit of 1
-	// must stop the cycle instead of restarting forever.
+	// must stop the cycle instead of restarting forever: after a wait no
+	// third process may appear.
 	time.Sleep(1500 * time.Millisecond)
 	sup.mu.RLock()
 	cur, ok := sup.instances["sick"]
-	secondPID := 0
+	thirdPID := 0
 	if ok {
-		secondPID = cur.PID
+		thirdPID = cur.PID
 	}
 	sup.mu.RUnlock()
-	if !ok || secondPID == 0 {
+	if !ok || thirdPID == 0 {
 		t.Fatal("the (unhealthy) second instance should still be registered")
 	}
-	if secondPID == firstPID {
-		t.Error("a third process appeared despite MaxRestarts=1")
+	if thirdPID != secondPID {
+		t.Errorf("a third process appeared despite MaxRestarts=1: pid %d -> %d", secondPID, thirdPID)
 	}
 	got := out.String()
 	if !strings.Contains(got, "unhealthy after 1 failed health checks") {
@@ -1487,5 +1674,299 @@ func TestFix789ExecReachesDetachedProfile(t *testing.T) {
 	}, StateRunning)
 	if out := captureStdout(t, func() error { return sup.Exec("managed789", "status", nil) }); !strings.Contains(out, `"state":"running"`) {
 		t.Errorf("managed Exec output = %q, want the status JSON", out)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// №378: start lock ownership, dead-PID kill
+// ---------------------------------------------------------------------------
+
+// TestFix378StartLockReleaseKeepsAForeignLock: release must never infer
+// ownership from the lock file's content. An empty or half-written record is
+// exactly what a competitor's lock looks like between its create and its
+// record write; the old release read the file, treated "unreadable" as
+// "mine" and removed it.
+func TestFix378StartLockReleaseKeepsAForeignLock(t *testing.T) {
+	dir := t.TempDir()
+	sup, err := New("", dir, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	lock, err := sup.acquireStartLock("kept")
+	if err != nil {
+		t.Fatalf("acquireStartLock: %v", err)
+	}
+	// Another owner replaced the record while our lock was held (the old
+	// stale-steal path allowed that) and has not finished writing it yet.
+	if err := os.WriteFile(lock.path, nil, 0o600); err != nil {
+		t.Fatalf("blanking the lock record: %v", err)
+	}
+	lock.release()
+
+	if _, err := os.Stat(lock.path); err != nil {
+		t.Fatalf("release removed a lock it did not own: %v", err)
+	}
+}
+
+// TestFix378StartLockIsExclusive pins that the start lock is real mutual
+// exclusion: a second acquirer is refused while the first holds it, and the
+// lock is free again after release.
+func TestFix378StartLockIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	sup, err := New("", dir, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	first, err := sup.acquireStartLock("one")
+	if err != nil {
+		t.Fatalf("first acquireStartLock: %v", err)
+	}
+	if _, err := sup.acquireStartLock("one"); err == nil {
+		first.release()
+		t.Fatal("a second start lock was granted while the first was held")
+	}
+	first.release()
+	second, err := sup.acquireStartLock("one")
+	if err != nil {
+		t.Fatalf("the lock must be free after release: %v", err)
+	}
+	second.release()
+}
+
+// TestFix378KillDeadProcessIsNotAnError: the process can die between the
+// caller's liveness check and the kill. That must read as success - the goal,
+// "process gone", already holds - not as an OpenProcess/TerminateProcess
+// failure on a corpse.
+func TestFix378KillDeadProcessIsNotAnError(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cmd := exec.Command(exe, helperChildArgs()...)
+	cmd.Env = append(os.Environ(), "RFS_SUPERVISOR_CHILD=exit0")
+	startedAt := time.Now()
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting helper child: %v", err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("helper child: %v", err)
+	}
+
+	if err := killProcess(cmd.Process.Pid, startedAt); err != nil {
+		t.Fatalf("killing an already dead process must not error, got: %v", err)
+	}
+}
+
+// TestFix378StartRefusesDetachedOwner: a detached server from a previous run
+// owns the profile through its PID record. A managed start must refuse instead
+// of spawning a second server and overwriting the record - the old Start never
+// looked at the PID file.
+func TestFix378StartRefusesDetachedOwner(t *testing.T) {
+	sup, err := New("", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { sup.Close() })
+
+	p := helperProfile(t, "shared", "hang")
+	info, err := sup.StartDetached("shared", &p, "")
+	if err != nil {
+		t.Fatalf("StartDetached: %v", err)
+	}
+	t.Cleanup(func() { _ = sup.KillDetached("shared") })
+
+	if err := sup.Start("shared", &p); err == nil {
+		t.Fatal("Start must refuse while a detached server owns the profile")
+	}
+	rec, err := sup.ReadPID("shared")
+	if err != nil {
+		t.Fatalf("the detached record must survive a refused start: %v", err)
+	}
+	if rec.PID != info.PID {
+		t.Errorf("PID record = %d, want the detached server %d", rec.PID, info.PID)
+	}
+}
+
+// TestFix378MergeEnvOverridesInsteadOfDuplicating: appending the profile env
+// after os.Environ() left two entries for one name, and on Unix the first
+// (inherited) one wins. The merged environment has exactly one entry per
+// name, carrying the profile's value.
+func TestFix378MergeEnvOverridesInsteadOfDuplicating(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "RFS_TEST_VALUE=inherited", "HOME=/tmp"}
+	merged := mergeEnv(base, map[string]string{"RFS_TEST_VALUE": "profile", "RFS_TEST_NEW": "added"})
+
+	counts := map[string]int{}
+	values := map[string]string{}
+	for _, kv := range merged {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", kv)
+		}
+		counts[name]++
+		values[name] = value
+	}
+	if counts["RFS_TEST_VALUE"] != 1 {
+		t.Errorf("RFS_TEST_VALUE appears %d times, want 1 (no duplicate)", counts["RFS_TEST_VALUE"])
+	}
+	if values["RFS_TEST_VALUE"] != "profile" {
+		t.Errorf("RFS_TEST_VALUE = %q, want the profile override", values["RFS_TEST_VALUE"])
+	}
+	if values["RFS_TEST_NEW"] != "added" {
+		t.Errorf("RFS_TEST_NEW = %q, want added", values["RFS_TEST_NEW"])
+	}
+	if values["PATH"] != "/usr/bin" || values["HOME"] != "/tmp" {
+		t.Errorf("inherited entries must survive: %v", merged)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// stop intent vs. the monitor exit path
+// ---------------------------------------------------------------------------
+
+// TestStopIntentSuppressesALateRestart covers the race window between the
+// monitor removing the instance and inserting the pending restart: Stop finds
+// neither, returns ErrNotRunning, but its intent is on record and the late
+// scheduleRestart must refuse the profile instead of resurrecting it.
+func TestStopIntentSuppressesALateRestart(t *testing.T) {
+	out := &syncBuffer{}
+	sup, err := New("", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup.SetOutput(out)
+	t.Cleanup(func() { sup.Close() })
+
+	p := helperProfile(t, "ghost", "exit0")
+	p.AutoRestart = true
+	p.MaxRestarts = 5
+	p.RestartDelay = 50 * time.Millisecond
+
+	// Exactly what Stop sees in the window: no instance, no pending.
+	if err := sup.Stop("ghost"); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Stop in the exit window = %v, want ErrNotRunning", err)
+	}
+	if !sup.stopIntentSet("ghost") {
+		t.Fatal("Stop must record its intent even when nothing is registered")
+	}
+
+	// The monitor's late exit path.
+	sup.scheduleRestart("ghost", p, nil, out)
+
+	sup.mu.RLock()
+	_, pending := sup.pending["ghost"]
+	total := sup.restartTotals["ghost"]
+	sup.mu.RUnlock()
+	if pending {
+		t.Error("a pending restart was inserted despite the stop intent")
+	}
+	if total != 0 {
+		t.Errorf("restartTotals = %d, want 0", total)
+	}
+	time.Sleep(120 * time.Millisecond) // well past the restart delay
+	if sup.IsRunning("ghost") {
+		t.Error("the profile came back despite the stop intent")
+	}
+	if s := out.String(); !strings.Contains(s, "cancelled") {
+		t.Errorf("output should report the suppressed restart, got:\n%s", s)
+	}
+}
+
+// TestStopIntentWinsOverTheDelayTimer: the restart delay may fire before the
+// cancellation is observed. The take step re-checks the intent under the
+// supervisor lock, so the restart still must not claim the profile.
+func TestStopIntentWinsOverTheDelayTimer(t *testing.T) {
+	out := &syncBuffer{}
+	sup, err := New("", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup.SetOutput(out)
+	t.Cleanup(func() { sup.Close() })
+
+	p := helperProfile(t, "ghost", "exit0")
+	p.AutoRestart = true
+	p.MaxRestarts = 5
+	// Long enough that the intent is set while the scheduler still sleeps,
+	// even on a loaded machine; the take step is what the test targets.
+	p.RestartDelay = 1 * time.Second
+
+	go sup.scheduleRestart("ghost", p, nil, out)
+	waitFor(t, 2*time.Second, "pending restart to appear", func() bool {
+		sup.mu.RLock()
+		defer sup.mu.RUnlock()
+		return sup.pending["ghost"] != nil
+	})
+	sup.requestStop("ghost")
+
+	waitFor(t, 2*time.Second, "pending restart to be removed", func() bool {
+		sup.mu.RLock()
+		defer sup.mu.RUnlock()
+		return sup.pending["ghost"] == nil
+	})
+	sup.mu.RLock()
+	total := sup.restartTotals["ghost"]
+	sup.mu.RUnlock()
+	if total != 0 {
+		t.Errorf("restartTotals = %d, want 0", total)
+	}
+	if sup.IsRunning("ghost") {
+		t.Error("the profile came back after the delay fired")
+	}
+}
+
+// TestRestartUnhealthyHonoursStopIntent: the unhealthy path must not restart a
+// profile the operator stopped, even if its health threshold trips afterwards.
+func TestRestartUnhealthyHonoursStopIntent(t *testing.T) {
+	out := &syncBuffer{}
+	sup, err := New("", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup.SetOutput(out)
+	t.Cleanup(func() { sup.Close() })
+
+	p := Profile{Name: "sick", AutoRestart: true, MaxRestarts: 5}
+	inst := registerMockInstance(sup, "sick", p, StateUnhealthy)
+	sup.requestStop("sick")
+
+	sup.restartUnhealthy("sick", p, inst, out, 3)
+
+	sup.mu.RLock()
+	total := sup.restartTotals["sick"]
+	sup.mu.RUnlock()
+	if total != 0 {
+		t.Errorf("restartTotals = %d, want 0 after an explicit stop", total)
+	}
+	inst.mu.RLock()
+	state := inst.State
+	inst.mu.RUnlock()
+	if state != StateUnhealthy {
+		t.Errorf("state = %v, want the instance left untouched", state)
+	}
+}
+
+// TestStartClearsStopIntent: an explicit Start is the newer intent and must
+// lift the suppression, otherwise a profile could never be started again
+// after a Stop in this supervisor.
+func TestStartClearsStopIntent(t *testing.T) {
+	sup, err := New("", t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { sup.Close() })
+
+	p := helperProfile(t, "revive", "hang")
+	if err := sup.Stop("revive"); !errors.Is(err, ErrNotRunning) {
+		t.Fatalf("Stop on a stopped profile = %v, want ErrNotRunning", err)
+	}
+	if !sup.stopIntentSet("revive") {
+		t.Fatal("Stop must record the intent")
+	}
+	if err := sup.Start("revive", &p); err != nil {
+		t.Fatalf("Start after Stop: %v", err)
+	}
+	shrinkStopTimeout(t, sup, "revive", 500*time.Millisecond)
+	if sup.stopIntentSet("revive") {
+		t.Error("an explicit Start must clear the stop intent")
 	}
 }

@@ -171,10 +171,15 @@ impl Texture {
     /// and no memory to own — the swapchain owns both — so this exists purely to
     /// let a presentation image be used wherever a `Texture` is expected, which
     /// is what building a render pass on a swapchain image needs.
-    pub(crate) fn adopt_backend_image(
+    ///
+    /// Public because the render layer owns the presentation loop: it holds
+    /// the swapchain's raw handles and needs a typed view to clear or draw
+    /// into them before the render graph exists.
+    pub fn adopt_backend_image(
         width: u32,
         height: u32,
         format: Format,
+        dimensions: crate::types::TextureDimensions,
         image: u64,
         image_view: u64,
     ) -> (Self, TextureView) {
@@ -188,6 +193,10 @@ impl Texture {
                 format,
                 usage: TextureUsage::COLOR_ATTACHMENT,
                 sample_count: crate::types::SampleCount::X1,
+                // Carried explicitly: defaulting it described an adopted 1D
+                // image as 2D, and the view built from the texture then
+                // disagreed with the image.
+                dimensions,
                 ..Default::default()
             },
             backend: Some(GpuResource {
@@ -295,7 +304,10 @@ impl Texture {
     /// callers can distinguish an invalid index from the last valid mip level
     /// (bug №229: clamping silently hid the error).
     pub fn mip_size(&self, mip: u32) -> (u32, u32, u32) {
-        if mip >= self.desc.mip_levels {
+        // A shift of 32 or more is undefined for a u32 and panics in a debug
+        // build. A texture declaring that many mips has no texels left there
+        // anyway, so report "nothing" rather than crashing.
+        if mip >= self.desc.mip_levels || mip >= u32::BITS {
             return (0, 0, 0);
         }
         (
@@ -393,8 +405,12 @@ impl Texture {
             texture: self.clone(),
             format: None,
             view_type,
+            // What the image actually has: a stencil-only format (S8_UINT)
+            // has no depth aspect, and a colour aspect is invalid for it.
             aspects: if self.desc.format.is_depth() {
                 TextureAspectFlags::DEPTH
+            } else if self.desc.format.is_stencil() {
+                TextureAspectFlags::STENCIL
             } else {
                 TextureAspectFlags::COLOR
             },
@@ -665,6 +681,26 @@ pub enum TextureLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stencil-only format has no depth aspect, and a colour aspect is
+    /// invalid for it, so the default view must name the stencil one.
+    #[test]
+    fn the_default_view_names_the_stencil_aspect_of_a_stencil_format() {
+        let texture = Texture::new(TextureDesc {
+            width: 4,
+            height: 4,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            format: Format::S8_UINT,
+            usage: TextureUsage::DEPTH_STENCIL_ATTACHMENT,
+            ..Default::default()
+        });
+        assert_eq!(
+            texture.create_default_view().desc().aspects,
+            TextureAspectFlags::STENCIL
+        );
+    }
     use crate::types::{
         Format, SampleCount, SharingMode, TextureAspectFlags, TextureDimensions, TextureUsage,
     };
@@ -697,6 +733,19 @@ mod tests {
         assert_eq!(tex.mip_size(2), (16, 8, 1));
         assert_eq!(tex.mip_size(3), (0, 0, 0));
         assert_eq!(tex.mip_size(u32::MAX), (0, 0, 0));
+    }
+
+    /// A descriptor that bypassed `validate` can declare 32+ mips; shifting a
+    /// u32 by that much panicked in debug builds.
+    #[test]
+    fn mip_size_beyond_the_bit_width_is_zero_not_a_panic() {
+        let tex = Texture::new(TextureDesc {
+            mip_levels: 40,
+            ..valid_desc()
+        });
+        assert_eq!(tex.mip_size(31), (1, 1, 1));
+        assert_eq!(tex.mip_size(32), (0, 0, 0));
+        assert_eq!(tex.mip_size(39), (0, 0, 0));
     }
 
     #[test]

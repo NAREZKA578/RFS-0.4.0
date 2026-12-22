@@ -36,8 +36,10 @@ pub struct UiGlyph {
     pub atlas_rect: [f32; 4],
     /// Offset from the pen to the top-left of the drawn pixels.
     ///
-    /// Negative on the left is normal: a `j` hangs left of the pen, and some
-    /// faces have a negative left side bearing.
+    /// X is rightwards, Y is UP from the baseline: `place_line` subtracts it
+    /// from the ascent, which is what `TtfFace` produces. Negative on the
+    /// left is normal: a `j` hangs left of the pen, and some faces have a
+    /// negative left side bearing.
     pub offset: [f32; 2],
     /// Size of the drawn pixels.
     pub size: [f32; 2],
@@ -171,12 +173,15 @@ pub fn measure(text: &str, font: &dyn UiFont, style: &UiTextStyle) -> f32 {
     let mut width = 0.0;
     let mut previous: Option<char> = None;
     for ch in text.chars() {
-        if let Some(prev) = previous {
-            width += font.kerning(prev, ch) * scale;
-        }
+        // Kerning only for a glyph that will be drawn: `place_line` skips a
+        // missing glyph entirely, so measuring its pair made the width
+        // disagree with the laid-out run.
         let Some(glyph) = font.glyph(ch).or_else(|| font.fallback_glyph(ch)) else {
             continue;
         };
+        if let Some(prev) = previous {
+            width += font.kerning(prev, ch) * scale;
+        }
         width += glyph.advance * scale;
         previous = Some(ch);
     }
@@ -447,14 +452,16 @@ impl UiBlockFont {
 
 impl UiFont for UiBlockFont {
     fn glyph(&self, ch: char) -> Option<UiGlyph> {
-        let cell = self.cell(ch)?;
-        // A 16x16 grid over the atlas, each cell one texel.
+        let index = self.cell(ch)?;
+        // A 16x16 grid over the atlas. The UiFont contract is texels, and the
+        // builder divides by the atlas width: returning normalized UV here made
+        // every glyph sample the top-left 1/256 of the atlas.
         let cols = 16.0;
-        let u = (cell % cols) / cols;
-        let v = (cell / cols).floor() / cols;
-        let w = 1.0 / cols;
+        let cell = self.atlas_size / cols;
+        let x = (index % cols) * cell;
+        let y = (index / cols).floor() * cell;
         Some(UiGlyph {
-            atlas_rect: [u, v, u + w, v + w],
+            atlas_rect: [x, y, x + cell, y + cell],
             offset: [0.0, 0.0],
             size: [self.advance * 0.75, self.ascent * 0.75],
             advance: self.advance,

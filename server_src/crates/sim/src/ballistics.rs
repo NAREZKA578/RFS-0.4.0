@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const GRAVITY: f32 = 9.81;
-pub const WATER_DENSITY: f32 = 1025.0;
+pub const WATER_DENSITY: f32 = rfs_core::ocean::SEAWATER_DENSITY_KG_PER_M3;
 pub const AIR_DENSITY: f32 = 1.225;
 pub const DRAG_COEFFICIENT_SPHERE: f32 = 0.47;
 pub const DRAG_COEFFICIENT_STREAM: f32 = 0.04;
@@ -211,6 +211,22 @@ impl ProjectileConfig {
             ProjectileType::DepthCharge => Self::depth_charge(),
         }
     }
+
+    /// Upper bound on flight time, derived from this round's own range and
+    /// muzzle speed with a 2x margin.
+    ///
+    /// Bug №1038: the tick hardcoded 12 s for every round, which cut slow ones
+    /// far short of their declared range — a torpedo at 50 m/s lived 600 m of
+    /// its 10 km. The lifetime is a safety net; `max_range` and coming to rest
+    /// still retire a shell first.
+    pub fn flight_lifetime(&self) -> f32 {
+        let speed = self.initial_velocity;
+        let range = self.max_range;
+        if !speed.is_finite() || speed <= 0.0 || !range.is_finite() || range <= 0.0 {
+            return 12.0;
+        }
+        (range / speed * 2.0).clamp(1.0, 600.0)
+    }
 }
 
 pub struct BallisticsCalculator {
@@ -335,15 +351,16 @@ impl BallisticsCalculator {
         (new_pos, new_vel)
     }
 
-    fn calculate_drag(&self, speed: f32, config: &ProjectileConfig) -> f32 {
+    /// Quadratic drag in one medium. The medium is the caller's, never the
+    /// projectile's: a torpedo fired into the air is still in air, and the
+    /// water density belongs to `simulate_underwater` alone.
+    fn drag_in_medium(&self, speed: f32, config: &ProjectileConfig, density: f32) -> f32 {
         let area = (config.diameter * 0.5).powi(2) * std::f32::consts::PI;
-        let density = if config.projectile_type == ProjectileType::Torpedo {
-            self.config.water_density
-        } else {
-            self.config.air_density
-        };
-
         0.5 * density * speed * speed * config.drag_coefficient * area
+    }
+
+    fn calculate_drag(&self, speed: f32, config: &ProjectileConfig) -> f32 {
+        self.drag_in_medium(speed, config, self.config.air_density)
     }
 
     pub fn calculate_penetration(
@@ -532,8 +549,7 @@ impl BallisticsCalculator {
     }
 
     fn calculate_drag_underwater(&self, speed: f32, config: &ProjectileConfig) -> f32 {
-        let area = (config.diameter * 0.5).powi(2) * std::f32::consts::PI;
-        0.5 * self.config.water_density * speed * speed * config.drag_coefficient * area * 10.0
+        self.drag_in_medium(speed, config, self.config.water_density) * 10.0
     }
 
     /// Both ideal (drag-free) arcs that hit `to` from `from`.
@@ -583,7 +599,12 @@ impl BallisticsCalculator {
         }
         let sqrt_disc = discriminant.max(0.0).sqrt();
 
-        let yaw = dz.atan2(dx);
+        // The fleet's yaw convention (station::calculate_fire_direction,
+        // BallisticSolution::direction): forward = (sin yaw, 0, cos yaw), so the
+        // bearing of a displacement is atan2(x, z), not atan2(z, x). The old
+        // pair swapped the horizontal axes: the solution priced its arc along a
+        // direction 90° off the target's real bearing.
+        let yaw = dx.atan2(dz);
         let roots = [
             (v0_sq - sqrt_disc) / (g * horizontal_dist),
             (v0_sq + sqrt_disc) / (g * horizontal_dist),
@@ -603,7 +624,14 @@ impl BallisticsCalculator {
             if !time_of_flight.is_finite() || time_of_flight < 0.0 {
                 continue;
             }
-            let max_height = from.y + (v0 * pitch.sin()).powi(2) / (2.0 * g);
+            let vertical = v0 * pitch.sin();
+            // A descending shot never rises above its muzzle: the old formula
+            // squared the vertical speed and always reported a positive apex.
+            let max_height = if vertical > 0.0 {
+                from.y + vertical * vertical / (2.0 * g)
+            } else {
+                from.y
+            };
             solutions.push(BallisticSolution {
                 arc: if index == 0 {
                     BallisticArc::Low
@@ -690,6 +718,45 @@ impl BallisticSolution {
 mod tests {
     use super::*;
 
+    /// Bug №1038: the flight lifetime must cover the round's declared range.
+    /// The fixed 12 s gave a torpedo only 600 m of its 10 km.
+    #[test]
+    fn a_rounds_lifetime_covers_its_declared_range() {
+        for kind in [
+            ProjectileType::Cannonball,
+            ProjectileType::ExplosiveShell,
+            ProjectileType::ArmorPiercing,
+            ProjectileType::ChainShot,
+            ProjectileType::GrapeShot,
+            ProjectileType::Torpedo,
+            ProjectileType::DepthCharge,
+        ] {
+            let config = ProjectileConfig::for_type(kind);
+            let ideal = config.max_range / config.initial_velocity;
+            assert!(
+                config.flight_lifetime() >= ideal,
+                "{kind:?}: lifetime {} shorter than the ideal flight {ideal}",
+                config.flight_lifetime()
+            );
+            assert!(config.flight_lifetime() <= 600.0);
+        }
+        let torpedo = ProjectileConfig::for_type(ProjectileType::Torpedo);
+        assert!(
+            torpedo.flight_lifetime() > 12.0,
+            "the old fixed 12 s cut the torpedo short"
+        );
+
+        let broken = ProjectileConfig {
+            initial_velocity: 0.0,
+            ..ProjectileConfig::cannonball()
+        };
+        assert_eq!(
+            broken.flight_lifetime(),
+            12.0,
+            "a degenerate config keeps the old guard"
+        );
+    }
+
     /// Bug №193: these configs were correct and completely unread. A torpedo's
     /// declared 5000 damage never reached a projectile, because the station
     /// returned a hardcoded 100 instead. `for_type` is now the answer.
@@ -737,6 +804,27 @@ mod tests {
                 "{projectile_type:?} resolved to a config tagged as something else"
             );
         }
+    }
+
+    /// Regression: `calculate_drag` picked water density for every torpedo,
+    /// but it is the AIR integrator — a torpedo in flight was decelerated by
+    /// sea water. The medium belongs to the integrator, not to the round.
+    #[test]
+    fn a_torpedo_in_air_drags_as_air_not_as_water() {
+        let calculator = BallisticsCalculator::new(BallisticsConfig::default());
+        let torpedo = ProjectileConfig::for_type(ProjectileType::Torpedo);
+        let speed = 100.0;
+        let expected = calculator.drag_in_medium(speed, &torpedo, calculator.config.air_density);
+        assert!(
+            (calculator.calculate_drag(speed, &torpedo) - expected).abs() < 1e-3,
+            "air drag used the wrong medium: {} vs {expected}",
+            calculator.calculate_drag(speed, &torpedo)
+        );
+        assert!(
+            calculator.calculate_drag(speed, &torpedo)
+                < calculator.calculate_drag_underwater(speed, &torpedo),
+            "air drag must be far below the underwater drag"
+        );
     }
 
     /// The declared values are distinct per type, so a wrong arm cannot pass by
@@ -834,9 +922,20 @@ mod tests {
                 solution.arc,
                 predicted_y
             );
+            // The target sits on +X, so the fleet bearing is +90° (atan2(x, z))
+            // and the solution's own direction must point at it. The old
+            // convention was atan2(z, x) and this test pinned yaw ≈ 0, i.e. a
+            // shot aimed at +Z for a target dead ahead on +X.
             assert!(
-                solution.yaw.abs() < 1e-6,
-                "{:?} arc aimed off the target's bearing",
+                (solution.yaw - core::f32::consts::FRAC_PI_2).abs() < 1e-4,
+                "{:?} arc aimed off the target's bearing: yaw {}",
+                solution.arc,
+                solution.yaw
+            );
+            let direction = solution.direction();
+            assert!(
+                direction.x > 0.0 && direction.z.abs() < 1e-3,
+                "{:?} arc's direction does not point at +X: {direction:?}",
                 solution.arc
             );
         }
@@ -854,6 +953,14 @@ mod tests {
             downhill.iter().any(|solution| solution.pitch < 0.0),
             "a downhill target had no downward arc: {downhill:?}"
         );
+        for solution in &downhill {
+            if solution.pitch < 0.0 {
+                assert_eq!(
+                    solution.max_height, 0.0,
+                    "a descending arc reported an apex above the muzzle"
+                );
+            }
+        }
 
         let unreachable = calculator.solve_ballistic_arcs(
             Vec3f::ZERO,

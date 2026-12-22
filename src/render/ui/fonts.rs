@@ -33,6 +33,7 @@
 //! existing layout constants expect.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::rhi::ui::bitmap_font::CELL as BITMAP_CELL;
 use crate::rhi::ui::renderer::UiRenderer;
@@ -56,30 +57,96 @@ const NATURAL_SIZE: f32 = 48.0;
 /// Glyph grid columns. 167 codepoints fill 11 rows.
 const GLYPH_COLS: usize = 16;
 /// One glyph's atlas cell, padding included. The ink budget inside is
-/// 48×56 px — plenty for Inter at 48 px, and the rasteriser below panics
-/// rather than clipping if a face ever exceeds it.
+/// 48×56 px — plenty for Inter at 48 px, and the rasteriser refuses a face
+/// that ever exceeds it rather than clipping it or panicking.
 const CELL_W: u32 = 56;
 const CELL_H: u32 = 64;
 const CELL_PAD: u32 = 4;
 
-/// The real faces, SIL OFL 1.1 (see `LICENSE.txt` beside them).
+/// Refuse a glyph whose ink does not fit its atlas cell.
 ///
-/// The path matches the client's other embedded assets: the binaries live
-/// under `Tool/client_tests/assets/` and are `include_bytes!`-ed from the
-/// source tree, so a fresh clone needs the files present.
-const REGULAR_TTF: &[u8] =
-    include_bytes!("../../../Tool/client_tests/assets/fonts/Inter-Regular.ttf");
-const HEADING_TTF: &[u8] =
-    include_bytes!("../../../Tool/client_tests/assets/fonts/Inter-Medium.ttf");
+/// Returns the error instead of asserting: an oversized glyph comes from a
+/// font/asset, and a bad asset must be reported with the face's name, not
+/// abort the process.
+fn check_glyph_cell(name: &str, ch: char, w: u32, h: u32) -> Result<(), FontError> {
+    let max_w = CELL_W - CELL_PAD * 2;
+    let max_h = CELL_H - CELL_PAD * 2;
+    if w <= max_w && h <= max_h {
+        return Ok(());
+    }
+    Err(FontError(format!(
+        "{name}: glyph {ch:?} rasterised {w}x{h}, over the {max_w}x{max_h} cell budget"
+    )))
+}
+
+/// The real faces, SIL OFL 1.1 (see `OFL-LICENSE.txt` beside them).
+///
+/// They live with the client's other assets under `assets/fonts/` and are
+/// `include_bytes!`-ed from the source tree, so a fresh clone needs the files
+/// present. (They used to sit in `Tool/client_tests`, which coupled the
+/// client's build to another workspace that never used them.)
+const REGULAR_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+const HEADING_TTF: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
+
+/// The TTFs parsed for metrics only, without rasterising the atlas: a layout
+/// estimate asked once per label must not pay for the whole glyph grid.
+static REGULAR_METRICS: OnceLock<Option<FontVec>> = OnceLock::new();
+static HEADING_METRICS: OnceLock<Option<FontVec>> = OnceLock::new();
+
+/// Exact one-line advance width of `text` in the named face at `size` px.
+///
+/// This is the same sum `rhi::ui::text::measure` performs over the laid-out
+/// run (kerning included, uncovered characters skipped), computed from the
+/// shipped TTF metrics instead of the placeholder's fixed cells. `None` for a
+/// face this module did not install, so a caller keeps its own estimate for
+/// unknown fonts rather than pretending to measure them.
+///
+/// Why it exists: the menu models used to place centred and right-aligned
+/// text with a per-character width table tuned to Latin. Cyrillic falls to
+/// its catch-all factor, so a Russian label measured short and a right-aligned
+/// run painted past the box it was aligned in. Measuring the real face makes
+/// the alignment agree with what the renderer draws.
+pub fn measure_text(font_name: &str, text: &str, size: f32) -> Option<f32> {
+    let (cache, bytes) = match font_name {
+        FONT_REGULAR => (&REGULAR_METRICS, REGULAR_TTF),
+        FONT_HEADING => (&HEADING_METRICS, HEADING_TTF),
+        _ => return None,
+    };
+    let face = cache
+        .get_or_init(|| FontVec::try_from_vec(bytes.to_vec()).ok())
+        .as_ref()?;
+    let scale = if size.is_finite() && size > 0.0 {
+        size / NATURAL_SIZE
+    } else {
+        1.0
+    };
+    let scaled = face.as_scaled(PxScale::from(NATURAL_SIZE));
+    let mut width = 0.0;
+    let mut previous: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(prev) = previous {
+            width += scaled.kern(face.glyph_id(prev), face.glyph_id(ch)) * scale;
+        }
+        let gid = face.glyph_id(ch);
+        if gid != GlyphId(0) {
+            width += scaled.h_advance(gid) * scale;
+            previous = Some(ch);
+        }
+    }
+    Some(width)
+}
 
 /// The codepoints the real faces cover: everything the client's own UI
 /// strings and a Russian server's announcements can put in them — ASCII,
-/// Cyrillic with Ё/ё, the em dash, the ellipsis and the guillemets.
+/// Cyrillic with Ё/ё, the em dash, the ellipsis, the guillemets, and the
+/// symbols the UI itself writes: the arrow keys in the hints, the middle dot
+/// in station lists, the numero sign.
 fn charset() -> Vec<char> {
     let mut out: Vec<char> = (0x20u32..=0x7E).filter_map(char::from_u32).collect();
     out.extend((0x0410u32..=0x044F).filter_map(char::from_u32));
     out.extend([
-        '\u{0401}', '\u{0451}', '\u{2014}', '\u{2026}', '\u{00AB}', '\u{00BB}',
+        '\u{0401}', '\u{0451}', '\u{2014}', '\u{2026}', '\u{00AB}', '\u{00BB}', '\u{2190}',
+        '\u{2192}', '\u{2191}', '\u{2193}', '\u{00B7}', '\u{2116}',
     ]);
     out
 }
@@ -170,12 +237,10 @@ impl TtfFace {
             let bounds = outlined.px_bounds();
             let w = bounds.width().ceil() as u32;
             let h = bounds.height().ceil() as u32;
-            assert!(
-                w <= CELL_W - CELL_PAD * 2 && h <= CELL_H - CELL_PAD * 2,
-                "{name}: glyph {ch:?} rasterised {w}x{h}, over the {0}x{1} cell budget",
-                CELL_W - CELL_PAD * 2,
-                CELL_H - CELL_PAD * 2,
-            );
+            // A glyph that does not fit is a data/asset problem, not a
+            // programming invariant: refuse it with the font's name instead
+            // of aborting the process.
+            check_glyph_cell(name, ch, w, h)?;
             // Coverage into the cell, pen-relative geometry kept in `offset`.
             let ox = cx + CELL_PAD;
             let oy = cy + CELL_PAD;
@@ -336,6 +401,11 @@ impl UiFonts {
         // The heading face shares the regular's atlas upload: rectangles
         // only, no second texture.
         ui.register_font(FONT_HEADING, Box::new(fonts.heading));
+        // Text that names no face (the HUD's rows, the chat line, the station
+        // list) draws in the body face rather than the 8×8 placeholder: the
+        // placeholder is installed first and would otherwise stay the
+        // default. It remains registered for the menus that ask for it.
+        let _ = ui.set_default_font(FONT_REGULAR);
         Ok(())
     }
 }
@@ -351,6 +421,18 @@ mod tests {
             Ok(fonts) => fonts,
             Err(e) => panic!("the shipped faces must parse and rasterise: {e}"),
         }
+    }
+
+    /// A glyph over budget is an asset error with a reason, not a process
+    /// abort from an assert deep in the atlas builder.
+    #[test]
+    fn an_oversized_glyph_is_refused_with_a_reason() {
+        let max_w = CELL_W - CELL_PAD * 2;
+        let max_h = CELL_H - CELL_PAD * 2;
+        assert!(check_glyph_cell("Inter", 'A', max_w, max_h).is_ok());
+        let error = check_glyph_cell("Inter", 'W', max_w + 1, max_h)
+            .expect_err("a glyph over the cell budget must be refused");
+        assert!(error.0.contains("cell budget"), "{}", error.0);
     }
 
     fn style(size: f32) -> UiTextStyle {

@@ -55,10 +55,13 @@ pub struct D3D11Backend {
     /// reached; conservative FL 11_0 tables are what the reports claim.
     #[allow(dead_code)]
     feature_levels: [D3D_FEATURE_LEVEL; 2],
+    /// `RhiConfig::validation`: dropped before (the constructor took
+    /// `_config`), so asking through the config enabled nothing.
+    validation: bool,
 }
 
 impl D3D11Backend {
-    pub fn new(_config: &RhiConfig) -> RhiResult<Self> {
+    pub fn new(config: &RhiConfig) -> RhiResult<Self> {
         let factory: IDXGIFactory1 = unsafe {
             CreateDXGIFactory1().map_err(|e| {
                 RhiError::DeviceCreationError(format!("IDXGIFactory1 creation failed: {e}"))
@@ -100,6 +103,7 @@ impl D3D11Backend {
             factory: DxCom(factory),
             adapters,
             feature_levels: [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0],
+            validation: config.validation,
         })
     }
 
@@ -327,7 +331,10 @@ impl Backend for D3D11Backend {
 
     fn create_device(&self, physical: &PhysicalDevice, desc: &DeviceDesc) -> RhiResult<Device> {
         let info = self.find_adapter(physical)?;
-        let (device, context, level) = Self::create_device_objects(&info.adapter, desc.validation)?;
+        // Either request enables the debug layer: the backend-level
+        // `RhiConfig::validation` used to be dropped on the floor.
+        let validation = self.validation || desc.validation;
+        let (device, context, level) = Self::create_device_objects(&info.adapter, validation)?;
 
         let queues = vec![Queue {
             family_index: 0,
@@ -337,7 +344,7 @@ impl Backend for D3D11Backend {
                 | QueueFlags::TRANSFER
                 | QueueFlags::PRESENT,
         }];
-        let resource = Box::new(D3D11Device::new(device, context, &physical.clone(), level));
+        let resource = Box::new(D3D11Device::new(device, context, &physical.clone(), level)?);
         Ok(Device::from_parts(physical.clone(), queues, resource))
     }
 

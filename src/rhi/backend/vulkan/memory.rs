@@ -123,7 +123,7 @@ impl MemoryAllocator {
         } else {
             DEFAULT_PAGE_SIZE_DEVICE_LOCAL
         };
-        base.max(request_size.next_power_of_two().max(MIN_PAGE_SIZE))
+        page_size_for_request(base, request_size)
     }
 
     fn align_up(v: u64, a: u64) -> u64 {
@@ -144,8 +144,13 @@ impl MemoryAllocator {
         for i in 0..page.free_runs.len() {
             let run = page.free_runs[i];
             let start = Self::align_up(run.offset, align);
-            let end = start.checked_add(size)?;
-            let run_end = run.offset.checked_add(run.size)?;
+            // Overflow in ONE run says nothing about the others: it must not
+            // end the search. Saturating the run end makes an overflowing run
+            // simply fail the fit check below.
+            let Some(end) = start.checked_add(size) else {
+                continue;
+            };
+            let run_end = run.offset.saturating_add(run.size);
             if end > run_end {
                 continue;
             }
@@ -203,6 +208,7 @@ impl MemoryAllocator {
         size: u64,
         memory_type_index: u32,
         device_address: bool,
+        dedicated: Option<vk::MemoryDedicatedAllocateInfo>,
     ) -> RhiResult<MemoryPage> {
         // VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT requires the memory behind
         // the buffer to be allocated with this flag in the pNext chain. It is a
@@ -213,13 +219,27 @@ impl MemoryAllocator {
             memory_type_index,
             ..Default::default()
         };
-        let flags_info = vk::MemoryAllocateFlagsInfo {
+        let mut flags_info = vk::MemoryAllocateFlagsInfo {
             flags: vk::MemoryAllocateFlags::DEVICE_ADDRESS,
             ..Default::default()
         };
+        // Bug #720: a resource whose requirements demand a dedicated
+        // allocation must be the only tenant of its VkDeviceMemory and the
+        // allocation must name it (VkMemoryDedicatedAllocateInfo). Both
+        // structures may be needed at once (a device-address buffer can also
+        // require dedicated memory), so they are chained rather than chosen.
+        let has_dedicated = dedicated.is_some();
+        let mut dedicated_info = dedicated.unwrap_or_default();
+        let mut next: *const std::ffi::c_void = std::ptr::null();
         if device_address {
-            allocate_info.p_next = &flags_info as *const _ as *const std::ffi::c_void;
+            flags_info.p_next = next as *mut std::ffi::c_void;
+            next = &flags_info as *const _ as *const std::ffi::c_void;
         }
+        if has_dedicated {
+            dedicated_info.p_next = next as *mut std::ffi::c_void;
+            next = &dedicated_info as *const _ as *const std::ffi::c_void;
+        }
+        allocate_info.p_next = next;
         let memory = unsafe { self.device.allocate_memory(&allocate_info, None) }
             .map_err(|e| vk_fail(e, "allocate device memory page"))?;
 
@@ -311,9 +331,85 @@ impl MemoryAllocator {
 
         // Create a new page.
         let page_size = self.page_size_for(memory_type_index, alloc_size);
-        let mut page = self.create_page(page_size, memory_type_index, device_address)?;
+        let mut page = self.create_page(page_size, memory_type_index, device_address, None)?;
         let offset = Self::allocate_from_page(&mut page, alloc_size, align).ok_or_else(|| {
             RhiError::BackendError("fresh page could not satisfy allocation".into())
+        })?;
+        let mapped_ptr = if page.mapped_base != 0 {
+            page.mapped_base + offset as usize
+        } else {
+            0
+        };
+        let memory = page.memory;
+        state.pages.push(page);
+
+        Ok(VulkanAllocation {
+            memory,
+            offset,
+            size: alloc_size,
+            memory_type_index,
+            mapped_ptr,
+        })
+    }
+
+    /// Allocate memory dedicated to exactly one buffer or image (#720).
+    ///
+    /// `VkMemoryDedicatedRequirements::requiresDedicatedAllocation` is not a
+    /// hint: the object's memory must be the only one of that VkDeviceMemory and
+    /// the allocation must name the object in `VkMemoryDedicatedAllocateInfo`.
+    /// Suballocating such memory (the normal path) is rejected by the driver at
+    /// bind time at best and is undefined at worst.
+    ///
+    /// The dedicated allocation is a page of its own, exactly the requested
+    /// size, so releasing it goes through the same empty-page rule as any other
+    /// allocation: `free` drops the whole VkDeviceMemory.
+    ///
+    /// Exactly one of `image`/`buffer` is non-null, matching the object the
+    /// requirements came from.
+    #[allow(clippy::too_many_arguments)] // mirrors the Vulkan requirement struct fields
+    pub(crate) fn allocate_dedicated(
+        &self,
+        size: u64,
+        alignment: u64,
+        allowed_bits: u32,
+        required: MemoryPropertyFlags,
+        device_address: bool,
+        image: vk::Image,
+        buffer: vk::Buffer,
+    ) -> RhiResult<VulkanAllocation> {
+        if size == 0 {
+            return Err(RhiError::BackendError(
+                "cannot allocate zero sized device memory".into(),
+            ));
+        }
+        let memory_type_index = self
+            .find_memory_type(allowed_bits, required)
+            .ok_or_else(|| {
+                RhiError::BackendError(
+                    "no memory type satisfies the requested properties on this device".into(),
+                )
+            })?;
+        let align = alignment.max(1);
+        let alloc_size = Self::align_up(size, align);
+
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| RhiError::BackendError("vulkan memory allocator lock poisoned".into()))?;
+
+        let dedicated_info = vk::MemoryDedicatedAllocateInfo {
+            image,
+            buffer,
+            ..Default::default()
+        };
+        let mut page = self.create_page(
+            alloc_size,
+            memory_type_index,
+            device_address,
+            Some(dedicated_info),
+        )?;
+        let offset = Self::allocate_from_page(&mut page, alloc_size, align).ok_or_else(|| {
+            RhiError::BackendError("fresh dedicated page could not satisfy allocation".into())
         })?;
         let mapped_ptr = if page.mapped_base != 0 {
             page.mapped_base + offset as usize
@@ -404,6 +500,11 @@ impl MemoryAllocator {
         offset: u64,
         size: u64,
     ) -> RhiResult<()> {
+        // V11: a zero-length mapped range is VUID-VkMappedMemoryRange-size-00685
+        // ("size must be greater than 0"), and there is nothing to flush.
+        if size == 0 {
+            return Ok(());
+        }
         let (aligned_offset, aligned_size) = self.aligned_non_coherent_range(memory, offset, size);
         let range = vk::MappedMemoryRange {
             memory,
@@ -421,6 +522,12 @@ impl MemoryAllocator {
         offset: u64,
         size: u64,
     ) -> RhiResult<()> {
+        // V11: same zero-length rule as `flush_range`
+        // (VUID-VkMappedMemoryRange-size-00685); nothing was written, so
+        // nothing needs invalidating.
+        if size == 0 {
+            return Ok(());
+        }
         let (aligned_offset, aligned_size) = self.aligned_non_coherent_range(memory, offset, size);
         let range = vk::MappedMemoryRange {
             memory,
@@ -431,6 +538,37 @@ impl MemoryAllocator {
         unsafe { self.device.invalidate_mapped_memory_ranges(&[range]) }
             .map_err(|e| vk_fail(e, "invalidate mapped memory"))
     }
+}
+
+/// Page size for a suballocation request of `request_size` bytes (#720).
+///
+/// Rounded up to a power of two so later requests fit the same page, with the
+/// per-heap baseline and the minimum. The rounding is fallible on purpose: a
+/// request above 2^63 has no next power of two, and `next_power_of_two` would
+/// panic on it. A request that large is absurd, but it must fail as a Vulkan
+/// error (or an oversized page), not as a panic in the allocator.
+fn page_size_for_request(base: u64, request_size: u64) -> u64 {
+    let rounded = request_size
+        .checked_next_power_of_two()
+        .unwrap_or(request_size);
+    base.max(rounded.max(MIN_PAGE_SIZE))
+}
+
+/// Above this size a driver's "prefers dedicated" hint is honoured (#720).
+///
+/// A preference is not a requirement: honouring it for every small object
+/// would recreate the 1:1 object/allocation layout this suballocator exists to
+/// remove. For an object this large, suballocation has nothing to gain anyway
+/// (the page would be dominated by this one allocation).
+const PREFERRED_DEDICATED_THRESHOLD: u64 = 64 * 1024 * 1024;
+
+/// Whether a resource's dedicated-allocation hints are honoured (#720).
+///
+/// `requires` is a Vulkan requirement and is always honoured. `prefers` is a
+/// performance hint and is honoured only when the object is large enough that
+/// suballocation cannot amortise anything.
+pub(crate) fn use_dedicated_allocation(requires: bool, prefers: bool, size: u64) -> bool {
+    requires || (prefers && size >= PREFERRED_DEDICATED_THRESHOLD)
 }
 
 /// Choose a memory type from a property table, preferring a coherent one.
@@ -559,6 +697,52 @@ mod tests {
         assert!(page.is_empty());
         assert_eq!(page.free_runs.len(), 1);
         assert_eq!(page.free_runs[0].size, 256);
+    }
+
+    /// #720: a page size that would need `next_power_of_two` on a huge request
+    /// must not panic; the request itself is the floor.
+    #[test]
+    fn page_size_rounding_does_not_panic_on_extreme_requests() {
+        // The 1 MiB minimum dominates tiny requests.
+        assert_eq!(page_size_for_request(4096, 0), MIN_PAGE_SIZE);
+        assert_eq!(page_size_for_request(4096, 100), MIN_PAGE_SIZE);
+        assert_eq!(
+            page_size_for_request(1024 * 1024, 2 * 1024 * 1024),
+            2 * 1024 * 1024
+        );
+        assert_eq!(page_size_for_request(16, 1 << 40), 1 << 40);
+        // Above 2^63 there is no next power of two; the raw size is kept.
+        assert_eq!(page_size_for_request(4096, u64::MAX), u64::MAX);
+        let above_half = (1u64 << 63) + 1;
+        assert_eq!(page_size_for_request(4096, above_half), above_half);
+        assert_eq!(page_size_for_request(4096, 1u64 << 63), 1u64 << 63);
+    }
+
+    /// #720: a required dedicated allocation is never declined, and a mere
+    /// preference only wins where suballocation has nothing to amortise.
+    #[test]
+    fn dedicated_allocation_policy_separates_requirements_from_preferences() {
+        assert!(
+            use_dedicated_allocation(true, false, 1),
+            "a requirement is not negotiable, whatever the size"
+        );
+        assert!(
+            use_dedicated_allocation(true, true, u64::MAX),
+            "a requirement stays honoured at any size"
+        );
+        assert!(
+            !use_dedicated_allocation(false, true, 4096),
+            "honouring every preference would rebuild the 1:1 object/allocation \
+             layout the suballocator exists to remove"
+        );
+        assert!(
+            use_dedicated_allocation(false, true, PREFERRED_DEDICATED_THRESHOLD),
+            "at the threshold the allocation dominates any page, so the hint wins"
+        );
+        assert!(
+            !use_dedicated_allocation(false, false, u64::MAX),
+            "without a hint there is nothing to honour"
+        );
     }
 
     #[test]

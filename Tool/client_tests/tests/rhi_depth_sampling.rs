@@ -24,6 +24,15 @@ use rhi::{
     ShaderStage,
 };
 
+/// One GPU test at a time: the validation error count is process-wide, so
+/// parallel tests in this binary would read each other's errors into their
+/// before/after window.
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gpu_guard() -> std::sync::MutexGuard<'static, ()> {
+    GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn open_vulkan_device() -> Option<Device> {
     let backend = VulkanBackend::new(&RhiConfig {
         validation: true,
@@ -93,6 +102,7 @@ fn descriptor_layout(device: &Device) -> rhi::DescriptorSetLayout {
 /// A depth view must be bindable: the shadow map is the reason this exists.
 #[test]
 fn a_depth_view_can_be_bound_as_a_sampled_texture() {
+    let _gpu = gpu_guard();
     // Bug №187: graceful skip instead of a panic — a machine without a Vulkan
     // loader/device falls out of the test as a skip, not as a red unit.
     let Some(device) = open_vulkan_device() else {
@@ -107,6 +117,7 @@ fn a_depth_view_can_be_bound_as_a_sampled_texture() {
 
     // No sampler: the shader reads the depth with `textureLoad`, so no
     // filtering is involved and the depth-sampler rule does not apply.
+    let validation_before = rhi::validation_error_count();
     device
         .write_descriptors(
             &set,
@@ -123,18 +134,27 @@ fn a_depth_view_can_be_bound_as_a_sampled_texture() {
     // claims has to be the one the image is in. A depth image that is read by
     // a shader lives in a read-only depth layout, and describing it as an
     // ordinary sampled image is what the RHI used to do.
-    assert_eq!(
-        rhi::validation_error_count(),
-        0,
-        "the validator reported an error while binding a depth texture: the \
-         descriptor's layout is wrong for a depth image"
-    );
+    //
+    // A delta, not an absolute zero: the counter is process-wide, and an
+    // earlier test's error would otherwise fail this unrelated one.
+    let validation_after = rhi::validation_error_count();
+    if rhi::validation_layer_active() {
+        assert_eq!(
+            validation_after - validation_before,
+            0,
+            "the validator reported an error while binding a depth texture: the \
+             descriptor's layout is wrong for a depth image"
+        );
+    } else {
+        eprintln!("note: the validation layer is not active; the API-use assertion is skipped");
+    }
 }
 
 /// A filtering sampler over a depth image is illegal, and the RHI has to say
 /// so itself rather than leave it to the validator.
 #[test]
 fn a_filtering_sampler_over_a_depth_texture_is_refused() {
+    let _gpu = gpu_guard();
     // Bug №187: graceful skip instead of a panic — a machine without a Vulkan
     // loader/device falls out of the test as a skip, not as a red unit.
     let Some(device) = open_vulkan_device() else {
@@ -180,6 +200,7 @@ fn a_filtering_sampler_over_a_depth_texture_is_refused() {
 /// The legal way to filter a depth image: a comparison sampler.
 #[test]
 fn a_comparison_sampler_over_a_depth_texture_is_accepted() {
+    let _gpu = gpu_guard();
     // Bug №187: graceful skip instead of a panic — a machine without a Vulkan
     // loader/device falls out of the test as a skip, not as a red unit.
     let Some(device) = open_vulkan_device() else {
@@ -203,6 +224,7 @@ fn a_comparison_sampler_over_a_depth_texture_is_accepted() {
         })
         .expect("a comparison sampler");
 
+    let validation_before = rhi::validation_error_count();
     device
         .write_descriptors(
             &set,
@@ -215,10 +237,15 @@ fn a_comparison_sampler_over_a_depth_texture_is_accepted() {
         )
         .expect("a comparison sampler over a depth texture is legal");
 
-    assert_eq!(
-        rhi::validation_error_count(),
-        0,
-        "the validator reported an error while binding a depth texture with a \
-         comparison sampler"
-    );
+    let validation_after = rhi::validation_error_count();
+    if rhi::validation_layer_active() {
+        assert_eq!(
+            validation_after - validation_before,
+            0,
+            "the validator reported an error while binding a depth texture with a \
+             comparison sampler"
+        );
+    } else {
+        eprintln!("note: the validation layer is not active; the API-use assertion is skipped");
+    }
 }

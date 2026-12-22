@@ -39,6 +39,9 @@ pub struct RenderStats {
     frame_counter: u32,
     /// Time accumulator for FPS calculation
     time_accumulator: Duration,
+    /// Frame counters before the current frame began, so an aborted frame can
+    /// take its attempt back instead of being counted as rendered.
+    frame_start: Option<(u64, u64)>,
 }
 
 impl RenderStats {
@@ -59,11 +62,13 @@ impl RenderStats {
             last_frame_time: Instant::now(),
             frame_counter: 0,
             time_accumulator: Duration::default(),
+            frame_start: None,
         }
     }
 
     /// Begin frame
     pub fn begin_frame(&mut self) {
+        self.frame_start = Some((self.frame_number, self.total_frames));
         self.frame_number += 1;
         self.total_frames += 1;
         self.draw_calls = 0;
@@ -75,6 +80,7 @@ impl RenderStats {
 
     /// End frame and update statistics
     pub fn end_frame(&mut self) {
+        self.frame_start = None;
         let now = Instant::now();
         let delta = now.duration_since(self.last_frame_time);
         self.last_frame_time = now;
@@ -89,6 +95,22 @@ impl RenderStats {
             self.fps = self.frame_counter as f32 / self.time_accumulator.as_secs_f32();
             self.frame_counter = 0;
             self.time_accumulator = Duration::default();
+        }
+    }
+
+    /// Take back a frame that began but was never rendered.
+    ///
+    /// `begin_frame` already advanced the counters, so leaving them advanced
+    /// made a cancelled frame count in `total_frames` while its time never
+    /// reached FPS. The snapshot restores both counters, and the clock is
+    /// rebased so the next frame's delta does not include the abandoned
+    /// attempt. The last completed frame's time/FPS stay as they were: an
+    /// aborted attempt is not a rendered frame.
+    pub fn abort_frame(&mut self) {
+        if let Some((frame_number, total_frames)) = self.frame_start.take() {
+            self.frame_number = frame_number;
+            self.total_frames = total_frames;
+            self.last_frame_time = Instant::now();
         }
     }
 
@@ -145,5 +167,36 @@ impl RenderStats {
 impl Default for RenderStats {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cancelled frame must not stay in the counters: the attempt advanced
+    /// them in `begin_frame`, but nothing was rendered.
+    #[test]
+    fn an_aborted_frame_is_not_counted_as_rendered() {
+        let mut stats = RenderStats::new();
+        stats.begin_frame();
+        assert_eq!(stats.total_frames, 1);
+        stats.abort_frame();
+        assert_eq!(stats.frame_number, 0);
+        assert_eq!(stats.total_frames, 0);
+
+        // The next real frame counts exactly once.
+        stats.begin_frame();
+        stats.end_frame();
+        assert_eq!(stats.frame_number, 1);
+        assert_eq!(stats.total_frames, 1);
+    }
+
+    #[test]
+    fn aborting_without_a_begun_frame_changes_nothing() {
+        let mut stats = RenderStats::new();
+        stats.abort_frame();
+        assert_eq!(stats.frame_number, 0);
+        assert_eq!(stats.total_frames, 0);
     }
 }

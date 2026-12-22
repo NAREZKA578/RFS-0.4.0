@@ -32,12 +32,48 @@ pub const MAX_REPAIR_PER_ACTION: f32 = 25.0;
 /// sentence, well under the round-trip budget of anything the ack waits for.
 pub const MAX_CHAT_MESSAGE_LEN: usize = 200;
 
-/// STATION-02: whether `station_id` is a helm seat. Used by the continuous
-/// input path, where `SetThrottle`/`SetRudder` used to be accepted from any
-/// occupied post.
-fn at_helm(ship: &Ship, station_id: EntityId) -> bool {
-    ship.get_station(station_id)
-        .is_some_and(|station| station.station_type() == StationType::Helm)
+/// The station type an action belongs to, or `None` when the action belongs to
+/// whatever post the player holds (aiming a turret, firing, reloading, flipping
+/// a station's behaviour).
+///
+/// This is the one mapping both paths ask: the command path
+/// (`translate_command`) and the continuous input path
+/// (`handle_station_interaction`). Before it, the command path checked the
+/// seat type for engineering work and the input path checked only occupancy,
+/// so a gunner could pump, seal every bulkhead of the compartment, repair
+/// their own post and extinguish fires through the input channel.
+fn action_station_type(action: StationAction) -> Option<StationType> {
+    match action {
+        StationAction::SetThrottle | StationAction::SetRudder => Some(StationType::Helm),
+        StationAction::PumpWater => Some(StationType::Pump),
+        StationAction::SealBulkhead
+        | StationAction::OpenBulkhead
+        | StationAction::Repair
+        | StationAction::ExtinguishFire => Some(StationType::DamageControl),
+        StationAction::SetYaw
+        | StationAction::SetPitch
+        | StationAction::Fire
+        | StationAction::Reload
+        | StationAction::SetAmmoType => None,
+    }
+}
+
+/// May a station of `station_type` perform `action`? `Some(reason)` is the
+/// refusal both paths report, worded per action family so a client can tell a
+/// steering refusal from an engineering one.
+fn station_type_refusal(station_type: StationType, action: StationAction) -> Option<&'static str> {
+    let required = action_station_type(action)?;
+    if required == station_type {
+        return None;
+    }
+    Some(match required {
+        StationType::Helm => "steering is a helm action",
+        StationType::Pump => "not at a pump station",
+        StationType::DamageControl => "not at a damage-control station",
+        // Every action above maps to one of these three; the arm keeps the
+        // predicate total if a future action names another seat.
+        _ => "the station cannot perform this action",
+    })
 }
 
 /// Applies a station action, returning a reason if the shot was refused.
@@ -59,6 +95,27 @@ pub fn handle_station_interaction(
         return None;
     }
 
+    // Bug: occupancy alone said WHO, never WHAT the post is for. The command
+    // path already refused engineering work from the wrong seat; this path
+    // reached the same mutators without that check. One predicate answers
+    // both, and the refusal names the seat the action belongs to.
+    let station_type = ship
+        .get_station(interaction.station_id)
+        .map(|station| station.station_type())?;
+    if let Some(reason) = station_type_refusal(station_type, interaction.action) {
+        return Some(reason.into());
+    }
+    // Steering is also the *senior* helm's, not every helm's: the frigate has
+    // two Helm posts, and the same occupant `apply_input` and the command path
+    // arbitrate must be the one this path obeys.
+    if matches!(
+        interaction.action,
+        StationAction::SetThrottle | StationAction::SetRudder
+    ) && current_helm_occupant(ship) != Some(player_id)
+    {
+        return Some("not at the helm".into());
+    }
+
     let station_compartment = || {
         ship.get_station(interaction.station_id)
             .map(|s| s.compartment_id())
@@ -77,18 +134,12 @@ pub fn handle_station_interaction(
             }
         }
         StationAction::SetThrottle => {
-            // STATION-02: the continuous input path reaches these actions
-            // directly, so occupancy alone was not enough — a gunner could
-            // drive. Only the helm seat owns throttle and rudder.
-            if !at_helm(ship, interaction.station_id) {
-                return Some("steering is a helm action".into());
-            }
+            // The type check above already refused every non-helm post, and
+            // the senior-helm check refused the second helm; this arm is the
+            // helmsman's.
             ship.set_throttle(clamp_axis(interaction.value));
         }
         StationAction::SetRudder => {
-            if !at_helm(ship, interaction.station_id) {
-                return Some("steering is a helm action".into());
-            }
             ship.set_rudder(clamp_axis(interaction.value));
         }
         StationAction::Fire => {
@@ -102,7 +153,10 @@ pub fn handle_station_interaction(
         }
         StationAction::Reload => {
             if let Some(station) = ship.get_station(interaction.station_id) {
-                ship.reload_station(interaction.station_id, station.config().default_ammo_type);
+                if !ship.reload_station(interaction.station_id, station.config().default_ammo_type)
+                {
+                    return Some("reload refused: magazine full or station not operational".into());
+                }
             }
         }
         StationAction::SetAmmoType => {
@@ -123,7 +177,9 @@ pub fn handle_station_interaction(
             if !(0..=255).contains(&requested) || !Station::is_valid_ammo_type(requested as u8) {
                 return Some(format!("unknown ammo type {requested}"));
             }
-            ship.reload_station(interaction.station_id, requested as u8);
+            if !ship.reload_station(interaction.station_id, requested as u8) {
+                return Some("reload refused: magazine full or station not operational".into());
+            }
         }
         // Bug №157: engineering controls were a dead `_ => {}` — a pump
         // station could never pump, damage control never repaired nor
@@ -204,31 +260,27 @@ pub fn handle_command(
     pending: &mut Vec<DeferredShot>,
     command: &CommandPacket,
 ) {
+    // The seat an exit will free, read BEFORE the command mutates the ship:
+    // after `translate_command` the occupant is already gone, so the old
+    // lookup always found `None` and `StationVacated` was never sent.
+    let vacated = station_to_vacate(ship, player_id, &command.command);
     let (success, error) = translate_command(sim, ship, player_id, pending, &command.command);
 
     // Bug №153: StationOccupied/StationVacated were never pushed — broadcast
     // the real, command-driven transition on success.
     if success {
+        if let Some(station) = vacated {
+            net.broadcast_event(CoreGameEvent::StationVacated {
+                station,
+                player: player_id,
+            });
+        }
         match &command.command {
             ServerCommand::EnterStation { station, .. } => {
                 net.broadcast_event(CoreGameEvent::StationOccupied {
                     station: *station,
                     player: player_id,
                 });
-            }
-            ServerCommand::ExitStation { .. } => {
-                let occupied = ship
-                    .get_state()
-                    .station_states
-                    .iter()
-                    .find(|(_, s)| s.occupant == Some(player_id))
-                    .map(|(id, _)| *id);
-                if let Some(sid) = occupied {
-                    net.broadcast_event(CoreGameEvent::StationVacated {
-                        station: sid,
-                        player: player_id,
-                    });
-                }
             }
             // Bug №607: broadcast the extinguish moment, matching how the
             // occupancy commands above announce theirs. `FireStarted` is pushed
@@ -261,6 +313,23 @@ pub fn handle_command(
     net.send_command_ack(connection_id, command.command_id, success, error);
 }
 
+/// The station an exit command will vacate, read while the occupant is still
+/// there. `None` for every other command (or when the player holds no seat).
+fn station_to_vacate(
+    ship: &Ship,
+    player_id: EntityId,
+    command: &ServerCommand,
+) -> Option<EntityId> {
+    if !matches!(command, ServerCommand::ExitStation { .. }) {
+        return None;
+    }
+    ship.get_state()
+        .station_states
+        .iter()
+        .find(|(_, s)| s.occupant == Some(player_id))
+        .map(|(id, _)| *id)
+}
+
 pub fn translate_command(
     sim: &TickSystem,
     ship: &Ship,
@@ -285,12 +354,12 @@ pub fn translate_command(
     // nothing — not occupancy, not the type of the station the player sat at,
     // so the helmsman could seal bulkheads, run pumps and repair the ship. Each
     // action now demands the authenticated player be the occupant of a station
-    // whose type can actually perform it.
-    let commands_engineering = |allowed: &[StationType]| {
-        ship.get_state()
-            .station_states
-            .values()
-            .any(|s| s.occupant == Some(player_id) && allowed.contains(&s.station_type))
+    // whose type can actually perform it. The type mapping is the same
+    // `action_station_type` the input path asks, so the two paths cannot drift.
+    let commands_at = |action: StationAction| {
+        ship.get_state().station_states.values().any(|s| {
+            s.occupant == Some(player_id) && station_type_refusal(s.station_type, action).is_none()
+        })
     };
 
     match command {
@@ -378,7 +447,7 @@ pub fn translate_command(
                     }
                 }
                 if aimed && !ship.station_aim_reached(*station) {
-                    defer_shot(pending, ship.entity_id(), *station);
+                    defer_shot(pending, ship, player_id, *station);
                     (true, None)
                 } else if let Some(result) = ship.try_fire_station(*station, None) {
                     // Bug №196: this is the command path, so the ack can carry
@@ -405,16 +474,23 @@ pub fn translate_command(
                 // here is the point: an ack that says "ok" for a request that
                 // loaded nothing is how this stayed invisible.
                 (false, Some(format!("unknown ammo type {ammo_type}")))
-            } else {
-                ship.reload_station(*station, *ammo_type);
+            } else if ship.reload_station(*station, *ammo_type) {
                 (true, None)
+            } else {
+                // A request the station refused (magazine full, or the post is
+                // down) must not be acked as success: the player would see a
+                // green light and an unchanged shell.
+                (
+                    false,
+                    Some("reload refused: magazine full or station not operational".into()),
+                )
             }
         }
         // Bug №157: the Ship engineering commands were a dead
         // `_ => "command not implemented"` — flooding could not be repaired,
         // fires not extinguished, bulkheads not sealed/open, pumps not run.
         ServerCommand::SealBulkhead { bulkhead } => {
-            if !commands_engineering(&[StationType::DamageControl]) {
+            if !commands_at(StationAction::SealBulkhead) {
                 (false, Some("not at a damage-control station".into()))
             } else if ship.set_bulkhead_seal(*bulkhead, true) {
                 (true, None)
@@ -423,7 +499,7 @@ pub fn translate_command(
             }
         }
         ServerCommand::OpenBulkhead { bulkhead } => {
-            if !commands_engineering(&[StationType::DamageControl]) {
+            if !commands_at(StationAction::OpenBulkhead) {
                 (false, Some("not at a damage-control station".into()))
             } else if ship.set_bulkhead_seal(*bulkhead, false) {
                 (true, None)
@@ -435,7 +511,10 @@ pub fn translate_command(
             compartment,
             sealed,
         } => {
-            if !commands_engineering(&[StationType::DamageControl]) {
+            // No input-path counterpart exists for a compartment seal; it is
+            // the damage-control seat's like the bulkhead seal, so it asks the
+            // same predicate with that action.
+            if !commands_at(StationAction::SealBulkhead) {
                 (false, Some("not at a damage-control station".into()))
             } else if ship.set_compartment_seal(*compartment, *sealed) {
                 (true, None)
@@ -444,7 +523,7 @@ pub fn translate_command(
             }
         }
         ServerCommand::ActivatePump { pump } => {
-            if !commands_engineering(&[StationType::Pump]) {
+            if !commands_at(StationAction::PumpWater) {
                 (false, Some("not at a pump station".into()))
             } else if ship.set_station_pump(*pump, true) {
                 (true, None)
@@ -453,7 +532,7 @@ pub fn translate_command(
             }
         }
         ServerCommand::DeactivatePump { pump } => {
-            if !commands_engineering(&[StationType::Pump]) {
+            if !commands_at(StationAction::PumpWater) {
                 (false, Some("not at a pump station".into()))
             } else if ship.set_station_pump(*pump, false) {
                 (true, None)
@@ -462,7 +541,7 @@ pub fn translate_command(
             }
         }
         ServerCommand::RepairStation { station } => {
-            if !commands_engineering(&[StationType::DamageControl]) {
+            if !commands_at(StationAction::Repair) {
                 (false, Some("not at a damage-control station".into()))
             } else if ship.repair_station(*station, MAX_REPAIR_PER_ACTION) {
                 (true, None)
@@ -478,7 +557,7 @@ pub fn translate_command(
             }
         }
         ServerCommand::ExtinguishFire { compartment } => {
-            if !commands_engineering(&[StationType::DamageControl]) {
+            if !commands_at(StationAction::ExtinguishFire) {
                 (false, Some("not at a damage-control station".into()))
             } else if ship.extinguish_compartment(*compartment) {
                 (true, None)
@@ -622,6 +701,77 @@ pub fn translate_command(
             )
         }
         _ => (false, Some("command not implemented".into())),
+    }
+}
+
+#[cfg(test)]
+mod station_transition_tests {
+    use super::*;
+    use crate::match_::SHIP_ID;
+    use rfs_damage::damage::DamageSystem;
+    use rfs_ship::loader::create_default_frigate;
+    use rfs_ship::ship::ShipConfig;
+    use std::sync::Arc;
+
+    fn ship() -> Ship {
+        let ship_config: ShipConfig = create_default_frigate().into();
+        Ship::new(
+            ship_config,
+            EntityId::new(SHIP_ID),
+            Arc::new(DamageSystem::new()),
+        )
+    }
+
+    fn first_station(ship: &Ship) -> EntityId {
+        ship.get_state()
+            .station_states
+            .keys()
+            .next()
+            .copied()
+            .expect("the default frigate has stations")
+    }
+
+    /// The vacated seat is captured while it is still occupied. The old code
+    /// looked it up after `translate_command` had cleared it, so the
+    /// `StationVacated` broadcast never happened.
+    #[test]
+    fn the_vacated_station_is_read_before_the_exit_clears_it() {
+        let ship = ship();
+        let station = first_station(&ship);
+        let player = EntityId::new(42);
+        assert!(ship.occupy_station(station, player));
+
+        let command = ServerCommand::ExitStation { player };
+        assert_eq!(
+            station_to_vacate(&ship, player, &command),
+            Some(station),
+            "before the exit the seat is occupied and must be reported"
+        );
+
+        let sim = TickSystem::new();
+        let (ok, error) = translate_command(&sim, &ship, player, &mut Vec::new(), &command);
+        assert!(ok, "the exit itself succeeds: {error:?}");
+        assert_eq!(
+            station_to_vacate(&ship, player, &command),
+            None,
+            "after the exit the seat is free: reading it later loses the event"
+        );
+    }
+
+    #[test]
+    fn a_command_that_is_not_an_exit_vacates_nothing() {
+        let ship = ship();
+        let station = first_station(&ship);
+        let player = EntityId::new(42);
+        assert!(ship.occupy_station(station, player));
+        assert_eq!(
+            station_to_vacate(
+                &ship,
+                player,
+                &ServerCommand::EnterStation { player, station }
+            ),
+            None
+        );
     }
 }
 
@@ -1569,6 +1719,124 @@ mod station_authority_tests {
         assert!(ship.occupy_station(helm, player));
         let (ok, reason) = enter(&ship, helm, player);
         assert!(ok, "re-entering the held post failed: {reason:?}");
+    }
+
+    /// The continuous input path reaches the same mutators as the command
+    /// path, so it must ask the same question: is this seat the kind that owns
+    /// the action? Before the shared predicate, occupancy was the whole check
+    /// and a gunner could pump, seal/open every bulkhead of the compartment,
+    /// repair their own post and extinguish fires.
+    #[test]
+    fn the_input_path_checks_the_station_type_like_the_command_path() {
+        let sim = TickSystem::new();
+        let ship = ship();
+        let gun = station_of(&ship, StationType::Gun);
+        let player = EntityId::new(42);
+        assert!(ship.occupy_station(gun, player));
+
+        for (action, reason) in [
+            (StationAction::PumpWater, "not at a pump station"),
+            (
+                StationAction::SealBulkhead,
+                "not at a damage-control station",
+            ),
+            (
+                StationAction::OpenBulkhead,
+                "not at a damage-control station",
+            ),
+            (StationAction::Repair, "not at a damage-control station"),
+            (
+                StationAction::ExtinguishFire,
+                "not at a damage-control station",
+            ),
+        ] {
+            let interaction = StationInteraction {
+                station_id: gun,
+                action,
+                value: 1.0,
+            };
+            assert_eq!(
+                handle_station_interaction(&sim, &ship, player, &interaction).as_deref(),
+                Some(reason),
+                "the gunner was allowed to {action:?}"
+            );
+        }
+    }
+
+    /// The fix must not cost the feature: the seat built for the job still
+    /// works through the input path.
+    #[test]
+    fn the_input_path_still_allows_the_seat_that_owns_the_action() {
+        let sim = TickSystem::new();
+        let ship = ship();
+        let player = EntityId::new(42);
+        let pump = station_of(&ship, StationType::Pump);
+        assert!(ship.occupy_station(pump, player));
+
+        let interaction = StationInteraction {
+            station_id: pump,
+            action: StationAction::PumpWater,
+            value: 0.0,
+        };
+        assert_eq!(
+            handle_station_interaction(&sim, &ship, player, &interaction),
+            None,
+            "the pump seat lost its own pump"
+        );
+    }
+
+    /// A hull may carry two Helm posts (the frigate has the bridge wheel and
+    /// the emergency tiller), and hash order used to decide which occupant was
+    /// "the helmsman". The senior (lowest-id) helm is the wheel for the input
+    /// path, the interaction path and the command path alike; the other helm
+    /// is a seat, not a second wheel.
+    #[test]
+    fn the_senior_helm_is_the_only_wheel_for_both_paths() {
+        let sim = TickSystem::new();
+        let ship = ship();
+        let mut helms: Vec<EntityId> = ship
+            .get_state()
+            .station_states
+            .iter()
+            .filter(|(_, s)| s.station_type == StationType::Helm)
+            .map(|(id, _)| *id)
+            .collect();
+        helms.sort();
+        assert!(helms.len() >= 2, "the frigate has two helm posts");
+        let (senior, junior) = (helms[0], helms[1]);
+        let senior_player = EntityId::new(9);
+        let junior_player = EntityId::new(7);
+        assert!(ship.occupy_station(senior, senior_player));
+        assert!(ship.occupy_station(junior, junior_player));
+
+        assert_eq!(
+            current_helm_occupant(&ship),
+            Some(senior_player),
+            "the lowest-id helm must be the wheel"
+        );
+
+        let interaction = StationInteraction {
+            station_id: junior,
+            action: StationAction::SetThrottle,
+            value: 1.0,
+        };
+        assert_eq!(
+            handle_station_interaction(&sim, &ship, junior_player, &interaction).as_deref(),
+            Some("not at the helm"),
+            "the second helm steered around the senior one"
+        );
+        assert_eq!(ship.throttle(), 0.0);
+
+        let interaction = StationInteraction {
+            station_id: senior,
+            action: StationAction::SetThrottle,
+            value: 0.5,
+        };
+        assert_eq!(
+            handle_station_interaction(&sim, &ship, senior_player, &interaction),
+            None
+        );
+        assert!((ship.throttle() - 0.5).abs() < 1e-6);
     }
 
     #[test]

@@ -169,6 +169,11 @@ pub struct TransparentPassState {
     pub render_pass: crate::rhi::RenderPass,
     /// The render pass for the shared-depth mode.
     pub shared_render_pass: Option<crate::rhi::RenderPass>,
+    /// The same pass for a colour image that arrives in
+    /// `ShaderReadOnlyOptimal` (after the water pass).
+    pub shared_render_pass_readable: Option<crate::rhi::RenderPass>,
+    /// Which of the two the cached framebuffer was built with.
+    pub framebuffer_readable: Option<bool>,
     /// The depth the objects are tested against.
     ///
     /// The pass's own, because the image the renderer acquired has no depth
@@ -285,7 +290,7 @@ impl TransparentPass {
         items: Vec<TransparentItem>,
         config: TransparentConfig,
         color_format: crate::rhi::Format,
-        spirv: &[u8],
+        spirv: impl Into<crate::rhi::ShaderStages>,
     ) -> crate::rhi::error::RhiResult<(Self, SharedState)> {
         use crate::rhi::error::RhiError;
         use crate::rhi::pipeline::graphics::PrimitiveTopology;
@@ -360,6 +365,8 @@ impl TransparentPass {
                         store_op: crate::rhi::StoreOp::Store,
                         stencil_load_op: crate::rhi::LoadOp::DontCare,
                         stencil_store_op: crate::rhi::StoreOp::DontCare,
+                        // The default variant: the colour arrives as a colour
+                        // attachment (the forward pass leaves it so).
                         initial_layout: crate::rhi::TextureLayout::ColorAttachmentOptimal,
                         final_layout: crate::rhi::TextureLayout::ColorAttachmentOptimal,
                     },
@@ -395,6 +402,57 @@ impl TransparentPass {
             })
             .map_err(|e| {
                 RhiError::BackendError(format!("the transparent shared-depth render pass: {e}"))
+            })?;
+
+        // The same pass for a colour image that arrives readable: the water
+        // pass leaves its target in `ShaderReadOnlyOptimal`, and a render pass
+        // whose `initialLayout` is a different layout is a validation error
+        // even though the attachment reference inside the subpass is the same.
+        // Two variants of one pass, chosen per frame from the backend's
+        // tracked layout; initial/final layouts are not part of a pipeline's
+        // render-pass compatibility, so the pipelines serve both.
+        let shared_render_pass_readable = device
+            .create_gpu_render_pass(&crate::rhi::RenderPassDesc {
+                attachments: vec![
+                    crate::rhi::AttachmentDescription {
+                        format: color_format,
+                        samples: crate::rhi::SampleCount::X1,
+                        load_op: crate::rhi::LoadOp::Load,
+                        store_op: crate::rhi::StoreOp::Store,
+                        stencil_load_op: crate::rhi::LoadOp::DontCare,
+                        stencil_store_op: crate::rhi::StoreOp::DontCare,
+                        initial_layout: crate::rhi::TextureLayout::ShaderReadOnlyOptimal,
+                        final_layout: crate::rhi::TextureLayout::ShaderReadOnlyOptimal,
+                    },
+                    crate::rhi::AttachmentDescription {
+                        format: crate::rhi::Format::D32_SFLOAT,
+                        samples: crate::rhi::SampleCount::X1,
+                        load_op: crate::rhi::LoadOp::Load,
+                        store_op: crate::rhi::StoreOp::Store,
+                        stencil_load_op: crate::rhi::LoadOp::DontCare,
+                        stencil_store_op: crate::rhi::StoreOp::DontCare,
+                        initial_layout: crate::rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                        final_layout: crate::rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                    },
+                ],
+                subpasses: vec![crate::rhi::SubpassDescription {
+                    pipeline_bind_point: crate::rhi::PipelineBindPoint::Graphics,
+                    color_attachments: vec![crate::rhi::AttachmentReference {
+                        attachment: 0,
+                        layout: crate::rhi::TextureLayout::ColorAttachmentOptimal,
+                    }],
+                    depth_stencil_attachment: Some(crate::rhi::AttachmentReference {
+                        attachment: 1,
+                        layout: crate::rhi::TextureLayout::DepthStencilAttachmentOptimal,
+                    }),
+                    ..Default::default()
+                }],
+                dependencies: vec![],
+            })
+            .map_err(|e| {
+                RhiError::BackendError(format!(
+                    "the transparent shared-depth readable render pass: {e}"
+                ))
             })?;
 
         // One uniform buffer and one descriptor set per object: the uniform
@@ -437,14 +495,24 @@ impl TransparentPass {
             descriptor_sets.push(set);
         }
 
+        // One module per stage: SPIR-V carries both entry points, DXIL not.
+        let stages = spirv.into();
         let module = device
             .create_shader_module(&ShaderModuleDesc {
-                code: spirv.to_vec(),
+                code: stages.vertex,
                 format: ShaderFormat::SpirV,
                 entry_point: Some("vs_main".into()),
                 name: Some("transparent".into()),
             })
             .map_err(|e| RhiError::BackendError(format!("the transparent shader module: {e}")))?;
+        let fragment_module = device
+            .create_shader_module(&ShaderModuleDesc {
+                code: stages.fragment,
+                format: ShaderFormat::SpirV,
+                entry_point: Some("fs_main".into()),
+                name: Some("transparent fragment".into()),
+            })
+            .map_err(|e| RhiError::BackendError(format!("the transparent fragment module: {e}")))?;
 
         // One pipeline per blend mode: the mode *is* the blend state, and a
         // pipeline is immutable, so four modes mean four pipelines.
@@ -469,7 +537,7 @@ impl TransparentPass {
                     },
                     PipelineShaderStage {
                         stage: crate::rhi::ShaderStage::FRAGMENT,
-                        module: module.clone(),
+                        module: fragment_module.clone(),
                         entry_point: "fs_main".into(),
                     },
                 ],
@@ -524,6 +592,8 @@ impl TransparentPass {
             items,
             render_pass,
             shared_render_pass: Some(shared_render_pass),
+            shared_render_pass_readable: Some(shared_render_pass_readable),
+            framebuffer_readable: None,
             depth_texture: None,
             depth_view: None,
             depth_target: None,
@@ -555,7 +625,8 @@ impl TransparentPass {
         state.offscreen_color_target = color_target;
         state.offscreen_depth_target = depth_target;
         if changed {
-            state.framebuffer = None;
+            // No device here: the old framebuffer is left for `resolve_target`
+            // to release when the cleared keys make it rebuild (bug class №289).
             state.framebuffer_pinned = false;
             state.framebuffer_image = None;
             state.offscreen_color_view = None;
@@ -625,6 +696,39 @@ impl TransparentPass {
             }
         }
         ok
+    }
+
+    /// Refresh the transparent items' model matrices from the scene.
+    ///
+    /// The items are the meshes and they are built once; the transforms move
+    /// every frame. Without this bridge a moving transparent object keeps the
+    /// matrix it had when the pass was created. Returns how many items were
+    /// refreshed.
+    pub fn update_models(state: &SharedState, scene: &Scene) -> usize {
+        let Ok(mut state) = state.lock() else {
+            return 0;
+        };
+        Self::refresh_item_models(&mut state.items, scene)
+    }
+
+    /// The pure half of [`Self::update_models`], so the refresh is testable
+    /// without a device or a full pass state.
+    fn refresh_item_models(items: &mut [TransparentItem], scene: &Scene) -> usize {
+        let mut updated = 0;
+        for entry in items.iter_mut() {
+            let Some(entity_id) = entry.item.entity_id else {
+                continue;
+            };
+            let Some(entity) = scene.get_entity(entity_id) else {
+                continue;
+            };
+            let Some(transform) = entity.transform() else {
+                continue;
+            };
+            entry.item.model = transform.matrix();
+            updated += 1;
+        }
+        updated
     }
 
     /// The configuration the pass was built with.
@@ -730,6 +834,11 @@ fn resolve_target(
             }
             dr.view.clone()?
         } else if let Some(target) = state.depth_target.clone() {
+            // The documented gate: reading a depth nobody wrote is reading
+            // an image with no layout and no contents.
+            if !target.is_written() {
+                return None;
+            }
             target.view(device, width, height)?
         } else {
             // own depth
@@ -748,38 +857,71 @@ fn resolve_target(
                         1,
                     )
                     .ok()?;
-                let view = device
-                    .create_texture_view(
-                        &depth,
-                        &crate::rhi::TextureViewDesc {
-                            texture: depth.clone(),
-                            format: None,
-                            view_type: crate::rhi::TextureViewType::D2,
-                            aspects: crate::rhi::TextureAspectFlags::DEPTH,
-                            base_mip_level: 0,
-                            mip_level_count: 1,
-                            base_array_layer: 0,
-                            array_layer_count: 1,
-                        },
-                    )
-                    .ok()?;
+                // The image was created and is ours: if the view cannot be
+                // made, release it instead of dropping the handle into the
+                // backend's teardown list.
+                let view = match device.create_texture_view(
+                    &depth,
+                    &crate::rhi::TextureViewDesc {
+                        texture: depth.clone(),
+                        format: None,
+                        view_type: crate::rhi::TextureViewType::D2,
+                        aspects: crate::rhi::TextureAspectFlags::DEPTH,
+                        base_mip_level: 0,
+                        mip_level_count: 1,
+                        base_array_layer: 0,
+                        array_layer_count: 1,
+                    },
+                ) {
+                    Ok(view) => view,
+                    Err(e) => {
+                        crate::error!("transparent", "the depth view could not be created: {e}");
+                        device.release_texture(&depth);
+                        return None;
+                    }
+                };
+                // The framebuffer references the depth view, and the view
+                // references the image: release them in that order. Releasing
+                // the view first left the cached framebuffer holding a
+                // destroyed attachment until its own release.
+                if let Some(old) = state.framebuffer.take() {
+                    device.release_framebuffer(&old);
+                }
+                if let Some(old) = state.depth_view.take() {
+                    device.release_texture_view(&old);
+                }
+                if let Some(old) = state.depth_texture.take() {
+                    device.release_texture(&old);
+                }
                 state.depth_texture = Some(depth);
                 state.depth_view = Some(view);
-                state.framebuffer = None;
             }
             state.depth_view.clone()?
         };
+        let shared = state.offscreen_depth_target.is_some() || state.depth_target.is_some();
+        // Which shared pass matches the colour image's actual layout: the
+        // tracker only knows what was *submitted*, so it describes the
+        // previous frame's producer, and choosing from it picks the variant
+        // that was right last time. The readable variant is chosen
+        // unconditionally for a shared target and `execute` transitions the
+        // image to its initial layout (via `auto_layout`, which reads this
+        // command list's overlay).
+        let readable = shared;
         let same = state.framebuffer_extent == Some((width, height))
             && state.offscreen_color_view.as_ref() == Some(&color_view)
-            && state.offscreen_depth_view.as_ref() == Some(&depth_view);
+            && state.offscreen_depth_view.as_ref() == Some(&depth_view)
+            && state.framebuffer_readable == Some(readable);
         if same {
             if let Some(fb) = state.framebuffer.clone() {
                 return Some(fb);
             }
         }
-        let shared = state.offscreen_depth_target.is_some() || state.depth_target.is_some();
         let render_pass = if shared {
-            state.shared_render_pass.clone()
+            if readable {
+                state.shared_render_pass_readable.clone()
+            } else {
+                state.shared_render_pass.clone()
+            }
         } else {
             Some(state.render_pass.clone())
         }?;
@@ -803,9 +945,13 @@ fn resolve_target(
                 layers: 1,
             })
             .ok()?;
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer = Some(framebuffer.clone());
         state.framebuffer_extent = Some((width, height));
         state.framebuffer_image = None;
+        state.framebuffer_readable = Some(readable);
         state.offscreen_color_view = Some(color_view);
         state.offscreen_depth_view = Some(depth_view);
         return Some(framebuffer);
@@ -819,12 +965,18 @@ fn resolve_target(
     if width == 0 || height == 0 {
         return None;
     }
+    // A key change releases the old framebuffer instead of dropping it
+    // (bug class №289).
     if state.framebuffer_generation != Some(context.swapchain_generation) {
-        state.framebuffer = None;
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer_generation = Some(context.swapchain_generation);
     }
     if state.framebuffer_extent != Some((width, height)) {
-        state.framebuffer = None;
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer_extent = Some((width, height));
     }
     let shared = state.depth_target.is_some();
@@ -869,12 +1021,24 @@ fn resolve_target(
                 Ok(view) => view,
                 Err(e) => {
                     crate::error!("transparent", "the depth view could not be created: {e}");
+                    device.release_texture(&depth);
                     return None;
                 }
             };
+            // Same dependency order as the offscreen branch: the cached
+            // framebuffer holds the depth view, so it goes first. Released
+            // rather than dropped (bug class №289).
+            if let Some(old) = state.framebuffer.take() {
+                device.release_framebuffer(&old);
+            }
+            if let Some(old) = state.depth_view.take() {
+                device.release_texture_view(&old);
+            }
+            if let Some(old) = state.depth_texture.take() {
+                device.release_texture(&old);
+            }
             state.depth_texture = Some(depth);
             state.depth_view = Some(view);
-            state.framebuffer = None;
         }
         let Some(view) = state.depth_view.clone() else {
             return None;
@@ -887,7 +1051,9 @@ fn resolve_target(
         .map(|target| target.generation())
         .unwrap_or(0);
     if state.framebuffer_depth_generation != Some(depth_generation) {
-        state.framebuffer = None;
+        if let Some(old) = state.framebuffer.take() {
+            device.release_framebuffer(&old);
+        }
         state.framebuffer_depth_generation = Some(depth_generation);
     }
     if state.framebuffer_image == Some(index) {
@@ -927,6 +1093,12 @@ fn resolve_target(
             return None;
         }
     };
+    // The cached slot may hold another acquired image's framebuffer. The
+    // production path is the offscreen one, so replacing here (which waits for
+    // the device) is the swapchain demo path's price, not the game's.
+    if let Some(old) = state.framebuffer.take() {
+        device.release_framebuffer(&old);
+    }
     state.framebuffer_image = Some(index);
     state.framebuffer = Some(framebuffer.clone());
     Some(framebuffer)
@@ -1039,9 +1211,19 @@ impl RenderPass for TransparentPass {
         // shared depth is for: a cleared colour throws the opaque picture away,
         // and a cleared depth makes every transparent object in front of
         // every other.
-        let shared = state.depth_target.is_some();
+        // The same rule `resolve_target` applies: an offscreen colour/depth
+        // pair is the shared mode too. With only `depth_target` checked, the
+        // production path (offscreen targets, no DepthTarget) picked the
+        // CLEARING render pass and wiped the opaque picture the transparent
+        // pass is supposed to draw over.
+        let shared = state.offscreen_depth_target.is_some() || state.depth_target.is_some();
+        let readable = state.framebuffer_readable == Some(true);
         let render_pass = if shared {
-            state.shared_render_pass.clone()
+            if readable {
+                state.shared_render_pass_readable.clone()
+            } else {
+                state.shared_render_pass.clone()
+            }
         } else {
             Some(state.render_pass.clone())
         };
@@ -1071,10 +1253,26 @@ impl RenderPass for TransparentPass {
             // So the barrier is **before** the render pass starts: inside a
             // render pass instance a barrier needs a self-dependency, and the
             // render pass has none.
+            //
+            // The colour barrier is the readable variant's initial layout:
+            // that pass begins in `SHADER_READ_ONLY`, and the pass before it
+            // (forward, water) may have left the image a colour attachment.
+            // The old layout comes from the tracker via `auto_layout`.
+            let texture_barriers = crate::render::passes::shared_color_transition(
+                framebuffer
+                    .desc()
+                    .attachments
+                    .first()
+                    .map(|a| &a.texture_view),
+                readable,
+            );
             self.scratch_commands.push(Command::PipelineBarrier(
                 crate::rhi::sync::barrier::PipelineBarrier {
                     src_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
-                        | crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS,
+                        | crate::rhi::PipelineStage::LATE_FRAGMENT_TESTS
+                        // SHADER_READ needs a shader stage: the old layout may
+                        // be SHADER_READ_ONLY.
+                        | crate::rhi::PipelineStage::FRAGMENT_SHADER,
                     dst_stage: crate::rhi::PipelineStage::COLOR_ATTACHMENT_OUTPUT
                         | crate::rhi::PipelineStage::FRAGMENT_SHADER
                         | crate::rhi::PipelineStage::EARLY_FRAGMENT_TESTS,
@@ -1085,7 +1283,7 @@ impl RenderPass for TransparentPass {
                             | crate::rhi::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
                     }],
                     buffer_barriers: vec![],
-                    texture_barriers: vec![],
+                    texture_barriers,
                 },
             ));
         }
@@ -1186,5 +1384,332 @@ impl RenderPass for TransparentPass {
 
     fn set_enabled(&mut self, enabled: bool) {
         self.base.set_enabled(enabled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::render::graph::ResourceUsage;
+    use crate::rhi::backend::common::BackendResource;
+    use crate::rhi::{
+        Format, GraphicsApi, PhysicalDevice, PhysicalDeviceType, Queue, QueueFlags, RenderPass,
+        Texture, TextureDesc, TextureUsage, TextureView,
+    };
+
+    /// What the backend was asked to release.
+    #[derive(Default)]
+    struct Releases {
+        textures: AtomicUsize,
+        views: AtomicUsize,
+        framebuffers: AtomicUsize,
+        /// The releases in call order, so dependency order is observable and
+        /// not just the counts.
+        order: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    /// A device with no GPU: the default RHI implementations hand out
+    /// CPU-side objects, and this backend records releases so a leak shows
+    /// up as a missing count.
+    struct CountingBackend {
+        releases: Arc<Releases>,
+        /// Refuse `create_texture_view`, to exercise the error path that
+        /// creates a texture before it can fail.
+        refuse_views: bool,
+    }
+
+    impl BackendResource for CountingBackend {
+        fn as_raw(&self) -> *const () {
+            std::ptr::null()
+        }
+
+        fn backend_type(&self) -> GraphicsApi {
+            GraphicsApi::Vulkan
+        }
+
+        fn create_texture_view(
+            &self,
+            texture: &Texture,
+            desc: &crate::rhi::TextureViewDesc,
+        ) -> crate::rhi::RhiResult<TextureView> {
+            if self.refuse_views {
+                return Err(crate::rhi::RhiError::BackendError(
+                    "test: the view is refused".into(),
+                ));
+            }
+            // The trait's default: a CPU-side view with no native handle.
+            desc.validate(texture)?;
+            Ok(TextureView::from_parts(texture.clone(), desc.clone()))
+        }
+
+        fn create_framebuffer(&self, desc: &FramebufferDesc) -> crate::rhi::RhiResult<Framebuffer> {
+            Ok(Framebuffer::new(desc.clone()))
+        }
+
+        fn release_texture(&self, _texture: &Texture) {
+            self.releases.textures.fetch_add(1, Ordering::SeqCst);
+            self.releases
+                .order
+                .lock()
+                .expect("the order log")
+                .push("texture");
+        }
+
+        fn release_texture_view(&self, _view: &TextureView) {
+            self.releases.views.fetch_add(1, Ordering::SeqCst);
+            self.releases
+                .order
+                .lock()
+                .expect("the order log")
+                .push("view");
+        }
+
+        fn release_framebuffer(&self, _framebuffer: &Framebuffer) {
+            self.releases.framebuffers.fetch_add(1, Ordering::SeqCst);
+            self.releases
+                .order
+                .lock()
+                .expect("the order log")
+                .push("framebuffer");
+        }
+    }
+
+    fn counting_device_with(refuse_views: bool) -> (Arc<crate::rhi::Device>, Arc<Releases>) {
+        let releases = Arc::new(Releases::default());
+        let device = Arc::new(crate::rhi::Device::from_parts(
+            PhysicalDevice {
+                name: "transparent target test".into(),
+                vendor_id: 0,
+                device_id: 0,
+                device_type: PhysicalDeviceType::Cpu,
+                features: Default::default(),
+                limits: Default::default(),
+                memory_properties: Default::default(),
+                queue_families: Vec::new(),
+            },
+            vec![Queue {
+                family_index: 0,
+                index: 0,
+                flags: QueueFlags::GRAPHICS,
+            }],
+            Box::new(CountingBackend {
+                releases: releases.clone(),
+                refuse_views,
+            }),
+        ));
+        (device, releases)
+    }
+
+    fn counting_device() -> (Arc<crate::rhi::Device>, Arc<Releases>) {
+        counting_device_with(false)
+    }
+
+    fn colour_resource(name: &str, width: u32, height: u32, format: Format) -> GraphResource {
+        let texture = Texture::new(TextureDesc {
+            width,
+            height,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+            format,
+            usage: TextureUsage::COLOR_ATTACHMENT | TextureUsage::SAMPLED,
+            ..Default::default()
+        });
+        let view = texture.create_default_view();
+        let mut resource = GraphResource::new_texture(
+            name.to_string(),
+            width,
+            height,
+            format,
+            ResourceUsage::Sampled,
+        );
+        resource.texture = Some(texture);
+        resource.view = Some(view);
+        resource
+    }
+
+    fn empty_state() -> TransparentPassState {
+        TransparentPassState {
+            pipelines: HashMap::new(),
+            shared_pipelines: HashMap::new(),
+            descriptor_layout: DescriptorSetLayout::new(Default::default()),
+            descriptor_sets: Vec::new(),
+            uniform_buffers: Vec::new(),
+            items: Vec::new(),
+            render_pass: RenderPass::new(Default::default()),
+            shared_render_pass: None,
+            shared_render_pass_readable: None,
+            framebuffer_readable: None,
+            depth_texture: None,
+            depth_view: None,
+            depth_target: None,
+            framebuffer: None,
+            framebuffer_pinned: false,
+            framebuffer_image: None,
+            framebuffer_extent: None,
+            framebuffer_generation: None,
+            framebuffer_depth_generation: None,
+            config: TransparentConfig::default(),
+            offscreen_color_target: Some("color".to_string()),
+            offscreen_depth_target: None,
+            offscreen_color_view: None,
+            offscreen_depth_view: None,
+        }
+    }
+
+    /// Rebuilding the offscreen target replaces the framebuffer, and a size
+    /// change replaces the pass's own depth image and view. Every replaced
+    /// object must be released through the device, not dropped: dropping the
+    /// wrapper leaves it in the backend teardown list for the whole session.
+    #[test]
+    fn rebuilding_an_offscreen_target_releases_the_old_objects() {
+        let (device, releases) = counting_device();
+        let context = RenderContext::headless(device.clone());
+        let mut state = empty_state();
+        let mut resources = HashMap::new();
+        resources.insert(
+            "color".to_string(),
+            colour_resource("color", 64, 64, Format::RGBA8_UNORM),
+        );
+
+        let first = resolve_target(&mut state, &context, &device, &resources)
+            .expect("the offscreen target must resolve");
+        assert_eq!(first.desc().width, 64);
+        assert_eq!(releases.framebuffers.load(Ordering::SeqCst), 0);
+
+        // Same resources: the cached framebuffer is returned as is.
+        let again = resolve_target(&mut state, &context, &device, &resources)
+            .expect("the cached target must resolve");
+        assert_eq!(again.desc().width, 64);
+        assert_eq!(releases.framebuffers.load(Ordering::SeqCst), 0);
+
+        // A different colour image at the same extent: the old framebuffer is
+        // replaced, so it must be released.
+        resources.insert(
+            "color".to_string(),
+            colour_resource("color", 64, 64, Format::B8G8R8A8_UNORM),
+        );
+        resolve_target(&mut state, &context, &device, &resources)
+            .expect("the rebuilt target must resolve");
+        assert_eq!(releases.framebuffers.load(Ordering::SeqCst), 1);
+        assert_eq!(releases.textures.load(Ordering::SeqCst), 0);
+        assert_eq!(releases.views.load(Ordering::SeqCst), 0);
+
+        // A larger extent: the pass's own depth is rebuilt too.
+        resources.insert(
+            "color".to_string(),
+            colour_resource("color", 128, 64, Format::RGBA8_UNORM),
+        );
+        resolve_target(&mut state, &context, &device, &resources)
+            .expect("the resized target must resolve");
+        assert_eq!(releases.framebuffers.load(Ordering::SeqCst), 2);
+        assert_eq!(releases.textures.load(Ordering::SeqCst), 1);
+        assert_eq!(releases.views.load(Ordering::SeqCst), 1);
+    }
+
+    /// The cached framebuffer holds the depth view, and the view holds the
+    /// image: releasing them in the other order leaves the framebuffer
+    /// pointing at a destroyed attachment.
+    #[test]
+    fn a_rebuilt_depth_is_released_after_the_framebuffer_that_holds_it() {
+        let (device, releases) = counting_device();
+        let context = RenderContext::headless(device.clone());
+        let mut state = empty_state();
+        let mut resources = HashMap::new();
+        resources.insert(
+            "color".to_string(),
+            colour_resource("color", 64, 64, Format::RGBA8_UNORM),
+        );
+        resolve_target(&mut state, &context, &device, &resources).expect("the first target");
+
+        // A larger extent rebuilds the pass's own depth; the cached
+        // framebuffer (which references the old depth view) must go first.
+        resources.insert(
+            "color".to_string(),
+            colour_resource("color", 128, 64, Format::RGBA8_UNORM),
+        );
+        resolve_target(&mut state, &context, &device, &resources).expect("the resized target");
+
+        let order = releases.order.lock().expect("the order log").clone();
+        assert_eq!(
+            order,
+            vec!["framebuffer", "view", "texture"],
+            "the framebuffer must be released before the view and image it references"
+        );
+    }
+
+    /// The pass's own depth image is created before its view. When the view
+    /// cannot be made, the image is already ours and must be released through
+    /// the device - dropping the handle would only park it in the backend's
+    /// teardown list.
+    #[test]
+    fn a_refused_depth_view_releases_the_new_depth_image() {
+        let (device, releases) = counting_device_with(true);
+        let context = RenderContext::headless(device.clone());
+        let mut state = empty_state();
+        let mut resources = HashMap::new();
+        resources.insert(
+            "color".to_string(),
+            colour_resource("color", 64, 64, Format::RGBA8_UNORM),
+        );
+
+        assert!(
+            resolve_target(&mut state, &context, &device, &resources).is_none(),
+            "without a depth view there is no framebuffer to draw into"
+        );
+        assert_eq!(
+            releases.textures.load(Ordering::SeqCst),
+            1,
+            "the depth image created before the refused view must be released"
+        );
+        assert_eq!(releases.views.load(Ordering::SeqCst), 0);
+        assert_eq!(releases.framebuffers.load(Ordering::SeqCst), 0);
+    }
+
+    /// A transparent item's mesh is built once but its transform moves; the
+    /// pass must carry the live matrix, like geometry and forward do.
+    #[test]
+    fn a_moving_transparent_item_refreshes_its_model_matrix() {
+        let mut scene = Scene::new("transparent models");
+        let mut entity = crate::render::scene::entity::Entity::new("glass");
+        entity.add_component(crate::render::scene::Transform::with_position(
+            glam::Vec3::new(1.0, 2.0, 3.0),
+        ));
+        let entity_id = scene.add_entity(entity);
+
+        let buffer = Arc::new(crate::rhi::Buffer::from_desc(crate::rhi::BufferDesc {
+            size: 64,
+            ..Default::default()
+        }));
+        let mut items = vec![TransparentItem {
+            item: GeometryItem {
+                name: "glass".into(),
+                vertex_buffer: buffer.clone(),
+                index_buffer: buffer,
+                index_type: Default::default(),
+                index_count: 3,
+                model: Mat4::IDENTITY,
+                entity_id: Some(entity_id),
+            },
+            blend_mode: BlendMode::Alpha,
+        }];
+
+        let updated = TransparentPass::refresh_item_models(&mut items, &scene);
+
+        assert_eq!(updated, 1);
+        let live = scene
+            .get_entity(entity_id)
+            .and_then(|entity| entity.transform())
+            .expect("the entity keeps its transform")
+            .matrix();
+        assert_eq!(items[0].item.model, live);
+        assert_ne!(
+            items[0].item.model,
+            Mat4::IDENTITY,
+            "the start transform was left in place"
+        );
     }
 }

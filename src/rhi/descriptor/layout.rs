@@ -2,6 +2,7 @@
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use crate::resource::sampler::Sampler;
@@ -35,6 +36,18 @@ pub struct DescriptorBinding {
     pub count: u32,
     pub stages: ShaderStage,
     pub immutable_samplers: Option<Vec<Sampler>>,
+}
+
+impl DescriptorBinding {
+    /// Descriptors this binding requires.
+    ///
+    /// `count == 0` is not a valid Vulkan descriptor count, so every consumer
+    /// (pool sizing, capacity checks, totals) treats it as one. Keeping that
+    /// rule in one place is what stops the allocator and the layout from
+    /// disagreeing about how big a set is.
+    pub fn descriptor_count(&self) -> u32 {
+        self.count.max(1)
+    }
 }
 
 /// Descriptor set layout description
@@ -120,7 +133,83 @@ impl DescriptorSetLayout {
     }
 
     /// Returns the total number of descriptors required by all bindings.
+    ///
+    /// This is the sum of [`DescriptorBinding::descriptor_count`], i.e. the
+    /// same figure [`Self::type_counts`] reports per type. The pool allocator
+    /// used to count `count.max(1)` while this summed the raw count, so a
+    /// binding declared with zero descriptors was charged once by one check
+    /// and zero times by the other.
     pub fn total_descriptors(&self) -> u32 {
-        self.desc.bindings.iter().map(|b| b.count).sum()
+        self.type_counts().values().sum()
+    }
+
+    /// Descriptors required per descriptor type, with the same zero-count
+    /// rule as [`DescriptorBinding::descriptor_count`].
+    pub fn type_counts(&self) -> HashMap<DescriptorType, u32> {
+        let mut counts: HashMap<DescriptorType, u32> = HashMap::new();
+        for binding in &self.desc.bindings {
+            *counts.entry(binding.ty).or_insert(0) += binding.descriptor_count();
+        }
+        counts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ShaderStage;
+
+    fn layout(count: u32) -> DescriptorSetLayout {
+        DescriptorSetLayout::new(DescriptorSetLayoutDesc {
+            bindings: vec![DescriptorBinding {
+                binding: 0,
+                ty: DescriptorType::Sampler,
+                count,
+                stages: ShaderStage::FRAGMENT,
+                immutable_samplers: None,
+            }],
+        })
+    }
+
+    #[test]
+    fn a_zero_count_binding_counts_as_one_everywhere() {
+        let l = layout(0);
+        assert_eq!(l.total_descriptors(), 1);
+        assert_eq!(l.type_counts().get(&DescriptorType::Sampler), Some(&1));
+    }
+
+    #[test]
+    fn type_counts_sums_bindings_of_the_same_type() {
+        let l = DescriptorSetLayout::new(DescriptorSetLayoutDesc {
+            bindings: vec![
+                DescriptorBinding {
+                    binding: 0,
+                    ty: DescriptorType::Sampler,
+                    count: 2,
+                    stages: ShaderStage::FRAGMENT,
+                    immutable_samplers: None,
+                },
+                DescriptorBinding {
+                    binding: 1,
+                    ty: DescriptorType::Sampler,
+                    count: 3,
+                    stages: ShaderStage::FRAGMENT,
+                    immutable_samplers: None,
+                },
+                DescriptorBinding {
+                    binding: 2,
+                    ty: DescriptorType::UniformBuffer,
+                    count: 1,
+                    stages: ShaderStage::VERTEX,
+                    immutable_samplers: None,
+                },
+            ],
+        });
+        assert_eq!(l.total_descriptors(), 6);
+        assert_eq!(l.type_counts().get(&DescriptorType::Sampler), Some(&5));
+        assert_eq!(
+            l.type_counts().get(&DescriptorType::UniformBuffer),
+            Some(&1)
+        );
     }
 }

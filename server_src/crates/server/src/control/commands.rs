@@ -139,7 +139,10 @@ pub enum Request {
     Unban {
         target: String,
     },
-    BanList,
+    BanList {
+        /// How many of the newest entries to answer with; `None` is all.
+        tail: Option<usize>,
+    },
     /// SEC-04: replace the control token. The listener writes the new value
     /// and swaps its shared copy only after the write succeeds.
     RotateToken,
@@ -438,6 +441,7 @@ fn parse_unban(args: Option<&Value>) -> Result<Request, Refusal> {
 /// `tail` is accepted for forward compatibility but currently returns the full list.
 fn parse_banlist(args: Option<&Value>) -> Result<Request, Refusal> {
     let map = args_map(args)?;
+    let mut tail = None;
     if let Some(map) = map {
         if let Some(tail_value) = map.get("tail") {
             let raw = tail_value
@@ -448,10 +452,10 @@ fn parse_banlist(args: Option<&Value>) -> Result<Request, Refusal> {
                     "banlist.tail of 0 asks for nothing; omit the field or ask for 1",
                 ));
             }
-            let _tail = raw as usize;
+            tail = Some(raw as usize);
         }
     }
-    Ok(Request::BanList)
+    Ok(Request::BanList { tail })
 }
 
 /// Reads execute here — the pure "snapshot + request → answer" half. The
@@ -477,7 +481,7 @@ pub fn dispatch(
             topics: topics.clone(),
         }),
         Request::Audit { tail } => Ok(Reply::Data(audit_data(actions, *tail))),
-        Request::BanList => Ok(Reply::Data(banlist_data(ban_list))),
+        Request::BanList { tail } => Ok(Reply::Data(banlist_data(ban_list, *tail))),
         Request::Say { .. }
         | Request::Kick { .. }
         | Request::Stop { .. }
@@ -493,10 +497,12 @@ pub fn dispatch(
     }
 }
 
-/// The `banlist` answer: every entry in the ban list, oldest first.
-pub fn banlist_data(ban_list: &BanList) -> Value {
-    let entries: Vec<Value> = ban_list
-        .entries()
+/// The `banlist` answer: every entry in the ban list, oldest first, or the last
+/// `tail` of them when the caller asked for a bounded answer.
+pub fn banlist_data(ban_list: &BanList, tail: Option<usize>) -> Value {
+    let entries = ban_list.entries();
+    let start = tail.map_or(0, |tail| entries.len().saturating_sub(tail));
+    let entries: Vec<Value> = entries[start..]
         .iter()
         .map(|e| {
             json!({
@@ -728,6 +734,9 @@ pub fn reload_decide(
     if fc.action_log_file != rc.action_log_file {
         restart_required.push("control.action_log_file");
     }
+    if fc.ban_file != rc.ban_file {
+        restart_required.push("control.ban_file");
+    }
 
     ReloadDecision {
         applied,
@@ -880,6 +889,86 @@ mod commands_tests {
         assert!(parse_request("status", None).is_ok());
         assert!(parse_request("log", None).is_ok());
         assert!(parse_request("watch", None).is_ok());
+    }
+
+    #[test]
+    fn banlist_dispatches_to_the_ban_list() {
+        let status = fixture_status();
+        let ring = LogRing::new(10);
+        let config = redacted();
+        let journal = stage2_journal();
+        let mut bans = BanList::default();
+        bans.ban("steam:1".into(), "cheating".into(), "admin".into());
+
+        let request = parse_request("banlist", None).expect("banlist parses");
+        let reply =
+            dispatch(&request, &status, &ring, &config, &journal, &bans).expect("banlist answers");
+
+        match reply {
+            Reply::Data(data) => {
+                assert_eq!(data["returned"], 1);
+                assert_eq!(data["banned"][0]["target"], "steam:1");
+                assert_eq!(data["banned"][0]["reason"], "cheating");
+                assert_eq!(data["banned"][0]["banned_by"], "admin");
+            }
+            other => panic!("expected data, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ban_unban_and_banlist_parse_their_fields() {
+        assert_eq!(
+            parse_request(
+                "ban",
+                Some(&json!({"target": "steam:1", "reason": "cheat"}))
+            ),
+            Ok(Request::Ban {
+                target: "steam:1".into(),
+                reason: "cheat".into()
+            })
+        );
+        assert_eq!(
+            parse_request("unban", Some(&json!({"target": "steam:1"}))),
+            Ok(Request::Unban {
+                target: "steam:1".into()
+            })
+        );
+        assert_eq!(
+            parse_request("banlist", None),
+            Ok(Request::BanList { tail: None })
+        );
+
+        for (cmd, args) in [
+            ("ban", json!({})),
+            ("ban", json!({"target": "   "})),
+            ("ban", json!({"target": 5})),
+            ("unban", json!({})),
+            ("unban", json!({"target": ""})),
+        ] {
+            let (code, text) = parse_request(cmd, Some(&args)).expect_err("must refuse");
+            assert_eq!(code, "bad_arguments", "{cmd} {args}: {text}");
+        }
+    }
+
+    #[test]
+    fn banlist_tail_returns_only_the_last_entries() {
+        let mut bans = BanList::default();
+        for i in 0..3 {
+            bans.ban(format!("steam:{i}"), "r".into(), "a".into());
+        }
+        let data = banlist_data(&bans, Some(2));
+        assert_eq!(data["returned"], 2);
+        let targets: Vec<&str> = data["banned"]
+            .as_array()
+            .expect("banned is an array")
+            .iter()
+            .map(|e| e["target"].as_str().expect("target is a string"))
+            .collect();
+        assert_eq!(
+            targets,
+            vec!["steam:1", "steam:2"],
+            "entries() is sorted by target and tail keeps the LAST ones"
+        );
     }
 
     #[test]
@@ -1234,6 +1323,24 @@ mod commands_tests {
             decision.applied.is_empty(),
             "weather is never adopted between ticks"
         );
+    }
+
+    /// Stage 3: the ban list's path is a restart-only setting like the token
+    /// and journal paths. It used to be missing from the diff, so an operator
+    /// who renamed `control.ban_file` and ran `reload` got "applied" silence
+    /// and kept writing bans to the old file.
+    #[test]
+    fn a_changed_ban_file_requires_a_restart() {
+        let file = file_with(None, false, "key", ControlConfig::default());
+        let mut changed = file.clone();
+        changed.control.ban_file = Some("other-bans.json".into());
+        let decision = reload_decide(&redacted(), &Some("key".into()), &changed);
+        assert!(
+            decision.restart_required.contains(&"control.ban_file"),
+            "the renamed ban file must be named as restart-required: {:?}",
+            decision.restart_required
+        );
+        assert!(decision.applied.is_empty());
     }
 
     /// A file-shaped MatchConfig for the diff tests: only the groups the

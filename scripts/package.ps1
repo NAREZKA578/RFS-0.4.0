@@ -38,6 +38,7 @@ $excludedDirs = @(
     'dist',
     'Model',
     'UPl',
+    'profiles',
     '.vscode',
     '.idea',
     'node_modules'
@@ -51,9 +52,10 @@ $excludedFiles = @(
     'server_config.local.json'
 )
 
-# Extensions excluded at any depth: keys, certificates, runtime records.
+# Extensions excluded at any depth: keys, certificates, runtime records and
+# built binaries (the archive ships source, never executables).
 $excludedExtensions = @(
-    '.key', '.pem', '.p12', '.pfx', '.pid'
+    '.key', '.pem', '.p12', '.pfx', '.pid', '.exe'
 )
 
 # Suffixes that mark editor/OS/build leftovers.
@@ -157,19 +159,17 @@ finally {
     $zip.Dispose()
 }
 
-# Fail-closed verification: re-open what was written and look for forbidden
-# entries by name and extension. This catches a filter bug before the archive
-# leaves the machine.
+# Fail-closed verification: re-open what was written and run the SAME filter
+# over every entry. Checking only names and extensions here would bless an
+# archive that still carried `target/`, a `*.tmp` or a `*.rs.bk` if the walk
+# filter regressed; one predicate for both sides keeps the verifier honest.
 $forbidden = New-Object System.Collections.Generic.List[string]
 $verify = [System.IO.Compression.ZipFile]::OpenRead($archiveName)
 try {
     foreach ($entry in $verify.Entries) {
-        $leaf = [System.IO.Path]::GetFileName($entry.FullName)
-        $extension = [System.IO.Path]::GetExtension($leaf)
-        $bad = $false
-        foreach ($name in $excludedFiles) { if ($leaf -ieq $name) { $bad = $true } }
-        foreach ($ext in $excludedExtensions) { if ($extension -ieq $ext) { $bad = $true } }
-        if ($bad) { $forbidden.Add($entry.FullName) }
+        if (Test-ExcludedPath -RelativePath $entry.FullName) {
+            $forbidden.Add($entry.FullName)
+        }
     }
 }
 finally {
@@ -184,4 +184,4 @@ if ($forbidden.Count -gt 0) {
 $size = (Get-Item -LiteralPath $archiveName).Length
 Write-Host ("packaged {0} files -> {1} ({2:N1} MiB; {3} excluded)" -f `
     $included.Count, $archiveName, ($size / 1MB), $skipped)
-Write-Host "verified: no control token, journal, ban list, local config, key, pem or pid entry"
+Write-Host "verified: no excluded directory, control token, journal, ban list, local config, key, pem, pid, exe, temp, backup or log entry"

@@ -21,10 +21,11 @@ impl Default for DamageConfig {
             falloff_distance: 3.0,
             falloff_power: 1.5,
             // How far a blast still reaches, measured to the nearest point of a
-            // compartment box. This is NOT free to pick: it has to be at least
-            // the distance from the shell-collision box of the hull to the
-            // compartments inside it, or a shell that strikes the hull lands
-            // outside every falloff radius and does nothing at all.
+            // compartment box (the hull itself is measured against its own
+            // box). This is NOT free to pick: it has to be at least the
+            // distance from the shell-collision box of the hull to the
+            // compartments inside it, or a shell that strikes the hull damages
+            // the hull but reaches no compartment.
             //
             // For the default frigate that distance is worst-case 111.8 m,
             // measured by `every_part_of_the_default_hull_can_be_damaged` in
@@ -101,6 +102,16 @@ pub trait DamageTarget {
     /// Applies blast damage to one station. Defaulted to a no-op for the same
     /// reason.
     fn apply_station_damage(&self, _station_id: EntityId, _damage: f32, _position: Vec3f) {}
+
+    /// The hull's bounding box, in the same frame as the bounds returned by
+    /// [`DamageTarget::compartment_hits`].
+    ///
+    /// Used to score the hull's share of a blast by its distance to the hull
+    /// itself. Defaulted to `None` so existing targets keep compiling; without
+    /// it the hull keeps the legacy "best compartment factor" rule.
+    fn hull_bounds(&self) -> Option<Bounds> {
+        None
+    }
 }
 
 pub struct DamageSystem {
@@ -114,10 +125,6 @@ impl DamageSystem {
             config: DamageConfig::default(),
             graph: Mutex::new(DamageGraph::new()),
         }
-    }
-
-    pub fn config(&self) -> &DamageConfig {
-        &self.config
     }
 
     /// Apply damage and report which compartments breached for the first time
@@ -134,8 +141,10 @@ impl DamageSystem {
         // Bug №65: NaN/negative "damage" must never reach the hull or the
         // compartments — a negative blast used to heal the ship.
         // Spelled out rather than `!(damage > 0.0)`: the NaN case has to stay
-        // rejected, and `<=` alone would let NaN through.
-        if damage.is_nan() || damage <= 0.0 {
+        // rejected, and `<=` alone would let NaN through. Infinity is not a
+        // blast either: it used to pass this guard, flood a compartment to
+        // infinity and hand the hull an unbounded hit (scan finding).
+        if !damage.is_finite() || damage <= 0.0 {
             return DamageReport::default();
         }
 
@@ -252,13 +261,26 @@ impl DamageSystem {
 
         // Bug №65: the hull took the FULL blast regardless of falloff — a
         // far-edge hit dealt 0 to every compartment and 100 to the hull.
-        // Hull damage now scales with the best factor seen by any compartment.
-        let mut max_factor: f32 = 0.0;
-        for hit in &hits {
-            let factor = self.falloff(distance_to_bounds(position, &hit.bounds));
-            max_factor = max_factor.max(factor);
-        }
-        let hull_factor = if hits.is_empty() { 1.0 } else { max_factor };
+        // Hull damage now scales with the falloff too.
+        //
+        // The factor is measured against the HULL when the target can name
+        // its box: a blast that strikes the hull far from any compartment must
+        // still hurt it, and a hull with no compartments must not be a
+        // point-blank hit from any distance. Targets that cannot name a hull
+        // box keep the old best-compartment rule (the nearest compartment is
+        // the closest known point of the hull); with no compartments at all
+        // nothing says the blast reached the hull, so it takes nothing.
+        let hull_factor = match target.hull_bounds() {
+            Some(bounds) => self.falloff(distance_to_bounds(position, &bounds)),
+            None => {
+                let mut max_factor: f32 = 0.0;
+                for hit in &hits {
+                    let factor = self.falloff(distance_to_bounds(position, &hit.bounds));
+                    max_factor = max_factor.max(factor);
+                }
+                max_factor
+            }
+        };
         target.apply_health_damage(damage * self.config.hull_damage_multiplier * hull_factor);
         DamageReport {
             breached: newly_breached,
@@ -290,11 +312,32 @@ impl DamageSystem {
         }
     }
 
+    /// Seal or open every graph record of the hole between two compartments.
+    /// The ship's own state is the source of truth for the seal flag; this
+    /// keeps the damage graph from disagreeing with it (scan finding).
+    pub fn set_bulkhead_seal_between(&self, a: EntityId, b: EntityId, sealed: bool) -> bool {
+        self.graph.lock().set_bulkhead_seal_between(a, b, sealed)
+    }
+
+    /// The damage graph's seal flag for one bulkhead record, for callers that
+    /// keep a second copy of the same hole in sync.
+    pub fn bulkhead_is_sealed(&self, id: EntityId) -> Option<bool> {
+        self.graph
+            .lock()
+            .get_bulkhead(id)
+            .map(|edge| edge.is_sealed)
+    }
+
     fn falloff(&self, distance: f32) -> f32 {
         // Validated falloff: non-finite/inverted configs must not invert damage
         // (negative power = farther hurts more) or NaN-poison.
+        //
+        // A non-finite DISTANCE is refused as no damage, not as full damage.
+        // `distance_to_bounds` answers INFINITY for a non-finite impact or box,
+        // and a NaN can only arrive from a broken caller; scoring either as
+        // `1.0` would turn garbage into a point-blank hit.
         if !distance.is_finite() || distance < 0.0 {
-            return 1.0;
+            return 0.0;
         }
         let falloff =
             if self.config.falloff_distance.is_finite() && self.config.falloff_distance >= 0.0 {
@@ -339,6 +382,12 @@ fn distance_to_bounds(point: Vec3f, bounds: &Bounds) -> f32 {
     // arrive from the wire. Re-order here as well: the sink does not assume
     // the source normalized.
     let bounds = bounds.normalized();
+    // A non-finite point or box has no meaningful nearest point: clamping
+    // would return the point itself on that axis and collapse the distance to
+    // 0, i.e. full damage. The caller's `falloff` reads INFINITY as zero.
+    if !point.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
+        return f32::INFINITY;
+    }
     // Bug №65: inverted bounds must not panic. Lives in `finite` so every call
     // site shares one implementation.
     use crate::finite::safe_clamp;
@@ -421,6 +470,121 @@ mod tests {
     /// A compartment box spanning x/y 0..10 and sitting at z 0..2.
     fn compartment_bounds() -> Bounds {
         Bounds::new(Vec3f::new(0.0, 0.0, 0.0), Vec3f::new(10.0, 10.0, 2.0))
+    }
+
+    /// A target that can name its hull box and carries an arbitrary
+    /// compartment list, for the hull-falloff cases.
+    struct HullShip {
+        hull_damage: RefCell<f32>,
+        compartments: Vec<CompartmentHit>,
+        hull: Option<Bounds>,
+    }
+
+    impl HullShip {
+        fn new(compartments: Vec<CompartmentHit>, hull: Option<Bounds>) -> Self {
+            Self {
+                hull_damage: RefCell::new(0.0),
+                compartments,
+                hull,
+            }
+        }
+
+        fn hull(&self) -> f32 {
+            *self.hull_damage.borrow()
+        }
+    }
+
+    impl DamageTarget for HullShip {
+        fn entity_id(&self) -> EntityId {
+            EntityId::new(2)
+        }
+
+        fn compartment_hits(&self) -> Vec<CompartmentHit> {
+            self.compartments.clone()
+        }
+
+        fn apply_health_damage(&self, amount: f32) {
+            *self.hull_damage.borrow_mut() += amount;
+        }
+
+        fn apply_compartment_damage(&self, _id: EntityId, _damage: f32, _position: Vec3f) {}
+
+        fn hull_bounds(&self) -> Option<Bounds> {
+            self.hull
+        }
+    }
+
+    fn compartment_at(bounds: Bounds) -> CompartmentHit {
+        CompartmentHit {
+            entity_id: EntityId::new(10),
+            name: "box".into(),
+            bounds,
+            max_water_level: 100.0,
+            pump_capacity: 5.0,
+        }
+    }
+
+    /// The hull box around the origin every hull test uses.
+    fn hull_bounds() -> Bounds {
+        Bounds::new(
+            Vec3f::new(-10.0, -10.0, -10.0),
+            Vec3f::new(10.0, 10.0, 10.0),
+        )
+    }
+
+    /// The defect: hull damage was the best factor over the compartments, so
+    /// a blast that struck the hull while every compartment was beyond
+    /// `max_damage_radius` dealt the hull nothing.
+    #[test]
+    fn a_hull_hit_far_from_every_compartment_still_damages_the_hull() {
+        let sys = DamageSystem::new();
+        let far = Bounds::new(
+            Vec3f::new(1000.0, 1000.0, 1000.0),
+            Vec3f::new(1010.0, 1010.0, 1010.0),
+        );
+        let ship = HullShip::new(vec![compartment_at(far)], Some(hull_bounds()));
+
+        sys.apply_damage_to_ship(&ship, Vec3f::ZERO, 100.0);
+
+        assert!(
+            ship.hull() > 99.0,
+            "a point-blank hull hit dealt {} because no compartment was near",
+            ship.hull()
+        );
+    }
+
+    /// The other half of the defect: with no compartments at all the hull used
+    /// to take the full blast from any distance. Its own box is the geometry.
+    #[test]
+    fn a_hull_with_no_compartments_still_has_a_distance() {
+        let sys = DamageSystem::new();
+
+        let far = HullShip::new(Vec::new(), Some(hull_bounds()));
+        sys.apply_damage_to_ship(&far, Vec3f::new(1000.0, 0.0, 0.0), 100.0);
+        assert_eq!(
+            far.hull(),
+            0.0,
+            "a distant blast hit a hull with no compartments"
+        );
+
+        let near = HullShip::new(Vec::new(), Some(hull_bounds()));
+        sys.apply_damage_to_ship(&near, Vec3f::ZERO, 100.0);
+        assert!(
+            near.hull() > 99.0,
+            "a point-blank hit dealt only {}",
+            near.hull()
+        );
+    }
+
+    /// A target that names neither a hull nor any compartment gives the blast
+    /// no geometry to have reached: it takes nothing. (The old rule handed it
+    /// the full blast at any distance.)
+    #[test]
+    fn a_target_with_no_hull_and_no_compartments_takes_no_hull_damage() {
+        let sys = DamageSystem::new();
+        let ship = HullShip::new(Vec::new(), None);
+        sys.apply_damage_to_ship(&ship, Vec3f::new(1000.0, 0.0, 1000.0), 100.0);
+        assert_eq!(ship.hull(), 0.0);
     }
 
     /// The blast position that actually exposes Bug №199: it lies **inside** the
@@ -510,5 +674,37 @@ mod tests {
         );
         let d = distance_to_bounds(Vec3f::new(13.0, 5.0, 1.0), &bounds);
         assert!((d - 3.0).abs() < 1e-4, "expected 3.0, got {d}");
+    }
+
+    /// Garbage distance is no damage, not full damage. `distance_to_bounds`
+    /// answers INFINITY for non-finite input, and a NaN can only come from a
+    /// broken caller; the old `return 1.0` scored both as a point-blank hit.
+    #[test]
+    fn a_non_finite_distance_deals_no_damage() {
+        let sys = DamageSystem::new();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert_eq!(sys.falloff(bad), 0.0, "falloff({bad}) was not refused");
+        }
+    }
+
+    /// An infinite "damage" is not a blast. The guard rejected NaN and
+    /// non-positive values only, so +inf reached the compartment, the hull and
+    /// the damage graph with an unbounded amount (scan finding).
+    #[test]
+    fn an_infinite_blast_is_refused() {
+        let sys = DamageSystem::new();
+        let ship = RecordingShip::new(compartment_bounds());
+        let report = sys.apply_damage_to_ship(&ship, Vec3f::new(5.0, 5.0, 1.0), f32::INFINITY);
+        assert!(
+            report.inflicted.is_empty(),
+            "infinity was reported as a hit"
+        );
+        assert!(report.breached.is_empty());
+        assert_eq!(ship.hull(), 0.0, "infinity reached the hull");
+        assert_eq!(
+            ship.compartment_total(),
+            0.0,
+            "infinity reached a compartment"
+        );
     }
 }

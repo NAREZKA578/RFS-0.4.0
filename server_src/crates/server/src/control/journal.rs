@@ -17,15 +17,15 @@
 //! was being written would be a lie of exactly the kind the config rules
 //! refuse.
 
+use super::clock::format_now;
 use anyhow::Context;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
 /// The tail `audit` reads from and the ring keeps: recent actions, capped.
@@ -33,6 +33,11 @@ use tracing::warn;
 /// the whole history, the ring only what a scan can see at a glance.
 /// №755: ×4 — the scan window grows with the volume the panel now sees.
 pub const RING_CAP: usize = 2048;
+
+/// One journal file is capped at this size before it is rotated to
+/// `<file>.1`. A journal is an operational record, not an archive: without a
+/// cap it grows for the life of the deployment and every append costs more.
+pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// One journaled action. `ts` is UTC wall time (`…T…Z`), `source` is the
 /// door (`"door"`) or the tick loop (`"loop"`), `command` is the command
@@ -54,6 +59,10 @@ struct Inner {
     file: Mutex<Option<File>>,
     ring: Mutex<Vec<Entry>>,
     file_failed: AtomicBool,
+    /// The live file's path, so rotation can rename and reopen it.
+    path: PathBuf,
+    /// Rotate before a write that would cross this size.
+    max_bytes: u64,
 }
 
 /// A cloneable handle; the door and the loop each hold one over the same
@@ -69,6 +78,11 @@ impl ActionJournal {
     /// is: a door that mutates the match without a journal would be acting
     /// outside the plan's own contract for stage 2.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_limit(path, DEFAULT_MAX_BYTES)
+    }
+
+    /// [`Self::open`] with an explicit rotation cap; tests use a tiny one.
+    fn open_with_limit(path: &Path, max_bytes: u64) -> anyhow::Result<Self> {
         let file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -79,6 +93,8 @@ impl ActionJournal {
                 file: Mutex::new(Some(file)),
                 ring: Mutex::new(Vec::new()),
                 file_failed: AtomicBool::new(false),
+                path: path.to_path_buf(),
+                max_bytes,
             }),
         })
     }
@@ -113,12 +129,41 @@ impl ActionJournal {
             Err(_) => "{}".to_string(),
         };
         let mut guard = self.inner.file.lock();
+        let line = format!("{line}\n");
+        let would_exceed = guard.as_ref().is_some_and(|file| {
+            file.metadata()
+                .map(|meta| meta.len().saturating_add(line.len() as u64) > self.inner.max_bytes)
+                .unwrap_or(false)
+        });
+        if would_exceed {
+            if let Err(error) = self.rotate(&mut guard) {
+                if guard.is_none() {
+                    // The reopen failed too: there is no file left to append
+                    // to. Flagging the journal is what makes `audit` answer
+                    // `file_broken: true` instead of pretending the line was
+                    // written.
+                    self.inner.file_failed.store(true, Ordering::Relaxed);
+                    warn!(
+                        "action journal: rotation failed ({error}) and the file could not be \
+                         reopened; actions keep the ring only"
+                    );
+                    return;
+                }
+                warn!("action journal: rotation failed ({error}); continuing on the same file");
+            }
+        }
         let Some(file) = guard.as_mut() else {
+            // No handle even though no rotation was attempted: the journal is
+            // broken, and the caller must be able to see that.
+            self.inner.file_failed.store(true, Ordering::Relaxed);
+            warn!(
+                source = entry.source,
+                command = entry.command,
+                "action journal: no file handle; the action stays in the ring"
+            );
             return;
         };
-        let written = file
-            .write_all(format!("{line}\n").as_bytes())
-            .and_then(|()| file.flush());
+        let written = file.write_all(line.as_bytes()).and_then(|()| file.flush());
         if written.is_err() {
             self.inner.file_failed.store(true, Ordering::Relaxed);
             *guard = None;
@@ -128,6 +173,28 @@ impl ActionJournal {
                 "action journal: the file stopped accepting writes; actions keep the ring only"
             );
         }
+    }
+
+    /// Move the live file to `<file>.1` and reopen a fresh one.
+    ///
+    /// The live handle is ALWAYS reopened, even when the rename fails: a
+    /// failed rotation must not also stop the journal. The rename's own
+    /// result is returned so the caller can say what happened.
+    fn rotate(&self, guard: &mut Option<File>) -> std::io::Result<()> {
+        *guard = None;
+        let rotated = PathBuf::from(format!("{}.1", self.inner.path.display()));
+        let renamed = (|| -> std::io::Result<()> {
+            if rotated.exists() {
+                std::fs::remove_file(&rotated)?;
+            }
+            std::fs::rename(&self.inner.path, &rotated)
+        })();
+        let fresh = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.inner.path)?;
+        *guard = Some(fresh);
+        renamed
     }
 
     /// The last `tail` actions, oldest first. `audit` asks for this; a larger
@@ -143,43 +210,6 @@ impl ActionJournal {
     pub fn file_failed(&self) -> bool {
         self.inner.file_failed.load(Ordering::Relaxed)
     }
-}
-
-/// UTC wall time formatted for the journal: `2026-11-04T12:34:56.123Z`. The
-/// days to civil conversion is Howard Hinnant's `civil_from_days`, rejected
-/// here in favour of a tested 30-line function over a new dependency (plan
-/// А.1 item 5: none needed for the control port).
-fn format_now() -> String {
-    let wall = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format_utc(wall)
-}
-
-fn format_utc(wall: Duration) -> String {
-    let secs = wall.as_secs();
-    let millis = wall.subsec_millis();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (y, mo, d) = civil_from_days(days);
-    let (h, mi, s) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{millis:03}Z")
-}
-
-/// Count of whole days since 1970-01-01 → a (year, month, day) UTC triple.
-/// `div_euclid` keeps `era` exact for negative (pre-epoch) day counts, so a
-/// clock jumped behind 1970 formats something sane instead of wrapping.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m as u32, d)
 }
 
 #[cfg(test)]
@@ -200,29 +230,72 @@ mod journal_tests {
         base
     }
 
-    /// Format pins against dates chosen for their exposure: the epoch, a
-    /// leap day (2000-02-29), a date past the 2100 non-leap century rule
-    /// (2033 is still short of it — 2100 is where naive leap logic rots),
-    /// and a known-good popular reference (1_700_000_000).
     #[test]
-    fn the_utc_formatter_pins_known_dates() {
-        let f = |s: u64| format_utc(Duration::from_secs(s));
-        assert_eq!(f(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(f(951_782_400), "2000-02-29T00:00:00.000Z", "leap day");
-        assert_eq!(f(1_700_000_000), "2023-11-14T22:13:20.000Z");
-        // 2100 is not a leap year (century rule); 2100-01-01 = 47_482 days,
-        // Jan(31)+Feb(28) puts Mar 1 on day 47_541 = 4_107_542_400. The naive
-        // 400-year leap wrap would name 2100-02-29 here.
-        assert_eq!(f(4_107_542_400), "2100-03-01T00:00:00.000Z");
+    fn the_journal_rotates_at_its_size_cap() {
+        let dir = temp_dir("rotate");
+        let path = dir.join("journal.jsonl");
+        // A tiny cap: every line is ~100 bytes, so ten entries force several
+        // rotations. The exact count is deliberately not asserted.
+        let journal = ActionJournal::open_with_limit(&path, 150).expect("the journal opens");
+        for i in 0..10 {
+            journal.record("door", &format!("entry-{i}"), "queued");
+        }
+
+        let rotated = std::path::PathBuf::from(format!("{}.1", path.display()));
+        assert!(rotated.exists(), "the capped journal must rotate");
+        let history = std::fs::read_to_string(&rotated).expect("the rotated file is readable");
+        let current = std::fs::read_to_string(&path).expect("the live file is readable");
+        assert!(!history.is_empty(), "rotation must keep the older lines");
+        assert!(
+            !current.contains("entry-0"),
+            "the oldest lines must have rotated away: {current}"
+        );
+        assert!(
+            current.contains("entry-9"),
+            "the newest line must be in the live file: {current}"
+        );
+        assert!(!journal.file_failed(), "rotation is not a write failure");
     }
 
-    /// A clock behind epoch (`unwrap_or_default` path) formats as 1970, not
-    /// as a panic: a journal must never be the thing that takes the server
-    /// down.
+    /// Rotation moves the FILE, never the in-memory ring: `audit` answers
+    /// from the ring, and if a rotation reset it the last actions would
+    /// vanish from the operator's view exactly when the file got big.
     #[test]
-    fn the_formatter_survives_a_pre_epoch_clock() {
-        let y = civil_from_days(-1_000).0;
-        assert!(y < 1970, "a pre-epoch day belongs before 1970");
+    fn a_rotation_keeps_the_ring_intact() {
+        let dir = temp_dir("rotate_ring");
+        let path = dir.join("journal_ring_rotation.jsonl");
+        let journal = ActionJournal::open_with_limit(&path, 150).expect("the journal opens");
+        for i in 0..10 {
+            journal.record("door", &format!("entry-{i}"), "queued");
+        }
+        assert!(!journal.file_failed(), "rotation is not a write failure");
+        let tail = journal.snapshot_tail(10);
+        assert_eq!(tail.len(), 10, "the ring must keep every recent action");
+        assert_eq!(tail[9].command, "entry-9", "the newest action is last");
+        assert_eq!(tail[0].command, "entry-0", "the ring stays oldest first");
+    }
+
+    /// A journal with no file handle must say it is broken. The old append
+    /// returned silently, so `audit` reported `file_broken: false` while
+    /// nothing was being written anywhere.
+    #[test]
+    fn a_lost_file_handle_marks_the_journal_broken() {
+        let path = temp_dir("lost_handle").join("journal.jsonl");
+        let journal = ActionJournal::open(&path).expect("the journal opens");
+        // The state a failed rotation leaves behind: no handle to append to.
+        *journal.inner.file.lock() = None;
+
+        journal.record("door", "after the failure", "queued");
+
+        assert!(
+            journal.file_failed(),
+            "a journal that cannot write must report itself broken"
+        );
+        let tail = journal.snapshot_tail(1);
+        assert_eq!(
+            tail[0].command, "after the failure",
+            "the ring still keeps the action for the in-memory audit"
+        );
     }
 
     #[test]

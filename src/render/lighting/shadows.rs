@@ -1,6 +1,10 @@
 //! Shadows
 //!
 //! **CLIENT-SIDE ONLY - NOT CONNECTED TO SERVER CODE**
+//!
+//! `CascadedShadowMap` is a scaffold: the live frame uses `passes::shadow`
+//! with one manual orthographic cascade, and nothing in the renderer consumes
+//! these cascade matrices yet.
 
 use crate::rhi::core::Device;
 use crate::rhi::resource::{Texture, TextureView, TextureViewDesc, TextureViewType};
@@ -9,11 +13,16 @@ use glam::{Mat4, Vec3};
 
 /// Shadow configuration for the lighting module.
 ///
-/// Bug #129: this is a separate representation from
-/// [`crate::render::passes::shadow::ShadowConfig`], which is the config the
-/// shadow render pass actually consumes. The two share `resolution`, `bias`, and
-/// `normal_bias` but differ in cascade/quality fields; do not assume they are
-/// interchangeable.
+/// Bug #129: this is the ONE `ShadowConfig` for the whole render layer. It
+/// used to exist twice under the same name - here and in
+/// [`crate::render::passes::shadow`] - with different fields, so "the shadow
+/// config" meant two incompatible things depending on the import. The shadow
+/// pass re-exports this type, and the cascade fields the lighting module
+/// needed live here too.
+///
+/// The default keeps the values the shadow pass has always run with (a
+/// 1024-pixel map, one cascade): this type is now what the pass consumes, and
+/// changing its default silently would resize every existing shadow map.
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
     pub enabled: bool,
@@ -21,16 +30,22 @@ pub struct ShadowConfig {
     pub bias: f32,
     pub normal_bias: f32,
     pub quality: ShadowQuality,
+    /// How many shadow maps a directional light gets.
+    pub cascade_count: usize,
+    /// The far distance of each cascade, increasing.
+    pub cascade_distances: Vec<f32>,
 }
 
 impl Default for ShadowConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            resolution: 2048,
-            bias: 0.0001,
-            normal_bias: 0.001,
+            resolution: 1024,
+            bias: 0.001,
+            normal_bias: 0.01,
             quality: ShadowQuality::Medium,
+            cascade_count: 1,
+            cascade_distances: vec![10.0, 50.0, 100.0, 200.0],
         }
     }
 }
@@ -61,6 +76,29 @@ impl Default for CascadedShadowConfig {
             cascade_count: 4,
             cascade_distances: vec![10.0, 50.0, 100.0, 200.0],
             cascade_resolutions: vec![2048; 4],
+            transition_factor: 0.1,
+        }
+    }
+}
+
+/// The cascade view of a [`ShadowConfig`].
+///
+/// Bug #129: the lighting module kept two shadow shapes - this cascade config
+/// and [`ShadowConfig`] - and a caller had to know which one a given path
+/// wanted. The conversion is the bridge: the pass's unified config describes
+/// the same cascades (count, distances, one resolution per map), so the
+/// cascade builder can be fed from it without a second source of truth.
+impl From<ShadowConfig> for CascadedShadowConfig {
+    fn from(value: ShadowConfig) -> Self {
+        let cascade_count = value.cascade_count.max(1);
+        Self {
+            cascade_count,
+            cascade_distances: if value.cascade_distances.is_empty() {
+                vec![10.0, 50.0, 100.0, 200.0]
+            } else {
+                value.cascade_distances
+            },
+            cascade_resolutions: vec![value.resolution.max(1); cascade_count],
             transition_factor: 0.1,
         }
     }
@@ -99,6 +137,31 @@ pub fn safe_up(direction: Vec3) -> Vec3 {
 /// True when every element of the matrix is finite.
 fn is_finite_mat4(m: &Mat4) -> bool {
     m.as_ref().iter().all(|v| v.is_finite())
+}
+
+/// `look_at_rh` with a finite direction and a safe up vector.
+///
+/// Returns `None` for a non-finite position or a non-finite result, so a
+/// caller keeps its previous matrix instead of storing NaN.
+fn stable_look_at(position: Vec3, direction: Vec3, up: Vec3) -> Option<Mat4> {
+    if !position.is_finite() {
+        return None;
+    }
+    let direction = if direction.is_finite() && direction.length_squared() > 1e-12 {
+        direction.normalize()
+    } else {
+        Vec3::NEG_Z
+    };
+    let up = if up.is_finite()
+        && up.length_squared() > 1e-12
+        && direction.cross(up).length_squared() > 1e-12
+    {
+        up.normalize()
+    } else {
+        safe_up(direction)
+    };
+    let view = Mat4::look_at_rh(position, position + direction, up);
+    is_finite_mat4(&view).then_some(view)
 }
 
 /// Camera world position and forward axis, recovered from a view matrix.
@@ -206,8 +269,17 @@ impl CascadedShadowMap {
     }
 
     pub fn update(&mut self, camera_view: Mat4, camera_proj: Mat4, cascade_distances: &[f32]) {
+        // `cascade_count` is public and may have been raised after
+        // construction; the per-cascade vectors are the real capacity. Never
+        // index past them (the old loop panicked on `light_view_matrices[i]`).
+        let count = self
+            .config
+            .cascade_count
+            .min(self.light_view_matrices.len())
+            .min(self.light_proj_matrices.len())
+            .min(self.light_view_proj_matrices.len());
         // Guard short/unsorted slices (index OOB panic, degenerate near>=far).
-        if cascade_distances.len() < self.config.cascade_count {
+        if count == 0 || cascade_distances.len() < count {
             return;
         }
 
@@ -222,7 +294,7 @@ impl CascadedShadowMap {
         // fitted into a square box wastes shadow-map resolution on the sides.
         let aspect = projection_aspect(camera_proj);
 
-        for i in 0..self.config.cascade_count {
+        for i in 0..count {
             let near = if i == 0 {
                 0.1
             } else {
@@ -248,8 +320,11 @@ impl CascadedShadowMap {
             // cascade's own depth slice: an orthographic light has no frustum
             // corner to fit, so the box itself defines the covered depth, and
             // it must reach past the slice on both sides.
-            let proj =
-                Mat4::orthographic_rh_gl(-half_x, half_x, -half_y, half_y, -half * 2.0, half * 4.0);
+            // Vulkan clip space is 0 <= z <= 1 (the shaders invert depth with
+            // that convention), so the orthographic box starts just in front
+            // of the light rather than at a negative near plane. The slice
+            // spans [half, 3*half] from the light, so 0.1..4*half covers it.
+            let proj = Mat4::orthographic_rh(-half_x, half_x, -half_y, half_y, 0.1, half * 4.0);
 
             // Create view matrix (looking in light direction).
             //
@@ -271,9 +346,15 @@ impl CascadedShadowMap {
                 continue;
             }
 
-            self.light_view_matrices[i] = view;
-            self.light_proj_matrices[i] = proj;
-            self.light_view_proj_matrices[i] = vp;
+            if let Some(slot) = self.light_view_matrices.get_mut(i) {
+                *slot = view;
+            }
+            if let Some(slot) = self.light_proj_matrices.get_mut(i) {
+                *slot = proj;
+            }
+            if let Some(slot) = self.light_view_proj_matrices.get_mut(i) {
+                *slot = vp;
+            }
         }
     }
 
@@ -317,16 +398,27 @@ impl OmnidirectionalShadowMap {
         far: f32,
     ) -> crate::rhi::error::RhiResult<Self> {
         // Create cube map through device (Bug №262 class: no CPU-only RHI resource stubs).
-        let cube_map = device.create_texture(
-            resolution,
-            resolution,
-            1,
-            Format::D32_SFLOAT,
-            TextureUsage::DEPTH_STENCIL_ATTACHMENT | TextureUsage::SAMPLED,
-            1,
-        )?;
+        //
+        // Six layers: a cube map IS a six-layer array. The old single-layer
+        // image made every per-face view invalid (a Cube view needs six
+        // layers, and layer `face` did not exist past 0), so this
+        // constructor could never succeed.
+        let cube_map = device.create_texture_from_desc(&crate::rhi::TextureDesc {
+            width: resolution,
+            height: resolution,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 6,
+            format: Format::D32_SFLOAT,
+            usage: TextureUsage::DEPTH_STENCIL_ATTACHMENT | TextureUsage::SAMPLED,
+            sample_count: crate::rhi::SampleCount::X1,
+            dimensions: crate::rhi::TextureDimensions::D2,
+            sharing_mode: crate::rhi::SharingMode::Exclusive,
+            queue_family_indices: Vec::new(),
+        })?;
 
-        // Create views for each face
+        // Create views for each face. A D2Array slice, not a Cube view: one
+        // face of a cube is exactly one layer, while a Cube view names six.
         let mut cube_views = Vec::with_capacity(6);
         for face in 0..6u32 {
             let view = device.create_texture_view(
@@ -334,7 +426,7 @@ impl OmnidirectionalShadowMap {
                 &TextureViewDesc {
                     texture: cube_map.clone(),
                     format: None,
-                    view_type: TextureViewType::Cube,
+                    view_type: TextureViewType::D2Array,
                     aspects: TextureAspectFlags::DEPTH,
                     base_mip_level: 0,
                     mip_level_count: 1,
@@ -356,7 +448,8 @@ impl OmnidirectionalShadowMap {
         ];
 
         // Create projection matrix
-        let proj_matrix = Mat4::perspective_rh_gl(
+        // Vulkan depth convention (0..1), like every other projection here.
+        let proj_matrix = Mat4::perspective_rh(
             std::f32::consts::PI / 2.0, // 90 degrees
             1.0,
             near,
@@ -375,11 +468,12 @@ impl OmnidirectionalShadowMap {
     }
 
     pub fn get_view_matrix(&self, face: usize) -> Mat4 {
-        if face < 6 {
-            self.view_matrices[face]
-        } else {
-            Mat4::IDENTITY
-        }
+        // A cube has six faces; anything else has no view and must not
+        // index the array.
+        self.view_matrices
+            .get(face)
+            .copied()
+            .unwrap_or(Mat4::IDENTITY)
     }
 
     pub fn get_proj_matrix(&self) -> Mat4 {
@@ -387,7 +481,12 @@ impl OmnidirectionalShadowMap {
     }
 
     pub fn get_view_proj_matrix(&self, face: usize) -> Mat4 {
-        self.proj_matrix * self.get_view_matrix(face)
+        match self.view_matrices.get(face) {
+            Some(view) => self.proj_matrix * *view,
+            // No face, no matrix: identity is the documented neutral value,
+            // and `proj * identity` would look like a valid face-0-ish view.
+            None => Mat4::IDENTITY,
+        }
     }
 
     pub fn get_face_view(&self, face: usize) -> Option<&TextureView> {
@@ -446,7 +545,7 @@ impl SpotLightShadowMap {
             },
         )?;
 
-        let proj_matrix = Mat4::perspective_rh_gl(fov, aspect_ratio, near, far);
+        let proj_matrix = Mat4::perspective_rh(fov, aspect_ratio, near, far);
 
         Ok(Self {
             resolution,
@@ -463,11 +562,60 @@ impl SpotLightShadowMap {
     }
 
     pub fn update(&mut self, position: Vec3, direction: Vec3, up: Vec3) {
-        self.view_matrix = Mat4::look_at_rh(position, position + direction, up);
-        self.view_proj_matrix = self.proj_matrix * self.view_matrix;
+        // A zero or non-finite direction normalizes to NaN, and an up vector
+        // parallel to it collapses the look-at basis to NaN. Guard both: a
+        // stale matrix is better than one that poisons every shaded pixel.
+        let Some(view) = stable_look_at(position, direction, up) else {
+            return;
+        };
+        let view_proj = self.proj_matrix * view;
+        if !is_finite_mat4(&view_proj) {
+            return;
+        }
+        self.view_matrix = view;
+        self.view_proj_matrix = view_proj;
     }
 
     pub fn get_view_proj_matrix(&self) -> Mat4 {
         self.view_proj_matrix
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    /// `cascade_count` is public: raising it past the constructed vectors used
+    /// to index out of bounds inside `update`.
+    #[test]
+    fn a_public_cascade_count_past_the_vectors_does_not_panic() {
+        let mut csm =
+            CascadedShadowMap::new(CascadedShadowConfig::default(), Vec3::new(0.3, -1.0, 0.2));
+        csm.config.cascade_count = usize::MAX;
+        csm.update(
+            Mat4::look_at_rh(Vec3::new(5.0, 5.0, 5.0), Vec3::ZERO, Vec3::Y),
+            Mat4::perspective_rh(std::f32::consts::FRAC_PI_4, 1.0, 0.1, 500.0),
+            &[10.0, 50.0, 100.0, 200.0],
+        );
+        // The four real cascades still updated; a missing one is identity.
+        assert!(csm.get_cascade_matrix(0).is_finite());
+        assert_eq!(csm.get_cascade_matrix(999), Mat4::IDENTITY);
+    }
+
+    /// A degenerate direction or an up parallel to it must not produce NaN.
+    #[test]
+    fn a_degenerate_look_at_stays_finite() {
+        for (direction, up) in [
+            (Vec3::ZERO, Vec3::Y),
+            (Vec3::Y, Vec3::Y),
+            (Vec3::new(f32::NAN, 0.0, 1.0), Vec3::Y),
+        ] {
+            let view = stable_look_at(Vec3::ZERO, direction, up).expect("a finite view");
+            assert!(is_finite_mat4(&view), "{direction:?} / {up:?} -> {view:?}");
+        }
+        assert!(
+            stable_look_at(Vec3::splat(f32::NAN), Vec3::NEG_Z, Vec3::Y).is_none(),
+            "a non-finite position has no view"
+        );
     }
 }

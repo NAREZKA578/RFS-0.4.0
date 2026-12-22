@@ -11,6 +11,36 @@ use std::collections::{HashMap, HashSet};
 /// An absolute rectangle: x, y, width, height.
 pub type UiRect = (f32, f32, f32, f32);
 
+/// The overlap of two rectangles, clamped to a zero-sized rect when they do
+/// not touch.
+///
+/// A zero-sized result rather than `None`: a clip rectangle is threaded down a
+/// whole subtree, and making every consumer handle an option would hide the
+/// common case (a child entirely outside its viewport) in boilerplate. A rect
+/// with no area contains nothing, which is exactly the answer.
+pub fn intersect_rect(a: UiRect, b: UiRect) -> UiRect {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// Whether `rect` contains the point. A rect with no area contains nothing.
+pub fn rect_contains_point(rect: UiRect, x: f32, y: f32) -> bool {
+    rect.2 > 0.0
+        && rect.3 > 0.0
+        && x >= rect.0
+        && x <= rect.0 + rect.2
+        && y >= rect.1
+        && y <= rect.1 + rect.3
+}
+
+/// Whether `inner` is entirely outside `outer`, so drawing it is pointless.
+pub fn rect_outside(inner: UiRect, outer: UiRect) -> bool {
+    intersect_rect(inner, outer).2 <= 0.0 || intersect_rect(inner, outer).3 <= 0.0
+}
+
 /// Places one element inside its containing box.
 ///
 /// Anchor picks the point of the containing box, pivot picks the point of the
@@ -104,6 +134,91 @@ pub fn resolve_one(element: &UiElement, parent: UiRect) -> UiRect {
     )
 }
 
+/// Element ids in ascending order.
+///
+/// A `HashMap` has no order, and a child claimed by two parents keeps "the
+/// first" one: without a defined order that is a different parent on every
+/// run, so the same tree resolves differently. Ascending id is the same
+/// tiebreak the draw order uses.
+fn sorted_ids(elements: &HashMap<UiElementId, UiElement>) -> Vec<UiElementId> {
+    let mut ids: Vec<UiElementId> = elements.keys().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The inherited clip rectangle of every element: the intersection of `root`
+/// with the resolved rect of every ancestor that clips its children.
+///
+/// This is the "clip propagates down the tree" rule in one place. An element
+/// that does not clip contributes nothing, so a subtree under no clipping
+/// container resolves to the root (the whole target) rather than to nothing.
+/// A child of a clipping element is clipped by its parent even if the child's
+/// own rectangle sticks out of it - that is what makes an overflowing list
+/// stop painting at its viewport edge.
+pub fn resolve_clips(
+    elements: &HashMap<UiElementId, UiElement>,
+    rects: &HashMap<UiElementId, UiRect>,
+    root: UiRect,
+) -> HashMap<UiElementId, UiRect> {
+    let mut parent_of: HashMap<UiElementId, UiElementId> = HashMap::new();
+    for id in sorted_ids(elements) {
+        let Some(element) = elements.get(&id) else {
+            continue;
+        };
+        for &child in &element.children {
+            parent_of.entry(child).or_insert(element.id);
+        }
+    }
+
+    let mut clips: HashMap<UiElementId, UiRect> = HashMap::with_capacity(elements.len());
+    for id in sorted_ids(elements) {
+        let Some(element) = elements.get(&id) else {
+            continue;
+        };
+        // Walk up to the nearest ancestor whose clip was already resolved.
+        // Collecting the chain first keeps this iterative (a deep tree must
+        // not recurse) without resolving the same ancestor twice.
+        //
+        // A malformed tree can point an element at one of its own
+        // descendants (a parent cycle). `resolve_rects` survives that input,
+        // and this walk must too: without the visited set it never ends.
+        let mut chain: Vec<UiElementId> = Vec::new();
+        let mut visited: std::collections::HashSet<UiElementId> = std::collections::HashSet::new();
+        let mut cursor = Some(element.id);
+        let mut clip = loop {
+            let Some(id) = cursor else { break root };
+            if let Some(&stored) = clips.get(&id) {
+                // `stored` is what applies to `id` itself; its children also
+                // inherit its own rect when it clips.
+                break if elements.get(&id).is_some_and(|e| e.clip_children) {
+                    intersect_rect(stored, rects.get(&id).copied().unwrap_or(root))
+                } else {
+                    stored
+                };
+            }
+            if !visited.insert(id) {
+                // The cycle has no resolved ancestor: the root clip is the
+                // only defensible answer, and it terminates.
+                break root;
+            }
+            chain.push(id);
+            cursor = parent_of.get(&id).copied();
+        };
+        for id in chain.into_iter().rev() {
+            // The element's own clip applies to its descendants; the
+            // element itself is clipped by its ancestors only, which is why
+            // the intersection is taken after the element's entry is stored.
+            clips.insert(id, clip);
+            if elements.get(&id).is_some_and(|e| e.clip_children) {
+                if let Some(rect) = rects.get(&id) {
+                    clip = intersect_rect(clip, *rect);
+                }
+            }
+        }
+    }
+    clips
+}
+
 /// Resolves every element's rectangle from the tree, in one pass.
 ///
 /// `root` is the containing box for elements with no parent.
@@ -116,7 +231,10 @@ pub fn resolve_rects(
     root: UiRect,
 ) -> HashMap<UiElementId, UiRect> {
     let mut parent_of: HashMap<UiElementId, UiElementId> = HashMap::new();
-    for element in elements.values() {
+    for id in sorted_ids(elements) {
+        let Some(element) = elements.get(&id) else {
+            continue;
+        };
         for &child in &element.children {
             // An element claimed by two parents keeps the first; drawing it
             // twice at different places would be worse than drawing it once.
@@ -128,7 +246,10 @@ pub fn resolve_rects(
     let mut visited: HashSet<UiElementId> = HashSet::with_capacity(elements.len());
     let mut stack: Vec<(UiElementId, UiRect)> = Vec::new();
 
-    for element in elements.values() {
+    for id in sorted_ids(elements) {
+        let Some(element) = elements.get(&id) else {
+            continue;
+        };
         if parent_of.contains_key(&element.id) {
             continue;
         }
@@ -146,7 +267,10 @@ pub fn resolve_rects(
     // impossible to click, because hit testing only accepts a resolved rect.
     // Seed whatever is left instead. A malformed tree should lose its shape,
     // not its interactivity.
-    for element in elements.values() {
+    for id in sorted_ids(elements) {
+        let Some(element) = elements.get(&id) else {
+            continue;
+        };
         if !visited.insert(element.id) {
             continue;
         }
@@ -200,10 +324,13 @@ fn drain_subtrees(
             .filter_map(|c| elements.get(c))
             .collect();
         let sizes: Vec<(f32, f32)> = children.iter().map(|c| resolved_size(c, rect)).collect();
-        let placed = if parent.layout == UiLayoutMode::Row {
-            layout.place_row(&sizes)
-        } else {
-            layout.place_column(&sizes)
+        // Each child's own margin insets it inside the flow. Default margins
+        // are zero, so a tree that never set one places exactly as before.
+        let margins: Vec<[f32; 4]> = children.iter().map(|c| c.style.margin).collect();
+        let placed = match parent.layout {
+            UiLayoutMode::Row => layout.place_row_margined(&sizes, &margins),
+            UiLayoutMode::Grid => layout.place_grid(&sizes, parent.grid_columns.max(1)),
+            _ => layout.place_column_margined(&sizes, &margins),
         };
         for (child, local) in children.into_iter().zip(placed) {
             if !visited.insert(child.id) {
@@ -492,6 +619,67 @@ impl UiLayout {
         }
         out
     }
+
+    /// [`Self::place_column`], with each item's own margin around it.
+    ///
+    /// The parent margin still applies to the whole run; a child margin is
+    /// added on top of it, because the two describe different boxes (the
+    /// container's inset and the item's).
+    pub fn place_column_margined(&self, sizes: &[(f32, f32)], margins: &[[f32; 4]]) -> Vec<UiRect> {
+        let (x, mut y, _w, _h) = self.content_box();
+        let [m_left, m_top, _m_right, m_bottom] = self.margin;
+        let mut out = Vec::with_capacity(sizes.len());
+        for (index, &(w, h)) in sizes.iter().enumerate() {
+            let [l, t, _r, b] = margins.get(index).copied().unwrap_or([0.0; 4]);
+            if index > 0 {
+                y += self.spacing;
+            }
+            out.push((x + m_left + l, y + m_top + t, w, h));
+            y += m_top + t + h + b + m_bottom;
+        }
+        out
+    }
+
+    /// [`Self::place_row`], with each item's own margin around it.
+    pub fn place_row_margined(&self, sizes: &[(f32, f32)], margins: &[[f32; 4]]) -> Vec<UiRect> {
+        let (mut x, y, _w, _h) = self.content_box();
+        let [m_left, m_top, _m_right, _m_bottom] = self.margin;
+        let mut out = Vec::with_capacity(sizes.len());
+        for (index, &(w, h)) in sizes.iter().enumerate() {
+            let [l, t, r, _b] = margins.get(index).copied().unwrap_or([0.0; 4]);
+            if index > 0 {
+                x += self.spacing;
+            }
+            out.push((x + m_left + l, y + m_top + t, w, h));
+            x += m_left + l + w + r;
+        }
+        out
+    }
+
+    /// Places `sizes` in a grid `columns` cells wide inside the padded box.
+    ///
+    /// Cells share the content width evenly; a row is as tall as its tallest
+    /// item, and the next row starts below it plus `spacing`. An item keeps its
+    /// own measured size inside its cell (top-left of the cell), because a grid
+    /// is a placement rule, not a stretch rule.
+    pub fn place_grid(&self, sizes: &[(f32, f32)], columns: usize) -> Vec<UiRect> {
+        let (x, y, width, _height) = self.content_box();
+        let columns = columns.max(1);
+        let cell_w = width / columns as f32;
+        let mut out = Vec::with_capacity(sizes.len());
+        let mut row_y = y;
+        let mut row_height = 0.0f32;
+        for (index, &(w, h)) in sizes.iter().enumerate() {
+            let column = index % columns;
+            if column == 0 && index > 0 {
+                row_y += row_height + self.spacing;
+                row_height = 0.0;
+            }
+            out.push((x + cell_w * column as f32, row_y, w, h));
+            row_height = row_height.max(h);
+        }
+        out
+    }
 }
 
 /// How a container arranges its children.
@@ -510,6 +698,8 @@ pub enum UiLayoutMode {
     Row,
     /// Children are stacked top to bottom.
     Column,
+    /// Children are placed in a grid `grid_columns` cells wide.
+    Grid,
 }
 
 #[cfg(test)]
@@ -613,5 +803,174 @@ mod tests {
         let rects = resolve_rects(&map, (0.0, 0.0, 200.0, 100.0));
 
         assert_eq!(rects[&2], (7.0, 9.0, 50.0, 10.0));
+    }
+
+    #[test]
+    fn a_grid_places_cells_in_rows_of_the_requested_width() {
+        let layout = UiLayout::new(200.0, 200.0).with_spacing(4.0);
+        let placed = layout.place_grid(&[(30.0, 10.0), (30.0, 20.0), (30.0, 30.0)], 2);
+        // Two columns of 100: x is the cell's left edge, not the item's width.
+        assert_eq!(placed[0], (0.0, 0.0, 30.0, 10.0));
+        assert_eq!(placed[1], (100.0, 0.0, 30.0, 20.0));
+        // The second row starts below the tallest item of the first, plus
+        // the spacing.
+        assert_eq!(placed[2], (0.0, 24.0, 30.0, 30.0));
+    }
+
+    #[test]
+    fn a_grid_with_zero_columns_treats_them_as_one() {
+        // Zero would divide by zero; one column is the safe reading.
+        let layout = UiLayout::new(100.0, 100.0);
+        let placed = layout.place_grid(&[(10.0, 10.0), (10.0, 10.0)], 0);
+        assert_eq!(placed[0].0, 0.0);
+        assert_eq!(placed[1].0, 0.0);
+        assert!(placed[1].1 >= 10.0);
+    }
+
+    #[test]
+    fn a_child_margin_insets_it_inside_a_flow() {
+        let layout = UiLayout::new(100.0, 100.0);
+        let placed = layout.place_column_margined(&[(20.0, 10.0)], &[[3.0, 4.0, 5.0, 6.0]]);
+        assert_eq!(placed[0], (3.0, 4.0, 20.0, 10.0));
+        // Zero margins place exactly like the old method.
+        assert_eq!(
+            layout.place_column_margined(&[(20.0, 10.0)], &[[0.0; 4]]),
+            layout.place_column(&[(20.0, 10.0)])
+        );
+    }
+
+    #[test]
+    fn a_grid_container_resolves_its_children() {
+        let mut parent = UiElement::container(1);
+        parent.size = (100.0, 100.0);
+        parent.layout = UiLayoutMode::Grid;
+        parent.grid_columns = 2;
+        parent.children = vec![2, 3];
+
+        let mut a = UiElement::container(2);
+        a.size = (10.0, 10.0);
+        let mut b = UiElement::container(3);
+        b.size = (10.0, 20.0);
+
+        let map = tree(parent, vec![a, b]);
+        let rects = resolve_rects(&map, (0.0, 0.0, 100.0, 100.0));
+        assert_eq!(rects[&2], (0.0, 0.0, 10.0, 10.0));
+        assert_eq!(rects[&3], (50.0, 0.0, 10.0, 20.0));
+    }
+
+    #[test]
+    fn clips_are_inherited_down_the_tree() {
+        let mut root = UiElement::container(1);
+        root.size = (200.0, 200.0);
+        root.children = vec![2];
+
+        let mut viewport = UiElement::container(2);
+        viewport.size = (100.0, 50.0);
+        viewport.position = (20.0, 30.0);
+        viewport.clip_children = true;
+        viewport.children = vec![3];
+
+        let mut child = UiElement::container(3);
+        child.size = (500.0, 500.0);
+        child.position = (0.0, 0.0);
+
+        let map = tree(root, vec![viewport, child]);
+        let rects = resolve_rects(&map, (0.0, 0.0, 200.0, 200.0));
+        let clips = resolve_clips(&map, &rects, (0.0, 0.0, 200.0, 200.0));
+
+        // The viewport itself is not clipped by its own rect...
+        assert_eq!(clips[&2], (0.0, 0.0, 200.0, 200.0));
+        // ...but its child is.
+        assert_eq!(clips[&3], (20.0, 30.0, 100.0, 50.0));
+        assert!(rect_contains_point(clips[&3], 30.0, 40.0));
+        assert!(!rect_contains_point(clips[&3], 150.0, 40.0));
+    }
+
+    #[test]
+    fn nested_clips_intersect_instead_of_replacing() {
+        let mut outer = UiElement::container(1);
+        outer.size = (100.0, 100.0);
+        outer.clip_children = true;
+        outer.children = vec![2];
+
+        let mut inner = UiElement::container(2);
+        inner.size = (50.0, 50.0);
+        inner.position = (80.0, 80.0);
+        inner.clip_children = true;
+        inner.children = vec![3];
+
+        let mut leaf = UiElement::container(3);
+        leaf.size = (10.0, 10.0);
+
+        let map = tree(outer, vec![inner, leaf]);
+        let rects = resolve_rects(&map, (0.0, 0.0, 100.0, 100.0));
+        let clips = resolve_clips(&map, &rects, (0.0, 0.0, 100.0, 100.0));
+        // Inner sticks out of outer; the leaf gets the overlap only.
+        assert_eq!(clips[&3], (80.0, 80.0, 20.0, 20.0));
+    }
+
+    /// A child listed by two parents must keep the same parent on every run.
+    /// `HashMap` iteration order used to decide it, so the same tree could clip
+    /// the child against a different ancestor between two runs.
+    #[test]
+    fn a_child_with_two_parents_keeps_the_same_parent() {
+        let mut first = UiElement::container(1);
+        first.position = (10.0, 0.0);
+        first.size = (20.0, 20.0);
+        first.clip_children = true;
+        first.children = vec![3];
+
+        let mut second = UiElement::container(2);
+        second.position = (100.0, 0.0);
+        second.size = (20.0, 20.0);
+        second.clip_children = true;
+        second.children = vec![3];
+
+        let mut child = UiElement::container(3);
+        child.size = (10.0, 10.0);
+
+        let map = tree(first, vec![second, child]);
+        let root = (0.0, 0.0, 200.0, 200.0);
+        let rects = resolve_rects(&map, root);
+        let clips = resolve_clips(&map, &rects, root);
+        assert_eq!(
+            clips[&3],
+            (10.0, 0.0, 20.0, 20.0),
+            "the lower id must win, every run"
+        );
+    }
+
+    #[test]
+    fn an_intersection_that_touches_nothing_has_no_area() {
+        let a = (0.0, 0.0, 10.0, 10.0);
+        let b = (50.0, 50.0, 10.0, 10.0);
+        let hit = intersect_rect(a, b);
+        assert_eq!(hit.2, 0.0);
+        assert!(!rect_contains_point(hit, 55.0, 55.0));
+        assert!(rect_outside(b, a));
+        assert!(!rect_outside((5.0, 5.0, 10.0, 10.0), a));
+    }
+
+    /// A parent cycle must not hang the clip pass: `resolve_rects` survives
+    /// the same input, and the clip walk used to follow the cycle forever.
+    #[test]
+    fn a_cycle_in_the_clip_tree_terminates() {
+        let mut a = UiElement::container(1);
+        a.size = (10.0, 10.0);
+        a.children = vec![2];
+        a.clip_children = true;
+        let mut b = UiElement::container(2);
+        b.size = (10.0, 10.0);
+        b.children = vec![1];
+
+        let map = tree(a, vec![b]);
+        let root = (0.0, 0.0, 100.0, 100.0);
+        let rects = resolve_rects(&map, root);
+        let clips = resolve_clips(&map, &rects, root);
+        assert_eq!(clips.len(), 2, "an element in a cycle was dropped");
+        assert_eq!(
+            clips[&1], root,
+            "a cycle with no resolved ancestor falls back to the root clip"
+        );
     }
 }

@@ -1,0 +1,123 @@
+# QA-01 / QA-06 / GO-02: the repository's continuous integration gate.
+#
+# The client is Windows-only (the Vulkan backend takes Win32 handles; the D3D11
+# skeleton is Win32 too), so every job runs on `windows-latest`. The GPU pixel
+# tests under `Tool/client_tests` are NOT run here: a hosted runner has no
+# Vulkan device, and the suite asserts on real readbacks. They stay a local /
+# hardware-runner suite. Everything that does not need a GPU is gated:
+#
+#   fmt     -- cargo fmt --check for all three workspaces
+#   clippy  -- cargo clippy -D warnings for all three workspaces
+#   test    -- server_src and the root workspace tests; Tool's harness/wireaudit
+#   deny    -- cargo-deny (advisories, licenses, bans, sources) for all three
+#   go      -- go vet + go build + go test + staticcheck + govulncheck
+#
+# Shader regeneration (`compile_shaders -- --ignored`) mutates committed .spv
+# assets by design, so it is not a CI step; QA-07 owns a separate check-only
+# shader pipeline.
+
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Root workspace
+        run: cargo fmt --all -- --check
+      - name: Tool workspace
+        run: cargo fmt --all -- --check
+        working-directory: Tool
+      - name: Server workspace
+        run: cargo fmt --all -- --check
+        working-directory: server_src
+
+  clippy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            Tool -> Tool/target
+            server_src -> server_src/target
+      - name: Root workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tool workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: Tool
+      - name: Server workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: server_src
+
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            Tool -> Tool/target
+            server_src -> server_src/target
+      - name: Root workspace tests
+        run: cargo test --workspace --no-fail-fast
+      - name: Server workspace tests
+        run: cargo test --workspace --no-fail-fast
+        working-directory: server_src
+      - name: Tool tests that need no GPU
+        run: cargo test -p harness -p wireaudit --no-fail-fast
+        working-directory: Tool
+
+  deny:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Root workspace
+        run: cargo deny --config deny.toml check
+      - name: Server workspace
+        run: cargo deny --config ../deny.toml check
+        working-directory: server_src
+      - name: Tool workspace
+        run: cargo deny --config ../deny.toml check
+        working-directory: Tool
+
+  go:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: ops/orchestrator
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache-dependency-path: ops/orchestrator/go.sum
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build ./...
+      - name: go test
+        run: go test ./... -count=1
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...

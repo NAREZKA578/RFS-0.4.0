@@ -54,8 +54,7 @@ use rfs_client::render::ui::hud::{
     HUDAlignment, HUDDamageIndicator, HUDElement, HUDObjective, ShipHUDInfo,
 };
 use rfs_client::render::ui::menu::{MenuItem, MenuItemType, MenuType};
-use rfs_client::render::ui::minimap::{MinimapElement, MinimapElementType};
-use rfs_client::render::ui::{Menu, Minimap, UiBatch, UiGates, UiModel, HUD};
+use rfs_client::render::ui::{Menu, UiBatch, UiGates, UiModel, HUD};
 use rfs_client::render::RenderContext;
 
 // ---------------------------------------------------------------------------
@@ -250,7 +249,7 @@ fn the_ship_info_panel_compiles_its_documented_geometry() {
             y: 976.0,
             size: 14.0,
             color: [1.0, 1.0, 1.0, 1.0],
-            font: None,
+            font: Some("rfs".to_string()),
         },
         "the name is the panel's first row"
     );
@@ -265,7 +264,7 @@ fn the_ship_info_panel_compiles_its_documented_geometry() {
             y: 994.0,
             size: 14.0,
             color: [1.0, 1.0, 1.0, 1.0],
-            font: None,
+            font: Some("rfs".to_string()),
         }
     );
     assert_eq!(
@@ -304,7 +303,7 @@ fn the_ship_info_panel_compiles_its_documented_geometry() {
             y: 974.0 + 4.0 * 18.0 + 2.0, // the crew line is the fifth row
             size: 14.0,
             color: [1.0, 1.0, 1.0, 1.0],
-            font: None,
+            font: Some("rfs".to_string()),
         },
         "the crew line closes the panel"
     );
@@ -427,9 +426,11 @@ fn the_compass_docks_above_the_bottom_edge() {
             thickness,
             ..
         } => {
+            // Centred on the bottom-centre anchor and sitting above it:
+            // 960 - 100 wide, and 1080 - 100 - 40 tall.
             assert_eq!(
                 (*x, *y, *width, *height, *thickness),
-                (960.0, 980.0, 200.0, 40.0, 2.0)
+                (860.0, 940.0, 200.0, 40.0, 2.0)
             );
         }
         other => panic!("expected an outline, got {other:?}"),
@@ -443,11 +444,30 @@ fn the_compass_docks_above_the_bottom_edge() {
             ..
         } => {
             assert_eq!(content, "N");
-            // The compass spans 960..1160 horizontally, so its centre — and
-            // the label's left edge — sit at 1060 - 7.
-            assert_eq!((*x, *y, *size), (1053.0, 993.0, 14.0));
+            // The compass spans 860..1060 horizontally, so its centre — and
+            // the label's left edge — sit at 960 - 7.
+            assert_eq!((*x, *y, *size), (953.0, 953.0, 14.0));
         }
         other => panic!("expected the north label, got {other:?}"),
+    }
+}
+
+/// The compass follows the anchor the player picked: at the top edge its top
+/// sits at the offset instead of its bottom sitting above the bottom edge.
+#[test]
+fn the_compass_docks_below_the_top_edge_when_anchored_there() {
+    let mut hud = HUD::new(1920, 1080);
+    hud.set_compass(rfs_client::render::ui::hud::HUDCompass {
+        anchor: rfs_client::render::ui::hud::CompassAnchor::TopCenter,
+        position: Vec2::new(0.0, 100.0),
+        ..Default::default()
+    });
+
+    let mut batch = UiBatch::default();
+    hud.to_commands(&mut batch);
+    match &batch.commands[0] {
+        UiCommand::RectangleOutline { x, y, .. } => assert_eq!((*x, *y), (860.0, 100.0)),
+        other => panic!("expected an outline, got {other:?}"),
     }
 }
 
@@ -499,10 +519,21 @@ fn the_pause_menu_compiles_its_documented_geometry() {
     let mut batch = UiBatch::default();
     menu.to_commands(&mut batch);
 
-    // [0] background, [1] title, then 4 items x (rect + text).
-    assert_eq!(batch.commands.len(), 10);
+    // [0] scissor, [1] background, [2] title, then 4 items x (rect + text),
+    // [11] scissor end.
+    assert_eq!(batch.commands.len(), 12);
     assert_eq!(
         batch.commands[0],
+        UiCommand::ScissorBegin {
+            x: 10.0,
+            y: 10.0,
+            width: 400.0,
+            height: 600.0,
+        },
+        "the menu clips its own content to its rectangle"
+    );
+    assert_eq!(
+        batch.commands[1],
         UiCommand::Rectangle {
             x: 10.0,
             y: 10.0,
@@ -513,7 +544,7 @@ fn the_pause_menu_compiles_its_documented_geometry() {
         }
     );
     assert_eq!(
-        batch.commands[1],
+        batch.commands[2],
         UiCommand::Text {
             content: "Pause".to_string(),
             x: 34.0,
@@ -525,7 +556,7 @@ fn the_pause_menu_compiles_its_documented_geometry() {
     );
     // The selected item (index 0) picks the selected colour.
     assert_eq!(
-        batch.commands[2],
+        batch.commands[3],
         UiCommand::Rectangle {
             x: 34.0, // 10 + 24 pad
             y: 74.0, // 10 + 64 header
@@ -536,7 +567,7 @@ fn the_pause_menu_compiles_its_documented_geometry() {
         }
     );
     assert_eq!(
-        batch.commands[3],
+        batch.commands[4],
         UiCommand::Text {
             content: "Resume".to_string(),
             x: 42.0,
@@ -548,7 +579,7 @@ fn the_pause_menu_compiles_its_documented_geometry() {
     );
     // Third row down keeps the normal colour while unselected.
     assert_eq!(
-        batch.commands[6],
+        batch.commands[7],
         UiCommand::Rectangle {
             x: 34.0,
             y: 170.0, // 74 + 2 * 48
@@ -599,9 +630,10 @@ fn every_menu_item_type_compiles_its_documented_shape() {
     let mut batch = UiBatch::default();
     menu.to_commands(&mut batch);
 
-    // [2] checkbox outline, [3] checked fill — the checkbox is row 0.
+    // [0] scissor, [1] background, [2] title; [3] checkbox outline,
+    // [4] checked fill — the checkbox is row 0.
     let box_y = 64.0 + (40.0 - 20.0) * 0.5; // vertically centred in the 40px row
-    match &batch.commands[2] {
+    match &batch.commands[3] {
         UiCommand::RectangleOutline {
             x,
             y,
@@ -617,7 +649,7 @@ fn every_menu_item_type_compiles_its_documented_shape() {
         }
         other => panic!("expected the checkbox square, got {other:?}"),
     }
-    match &batch.commands[3] {
+    match &batch.commands[4] {
         UiCommand::Rectangle {
             x,
             y,
@@ -629,7 +661,7 @@ fn every_menu_item_type_compiles_its_documented_shape() {
         }
         other => panic!("expected the checked fill, got {other:?}"),
     }
-    match &batch.commands[5] {
+    match &batch.commands[6] {
         UiCommand::ProgressBar {
             x,
             y,
@@ -664,51 +696,6 @@ fn a_hidden_menu_compiles_nothing() {
     assert!(batch.commands.is_empty(), "{:?}", batch.commands);
 }
 
-/// Minimap elements compile centred on their mapped world position, in stable
-/// `z_index` order, invisible ones compile nothing. The centre-based mapping
-/// is the one Bug №188 fixed, and this test quotes it.
-#[test]
-fn minimap_elements_compile_at_their_mapped_positions() {
-    let mut minimap = Minimap::new(); // (10,10) 200x200, world 1000x1000, centre (0,0,0)
-    minimap.elements.push(
-        MinimapElement::new("late", MinimapElementType::Ship)
-            .with_world_position(glam::Vec3::new(250.0, 0.0, 0.0))
-            .with_z_index(1),
-    );
-    minimap.elements.push(
-        MinimapElement::new("early", MinimapElementType::Marker)
-            .with_world_position(glam::Vec3::ZERO)
-            .with_z_index(0),
-    );
-    minimap.elements.push(
-        MinimapElement::new("hidden", MinimapElementType::Marker)
-            .with_world_position(glam::Vec3::new(500.0, 0.0, 0.0))
-            .with_visible(false),
-    );
-
-    let mut batch = UiBatch::default();
-    minimap.to_commands(&mut batch);
-
-    let rect = |command: &UiCommand| match command {
-        UiCommand::Rectangle { x, y, .. } => (*x, *y),
-        other => panic!("expected a rectangle, got {other:?}"),
-    };
-    assert_eq!(batch.commands.len(), 2);
-    // World (0,0,0) maps to the minimap centre (110,110); an element is
-    // centred there, so its 10px rect starts half its size back.
-    assert_eq!(
-        rect(&batch.commands[0]),
-        (105.0, 105.0),
-        "the centre of the world is the centre of the map"
-    );
-    // World x = 250 of 1000 → +0.25 * 200 * zoom(1.0) = +50px → 160; centred.
-    assert_eq!(
-        rect(&batch.commands[1]),
-        (155.0, 105.0),
-        "elements sit where the forward mapping puts them"
-    );
-}
-
 /// The gates survive the model: `compile_into` with `hud: false` drops every
 /// HUD command and keeps the rest. This is the model side of the pass's
 /// `enable_*` flags — the pass side is the GPU test below.
@@ -726,7 +713,6 @@ fn gates_decide_which_parts_compile() {
     let model = UiModel {
         hud,
         menu: Some(menu),
-        minimap: Some(Minimap::new()),
     };
 
     let mut all = UiBatch::default();
@@ -737,7 +723,6 @@ fn gates_decide_which_parts_compile() {
         UiGates {
             hud: false,
             menu: true,
-            minimap: true,
         },
     );
 
@@ -749,9 +734,10 @@ fn gates_decide_which_parts_compile() {
         color: [1.0, 1.0, 1.0, 1.0],
         corner_radius: 0.0,
     };
-    // HUD: 1. Menu: background + title + one item's rect and text: 4.
-    assert_eq!(all.commands.len(), 5);
-    assert_eq!(hudless.commands.len(), 4);
+    // HUD: 1. Menu: scissor begin + background + title + one item's rect and
+    // text + scissor end: 6.
+    assert_eq!(all.commands.len(), 7);
+    assert_eq!(hudless.commands.len(), 6);
     assert!(all.commands.iter().any(|c| c == &hud_command));
     assert!(
         !hudless.commands.iter().any(|c| c == &hud_command),
@@ -847,11 +833,7 @@ fn crosshair_model() -> UiModel {
             .with_size(Vec2::new(64.0, 4.0))
             .with_alignment(HUDAlignment::TopLeft),
     );
-    UiModel {
-        hud,
-        menu: None,
-        minimap: None,
-    }
+    UiModel { hud, menu: None }
 }
 
 /// A model carrying one texture-backed element at the pixel-test geometry.
@@ -864,11 +846,7 @@ fn probe_model(media: &Arc<Texture>) -> UiModel {
             .with_alignment(HUDAlignment::TopLeft)
             .with_texture(Arc::clone(media)),
     );
-    UiModel {
-        hud,
-        menu: None,
-        minimap: None,
-    }
+    UiModel { hud, menu: None }
 }
 
 /// One `UIPass` frame against the staged context: the pass's own `execute`,

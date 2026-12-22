@@ -142,6 +142,60 @@ bitflags! {
     }
 }
 
+impl AccessFlags {
+    /// The pipeline stages that can perform each access.
+    ///
+    /// Bug №125: a stage/access pair in a barrier or subpass dependency is not
+    /// free-form - Vulkan says the access mask must be supported by the stage
+    /// mask (`VUID-VkSubpassDependency-srcAccessMask-02815` and its siblings).
+    /// Naming a depth write at the colour-output stage, or a transfer at the
+    /// fragment stage, is a validation error, not a style choice.
+    ///
+    /// The RHI stage enum is a subset of Vulkan's stages, so this table is the
+    /// same subset: shader-stage accesses name every shader stage the enum has.
+    pub fn supported_by(self) -> PipelineStage {
+        let shader_stages = PipelineStage::VERTEX_SHADER
+            | PipelineStage::FRAGMENT_SHADER
+            | PipelineStage::COMPUTE_SHADER;
+        let mut stages = PipelineStage::empty();
+        if self.contains(Self::INDIRECT_COMMAND_READ) {
+            stages |= PipelineStage::DRAW_INDIRECT;
+        }
+        if self.intersects(Self::INDEX_READ | Self::VERTEX_ATTRIBUTE_READ) {
+            stages |= PipelineStage::VERTEX_INPUT;
+        }
+        if self.intersects(Self::UNIFORM_READ | Self::SHADER_READ | Self::SHADER_WRITE) {
+            stages |= shader_stages;
+        }
+        if self.intersects(Self::COLOR_ATTACHMENT_READ | Self::COLOR_ATTACHMENT_WRITE) {
+            stages |= PipelineStage::COLOR_ATTACHMENT_OUTPUT;
+        }
+        if self
+            .intersects(Self::DEPTH_STENCIL_ATTACHMENT_READ | Self::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        {
+            stages |= PipelineStage::EARLY_FRAGMENT_TESTS | PipelineStage::LATE_FRAGMENT_TESTS;
+        }
+        if self.intersects(Self::TRANSFER_READ | Self::TRANSFER_WRITE) {
+            stages |= PipelineStage::TRANSFER;
+        }
+        if self.intersects(Self::HOST_READ | Self::HOST_WRITE) {
+            stages |= PipelineStage::HOST;
+        }
+        stages
+    }
+
+    /// Whether every access in this mask can be performed by at least one of
+    /// the given stages.
+    pub fn is_supported_by(self, stages: PipelineStage) -> bool {
+        // Every set bit, not the union: `SHADER_READ | TRANSFER_WRITE` under
+        // FRAGMENT_SHADER has a non-empty union (TRANSFER is in it) but the
+        // transfer access cannot run on a fragment stage. An empty mask is
+        // vacuously supported.
+        self.iter()
+            .all(|access| !(access.supported_by() & stages).is_empty())
+    }
+}
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
     pub struct MemoryPropertyFlags: u32 {
@@ -183,6 +237,33 @@ bitflags! {
         const G = 1 << 1;
         const B = 1 << 2;
         const A = 1 << 3;
+    }
+}
+
+#[cfg(test)]
+mod bug_125 {
+    use super::*;
+
+    /// A stage/access pair is a Vulkan validity rule, so an access must name
+    /// the stage that can perform it - and not one that cannot.
+    #[test]
+    fn an_access_is_supported_by_the_stages_that_perform_it() {
+        assert!(AccessFlags::COLOR_ATTACHMENT_WRITE
+            .is_supported_by(PipelineStage::COLOR_ATTACHMENT_OUTPUT));
+        assert!(!AccessFlags::COLOR_ATTACHMENT_WRITE.is_supported_by(PipelineStage::VERTEX_SHADER));
+        assert!(AccessFlags::SHADER_READ.is_supported_by(PipelineStage::FRAGMENT_SHADER));
+        assert!(AccessFlags::SHADER_READ.is_supported_by(PipelineStage::COMPUTE_SHADER));
+        assert!(AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+            .is_supported_by(PipelineStage::LATE_FRAGMENT_TESTS));
+        assert!(AccessFlags::TRANSFER_WRITE.is_supported_by(PipelineStage::TRANSFER));
+        assert!(!AccessFlags::TRANSFER_WRITE.is_supported_by(PipelineStage::FRAGMENT_SHADER));
+        assert!(AccessFlags::INDEX_READ.is_supported_by(PipelineStage::VERTEX_INPUT));
+    }
+
+    #[test]
+    fn an_empty_access_mask_is_supported_everywhere() {
+        assert!(AccessFlags::NONE.is_supported_by(PipelineStage::TOP_OF_PIPE));
+        assert!(AccessFlags::NONE.is_supported_by(PipelineStage::empty()));
     }
 }
 

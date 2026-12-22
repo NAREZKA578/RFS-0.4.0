@@ -9,9 +9,10 @@
 // built from the render layer's `Vertex`:
 //   0 position  vec3   offset 0
 //   1 normal    vec3   offset 12
-//   2 tangent   vec4   offset 24  (in Vertex, omitted by THIS pipeline)
-//   3 tex_coord vec2   offset 40
-//   4 color     vec4   offset 48
+//   2 tangent   vec4   offset 32  (in Vertex, omitted by THIS pipeline)
+//   3 tex_coord vec2   offset 48
+//   4 color     vec4   offset 64
+// (glam's `Vec4` is 16-byte aligned, so the struct has padding; stride 80.)
 // The geometry pipeline declares only the locations this shader consumes:
 // declaring the unused tangent makes validation report location 2 as
 // unconsumed. The other pipelines keep the full five-attribute layout. Offsets

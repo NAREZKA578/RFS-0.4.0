@@ -35,15 +35,23 @@ impl LinearAllocator {
     /// memory that is still in use. `reset` therefore refuses in that case and
     /// `defragment` reports the same refusal as an error instead of silently
     /// corrupting the heap.
-    pub fn reset(&mut self) {
-        self.current_offset = 0;
-        self.stats = MemoryStats::default();
+    pub fn reset(&mut self) -> RhiResult<()> {
+        if self.has_live_allocations() {
+            return Err(RhiError::ValidationError(
+                "linear allocator cannot reset while allocations are live; \
+                 use reset_unchecked for teardown"
+                    .into(),
+            ));
+        }
+        self.reset_unchecked();
+        Ok(())
     }
 
-    /// Unconditional rewind. Only for teardown, where the heap is being
-    /// destroyed and no allocation can outlive it.
+    /// Unconditional rewind. Only for teardown (or a caller that has already
+    /// released everything), where no allocation can outlive the heap.
     pub fn reset_unchecked(&mut self) {
-        self.reset();
+        self.current_offset = 0;
+        self.stats = MemoryStats::default();
     }
 
     /// True while the heap still holds allocations the caller has not released.
@@ -131,7 +139,7 @@ impl MemoryAllocator for LinearAllocator {
                     .into(),
             ));
         }
-        self.reset();
+        self.reset_unchecked();
         Ok(())
     }
 }
@@ -178,9 +186,23 @@ mod tests {
     fn defragment_succeeds_once_the_heap_is_empty() {
         let mut a = LinearAllocator::new(0, 1024);
         let _ = a.allocate(&desc(64, 16)).unwrap();
-        a.reset();
+        // Teardown path: the caller knows the allocation is gone.
+        a.reset_unchecked();
         assert!(!a.has_live_allocations());
         assert!(a.defragment().is_ok());
+        assert_eq!(a.offset(), 0);
+    }
+
+    /// `reset` promises to refuse while allocations are live; it used to
+    /// rewind regardless, handing the same bytes out twice.
+    #[test]
+    fn reset_refuses_while_allocations_are_live() {
+        let mut a = LinearAllocator::new(0, 1024);
+        let first = a.allocate(&desc(64, 16)).unwrap();
+        assert!(a.reset().is_err());
+        assert_eq!(a.offset(), first.offset + first.size);
+        // The explicit teardown path still works.
+        a.reset_unchecked();
         assert_eq!(a.offset(), 0);
     }
 
@@ -191,7 +213,7 @@ mod tests {
         let before: Vec<u64> = (0..4)
             .map(|_| a.allocate(&desc(32, 16)).unwrap().offset)
             .collect();
-        a.reset();
+        a.reset_unchecked();
         let after: Vec<u64> = (0..4)
             .map(|_| a.allocate(&desc(32, 16)).unwrap().offset)
             .collect();

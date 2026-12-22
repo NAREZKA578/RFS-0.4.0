@@ -22,10 +22,16 @@ pub(crate) fn bind_udp_socket(
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
+        // Dual-stack is a hint, not a contract: some stacks refuse it and the
+        // socket is still perfectly usable v6-only.
         let _ = socket.set_only_v6(false);
     }
-    let _ = socket.set_send_buffer_size(send_buffer_size);
-    let _ = socket.set_recv_buffer_size(recv_buffer_size);
+    // The configured buffer sizes are a real request, not documentation: a
+    // failure here used to be swallowed and the socket silently kept the
+    // platform defaults, which invalidated every high-load measurement taken
+    // through it. The caller decides whether that is fatal.
+    socket.set_send_buffer_size(send_buffer_size)?;
+    socket.set_recv_buffer_size(recv_buffer_size)?;
     socket.set_nonblocking(true)?;
     socket.bind(&SockAddr::from(addr))?;
     let std_socket: std::net::UdpSocket = socket.into();

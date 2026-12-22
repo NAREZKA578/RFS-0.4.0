@@ -135,7 +135,15 @@ const FRAGMENT_CHUNK_OVERHEAD: usize = std::mem::size_of::<Option<Vec<u8>>>() + 
 struct FragmentGroup {
     total_chunks: u16,
     total_len: usize,
-    chunks: Vec<Option<Vec<u8>>>,
+    /// Only the chunks that actually arrived, keyed by their index.
+    ///
+    /// This used to be `vec![None; total_chunks]`: a message declaring 4096
+    /// chunks allocated all 4096 slots (~98 KB) on the first arriving chunk,
+    /// while the byte budget charged only the payload it received. Thirty-two
+    /// such groups per connection held megabytes outside the shared budget.
+    /// A sparse map makes the memory proportional to what arrived, which is
+    /// exactly what the budget accounts for.
+    chunks: HashMap<u16, Vec<u8>>,
     received: usize,
     /// Payload bytes only — used to validate the declared message length.
     buffered: usize,
@@ -153,8 +161,11 @@ struct FragmentGroup {
 #[derive(Default)]
 pub struct FragmentAssembler {
     groups: HashMap<(u8, u32), FragmentGroup>,
-    /// Highest msg_id seen per original type (drives supersede decisions).
-    latest_seen: HashMap<u8, u32>,
+    /// Highest msg_id seen per original type, and when it was last advanced.
+    /// The timestamp bounds the anti-poison guard: a marker that has not moved
+    /// for a whole group TTL is stale, so a far jump after it is a resumed
+    /// stream rather than a poison attempt and may re-base it.
+    latest_seen: HashMap<u8, (u32, Instant)>,
     /// Highest msg_id that fully assembled per original type.
     latest_completed: HashMap<u8, u32>,
     /// Chunk payload bytes currently held across all groups (bug №162).
@@ -240,21 +251,26 @@ impl FragmentAssembler {
                 return None;
             }
         }
-        match self.latest_seen.get(&orig_type) {
-            Some(&seen) if frag_newer(seen, msg_id) => {
+        match self.latest_seen.get(&orig_type).copied() {
+            Some((seen, _)) if frag_newer(seen, msg_id) => {
                 // Stale fragment of a message superseded by a newer one.
                 return None;
             }
-            Some(&seen) if frag_newer(msg_id, seen) => {
+            Some((seen, seen_at)) if frag_newer(msg_id, seen) => {
                 // Anti-poison: a single far-future msg_id (attacker-controlled)
                 // must not brick reassembly by pinning latest_seen to MAX.
                 // Only small forward jumps supersede; huge jumps are dropped
-                // without advancing latest_seen.
+                // without advancing latest_seen. The marker is not pinned
+                // forever though: once it has been still for a whole group TTL,
+                // a far jump is the stream resuming after a long loss streak,
+                // and refusing it would block this type until reconnect.
                 const MAX_FORWARD_JUMP: u32 = 1024;
-                if msg_id.wrapping_sub(seen) > MAX_FORWARD_JUMP {
+                if msg_id.wrapping_sub(seen) > MAX_FORWARD_JUMP
+                    && seen_at.elapsed() < FRAGMENT_GROUP_TTL
+                {
                     return None;
                 }
-                self.latest_seen.insert(orig_type, msg_id);
+                self.latest_seen.insert(orig_type, (msg_id, Instant::now()));
                 let stale: Vec<(u8, u32)> = self
                     .groups
                     .keys()
@@ -266,7 +282,7 @@ impl FragmentAssembler {
                 }
             }
             _ => {
-                self.latest_seen.insert(orig_type, msg_id);
+                self.latest_seen.insert(orig_type, (msg_id, Instant::now()));
             }
         }
 
@@ -277,7 +293,7 @@ impl FragmentAssembler {
         if let Some(group) = self.groups.get(&key) {
             if group.total_chunks != total_chunks
                 || group.total_len != total_len
-                || group.chunks[index].is_some()
+                || group.chunks.contains_key(&(index as u16))
                 || group.buffered.saturating_add(chunk_len) > group.total_len
             {
                 return None;
@@ -293,7 +309,7 @@ impl FragmentAssembler {
         let new_slot = self
             .groups
             .get(&key)
-            .is_none_or(|group| group.chunks[index].is_none());
+            .is_none_or(|group| !group.chunks.contains_key(&(index as u16)));
         let needed = chunk_len.saturating_add(if new_slot { FRAGMENT_CHUNK_OVERHEAD } else { 0 });
         if needed > self.remaining_budget() || needed > self.budget.available() {
             self.evict_for(needed);
@@ -308,14 +324,14 @@ impl FragmentAssembler {
         let group = self.groups.entry(key).or_insert_with(|| FragmentGroup {
             total_chunks,
             total_len,
-            chunks: vec![None; total_chunks as usize],
+            chunks: HashMap::new(),
             received: 0,
             buffered: 0,
             charged: 0,
             updated: Instant::now(),
         });
         let chunk = &payload[FRAGMENT_HEADER_SIZE..];
-        group.chunks[index] = Some(chunk.to_vec());
+        group.chunks.insert(index as u16, chunk.to_vec());
         group.received += 1;
         group.buffered += chunk.len();
         group.charged += needed;
@@ -358,8 +374,8 @@ impl FragmentAssembler {
         // the chunks did not add up — a two-byte message could buy a 4 MiB
         // allocation on every completion.
         let mut assembled_len = 0usize;
-        for slot in &group.chunks {
-            match slot {
+        for index in 0..group.total_chunks {
+            match group.chunks.get(&index) {
                 Some(bytes) => assembled_len += bytes.len(),
                 // Unreachable when received == total_chunks, kept as a total.
                 None => {
@@ -381,7 +397,7 @@ impl FragmentAssembler {
                 "fragment reassembly length mismatch ({} != {}), resetting group {key:?}",
                 assembled_len, group.total_len
             );
-            group.chunks = vec![None; group.total_chunks as usize];
+            group.chunks.clear();
             group.received = 0;
             group.buffered = 0;
             group.charged = 0;
@@ -391,8 +407,10 @@ impl FragmentAssembler {
         }
 
         let mut message = Vec::with_capacity(assembled_len);
-        for bytes in group.chunks.iter().flatten() {
-            message.extend_from_slice(bytes);
+        for index in 0..group.total_chunks {
+            if let Some(bytes) = group.chunks.get(&index) {
+                message.extend_from_slice(bytes);
+            }
         }
 
         let last = self.latest_completed.entry(orig_type).or_insert(0);
@@ -665,5 +683,171 @@ mod hardening_tests {
             Some((PacketType::State, vec![4, 5, 6, 7]))
         );
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_newer_message_supersedes_an_incomplete_older_one_and_returns_its_budget() {
+        let budget = Arc::new(FragmentBudget::new(MAX_TOTAL_BUFFERED_BYTES));
+        let mut assembler = FragmentAssembler::with_budget(budget.clone());
+
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 2, 0, 4, 1, &[1, 2]))
+            .is_none());
+        assert!(budget.used() > 0);
+
+        // Message 2 is newer: message 1 is superseded and its bytes return.
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 2, 0, 4, 2, &[3, 4]))
+            .is_none());
+        assert_eq!(
+            budget.used(),
+            2 + FRAGMENT_CHUNK_OVERHEAD,
+            "only the newer group may hold bytes"
+        );
+
+        // The stale group cannot be completed by resending its old chunks.
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 2, 1, 4, 1, &[5, 6]))
+            .is_none());
+        assert_eq!(
+            assembler.push(&fragment(PacketType::Event, 2, 1, 4, 2, &[7, 8])),
+            Some((PacketType::Event, vec![3, 4, 7, 8]))
+        );
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn a_duplicate_chunk_does_not_extend_the_group_ttl() {
+        let mut assembler = FragmentAssembler::new();
+        let chunk = fragment(PacketType::Event, 2, 0, 4, 1, &[1, 2]);
+        assert!(assembler.push(&chunk).is_none());
+
+        let key = (PacketType::Event as u8, 1);
+        // Older than fresh, younger than the TTL: the group must survive long
+        // enough for the duplicate push to be the thing under test.
+        let aged = Instant::now() - FRAGMENT_GROUP_TTL / 2;
+        assembler
+            .groups
+            .get_mut(&key)
+            .expect("the group exists")
+            .updated = aged;
+
+        // A duplicate of an already-held chunk is refused before the TTL
+        // refresh, so an attacker cannot pin a group forever.
+        assert!(assembler.push(&chunk).is_none());
+        let moved = assembler.groups[&key].updated.duration_since(aged);
+        assert!(
+            moved < FRAGMENT_GROUP_TTL / 2,
+            "a duplicate chunk moved the group's clock by {moved:?}"
+        );
+    }
+
+    #[test]
+    fn a_completed_message_refuses_stale_chunks_of_its_predecessor() {
+        let mut assembler = FragmentAssembler::new();
+        assert_eq!(
+            assembler.push(&fragment(PacketType::Event, 1, 0, 2, 1, &[1, 2])),
+            Some((PacketType::Event, vec![1, 2]))
+        );
+        // A late retransmit of the completed message is dropped.
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 1, 0, 2, 1, &[1, 2]))
+            .is_none());
+        // An older id cannot supersede the completed one either.
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 2, 0, 4, 0, &[3, 4]))
+            .is_none());
+    }
+
+    #[test]
+    fn dropping_an_assembler_returns_its_bytes_to_the_shared_budget() {
+        let budget = Arc::new(FragmentBudget::new(MAX_TOTAL_BUFFERED_BYTES));
+        {
+            let mut assembler = FragmentAssembler::with_budget(budget.clone());
+            assert!(assembler
+                .push(&fragment(PacketType::Event, 2, 0, 4, 1, &[1, 2]))
+                .is_none());
+            assert!(budget.used() > 0);
+        }
+        assert_eq!(
+            budget.used(),
+            0,
+            "a disconnected peer must release its half-finished message"
+        );
+    }
+
+    /// A message declaring thousands of chunks must not reserve storage for
+    /// all of them on the first arriving chunk: the byte budget charges what
+    /// arrived, so the held memory has to be proportional to that too.
+    ///
+    /// The old representation was `vec![None; total_chunks]`, so this fixture
+    /// held 4096 slots (~98 KB) while the budget charged one byte plus one
+    /// slot overhead. The assertion on capacity is what the old vector would
+    /// have failed (capacity == total_chunks by construction).
+    #[test]
+    fn a_huge_declared_message_reserves_only_what_arrived() {
+        let mut assembler = FragmentAssembler::new();
+        let total_chunks = MAX_FRAGMENTS_PER_MESSAGE;
+        let total_len = total_chunks as u32; // one byte per chunk
+        assert!(assembler
+            .push(&fragment(
+                PacketType::Event,
+                total_chunks,
+                0,
+                total_len,
+                1,
+                &[7]
+            ))
+            .is_none());
+        let key = (PacketType::Event as u8, 1);
+        let group = assembler.groups.get(&key).expect("the group exists");
+        assert_eq!(group.chunks.len(), 1, "only the arrived chunk is stored");
+        assert!(
+            group.chunks.capacity() < total_chunks as usize,
+            "the group reserved {} slots for {} declared chunks",
+            group.chunks.capacity(),
+            total_chunks
+        );
+    }
+
+    /// The anti-poison jump guard must not pin a type forever: after 1024
+    /// consecutive lost messages the sender's next id is far ahead, and
+    /// refusing it until reconnect would freeze that type permanently.
+    #[test]
+    fn a_far_forward_jump_is_allowed_once_the_marker_goes_stale() {
+        let mut assembler = FragmentAssembler::new();
+        // Message 1 is in progress: the marker sits at 1.
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 2, 0, 4, 1, &[1, 2]))
+            .is_none());
+        // 2000 is beyond MAX_FORWARD_JUMP: refused while the marker is fresh.
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 2, 0, 4, 2000, &[3, 4]))
+            .is_none());
+        assert_eq!(
+            assembler.latest_seen[&(PacketType::Event as u8)].0,
+            1,
+            "a refused jump must not advance the marker"
+        );
+        // Age the marker as a long run of lost messages would.
+        assembler
+            .latest_seen
+            .get_mut(&(PacketType::Event as u8))
+            .unwrap()
+            .1 = Instant::now() - FRAGMENT_GROUP_TTL - std::time::Duration::from_millis(1);
+        // The same jump now re-bases the marker instead of being refused.
+        assert!(assembler
+            .push(&fragment(PacketType::Event, 2, 0, 4, 2000, &[3, 4]))
+            .is_none());
+        assert_eq!(
+            assembler.latest_seen[&(PacketType::Event as u8)].0,
+            2000,
+            "a stale marker did not re-base on the resumed stream"
+        );
+        assert_eq!(
+            assembler.push(&fragment(PacketType::Event, 2, 1, 4, 2000, &[5, 6])),
+            Some((PacketType::Event, vec![3, 4, 5, 6])),
+            "the resumed message must complete"
+        );
     }
 }

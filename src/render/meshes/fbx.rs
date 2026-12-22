@@ -66,8 +66,9 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<Mesh, FbxError> {
     let positions = parse_vertices(&text).ok_or(FbxError::NoVertices)?;
     let polygons = parse_polygon_indices(&text).ok_or(FbxError::NoIndices)?;
 
-    // FBX marks the last corner of a polygon with a negated index (1-based).
-    // Split on the sign flips, then fan-triangulate each polygon.
+    // FBX stores 0-based corner indices and marks the last corner of a
+    // polygon with its bitwise complement (a negative number). Split on the
+    // sign flips, then fan-triangulate each polygon.
     let mut vertices = Vec::with_capacity(positions.len());
     for p in &positions {
         vertices.push(Vertex::new(Vec3::new(p[0], p[1], p[2])));
@@ -76,13 +77,12 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<Mesh, FbxError> {
     let mut indices: Vec<u32> = Vec::with_capacity(polygons.len() * 3);
     let mut current: Vec<u32> = Vec::new();
     for raw in polygons {
-        if raw == 0 {
-            continue;
-        }
         let (value, terminates) = if raw < 0 {
-            ((-raw) as u32 - 1, true)
+            // `~i` is the spec's encoding of the polygon's last corner, and
+            // for a negative number it is already the 0-based index.
+            ((!raw) as u32, true)
         } else {
-            ((raw as u32) - 1, false)
+            (raw as u32, false)
         };
         // An index past the end of the position buffer means the file
         // contradicts itself. Dropping it would quietly turn a quad into a
@@ -122,12 +122,15 @@ pub fn load_from_bytes(bytes: &[u8]) -> Result<Mesh, FbxError> {
         .build())
 }
 
-/// Give every corner the normal of the face it belongs to.
+/// Give every corner the normal of the faces it belongs to.
 ///
-/// The vertex layout here is not shared between faces, so averaging normals
-/// across neighbours would mean welding identical positions first. Flat
-/// normals are correct for a faceted mesh and never point the wrong way.
+/// FBX reuses one position for every face that touches it, so a vertex can
+/// belong to many faces. Assigning per face overwrote the earlier ones and a
+/// shared corner ended up with the normal of whichever face was processed
+/// last - an arbitrary one. Summing the (unnormalized, so area-weighted) face
+/// normals and normalizing once keeps every face's contribution.
 fn assign_face_normals(vertices: &mut [Vertex], indices: &[u32]) {
+    let mut sums = vec![Vec3::ZERO; vertices.len()];
     for tri in indices.chunks(3) {
         let &[a, b, c] = tri else { break };
         let (Some(&va), Some(&vb), Some(&vc)) = (
@@ -138,16 +141,18 @@ fn assign_face_normals(vertices: &mut [Vertex], indices: &[u32]) {
             continue;
         };
         let normal = (vb.position - va.position).cross(vc.position - va.position);
-        let normal = if normal.length_squared() > f32::EPSILON {
-            normal.normalize()
+        for corner in tri {
+            if let Some(sum) = sums.get_mut(*corner as usize) {
+                *sum += normal;
+            }
+        }
+    }
+    for (vertex, sum) in vertices.iter_mut().zip(sums) {
+        vertex.normal = if sum.length_squared() > f32::EPSILON {
+            sum.normalize()
         } else {
             Vec3::Z
         };
-        for corner in tri {
-            if let Some(vertex) = vertices.get_mut(*corner as usize) {
-                vertex.normal = normal;
-            }
-        }
     }
 }
 
@@ -188,4 +193,32 @@ fn parse_f64_list(payload: &str) -> Option<Vec<f64>> {
     body.split(',')
         .map(|part| part.trim().parse::<f64>().ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A corner shared by two differently oriented faces must keep both
+    /// normals; the old code left only the last face's.
+    #[test]
+    fn a_shared_vertex_keeps_every_face_normal() {
+        let mut vertices = vec![
+            Vertex::new(Vec3::ZERO),
+            Vertex::new(Vec3::new(1.0, 0.0, 0.0)),
+            Vertex::new(Vec3::new(0.0, 1.0, 0.0)),
+            Vertex::new(Vec3::new(0.0, 0.0, 1.0)),
+            Vertex::new(Vec3::new(1.0, 0.0, 0.0)),
+        ];
+        // Face 0-1-2 lies in XY (normal +Z); face 0-3-4 lies in XZ (normal +Y).
+        assign_face_normals(&mut vertices, &[0, 1, 2, 0, 3, 4]);
+        let expected = Vec3::new(0.0, 1.0, 1.0).normalize();
+        assert!(
+            (vertices[0].normal - expected).length() < 1e-5,
+            "shared corner kept {:?}, expected {expected:?}",
+            vertices[0].normal
+        );
+        assert!((vertices[1].normal - Vec3::Z).length() < 1e-5);
+        assert!((vertices[3].normal - Vec3::Y).length() < 1e-5);
+    }
 }

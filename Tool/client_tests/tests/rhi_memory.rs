@@ -55,7 +55,9 @@ fn memory_stats_default() {
 #[test]
 fn linear_allocator_new_and_reset() {
     let mut alloc = LinearAllocator::new(0, 1 << 20);
-    alloc.reset();
+    alloc
+        .reset()
+        .expect("resetting a fresh allocator must succeed");
     assert_eq!(alloc.get_memory_stats().current_usage, 0);
 }
 

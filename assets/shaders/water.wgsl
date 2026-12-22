@@ -24,7 +24,9 @@ struct WaterUniforms {
 
 @group(0) @binding(0) var<uniform> uniforms: WaterUniforms;
 @group(0) @binding(1) var reflection_texture: texture_2d<f32>;
-@group(0) @binding(2) var refraction_texture: texture_2d<f32>;
+// No separate refraction binding: this client renders one view of the scene,
+// and the refraction is that same image. A second binding for the same
+// texture was a null descriptor waiting to happen.
 @group(0) @binding(3) var normal_map: texture_2d<f32>;
 
 @vertex
@@ -69,9 +71,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let perturbed_normal = normalize(input.world_normal + normal_tangent * 0.3);
 
     let refl_dims = textureDimensions(reflection_texture);
-    let refr_dims = textureDimensions(refraction_texture);
+    let refr_dims = textureDimensions(reflection_texture);
     let reflection_color = textureLoad(reflection_texture, clamp_texel(input.tex_coord, refl_dims), 0).rgb;
-    let refraction_color = textureLoad(refraction_texture, clamp_texel(input.tex_coord, refr_dims), 0).rgb;
+    let refraction_color = textureLoad(reflection_texture, clamp_texel(input.tex_coord, refr_dims), 0).rgb;
 
     let fresnel = pow(1.0 - max(dot(perturbed_normal, vec3<f32>(0.0, 1.0, 0.0)), 0.0), 3.0);
     let color = mix(refraction_color, reflection_color, fresnel);

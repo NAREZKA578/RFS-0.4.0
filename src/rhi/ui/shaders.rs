@@ -67,7 +67,12 @@ pub struct UiShaderSource {
 /// Owns the UI shader modules and the device they were built on.
 pub struct UiShaderManager {
     device: Arc<Device>,
+    /// The vertex-stage modules (`vs_main`).
     modules: HashMap<UiShaderType, ShaderModule>,
+    /// The fragment-stage modules (`fs_main`): DXIL is per-stage, so the two
+    /// stages are two modules even though SPIR-V carries both entry points in
+    /// one blob.
+    fragments: HashMap<UiShaderType, ShaderModule>,
     sources: HashMap<UiShaderType, UiShaderSource>,
 }
 
@@ -76,6 +81,7 @@ impl UiShaderManager {
         Self {
             device,
             modules: HashMap::new(),
+            fragments: HashMap::new(),
             sources: HashMap::new(),
         }
     }
@@ -86,50 +92,85 @@ impl UiShaderManager {
     /// handle: the pipeline built from it would fail later, at draw time, with
     /// an error pointing at the wrong place.
     pub fn load(&mut self, shader_type: UiShaderType, spirv: &[u8]) -> UiResult<()> {
-        if spirv.is_empty() {
-            return Err(UiError::ShaderCompilationFailed(format!(
-                "{}: SPIR-V is empty",
-                shader_type.source_filename()
-            )));
-        }
-        // SPIR-V is five 32-bit words: magic, version, generator, bound, schema.
-        // A blob shorter than that cannot be a module, and handing it to the
-        // driver produces an error that does not name the real problem.
-        let word_aligned = spirv.len().is_multiple_of(4);
-        if !word_aligned || spirv.len() < 20 {
-            return Err(UiError::ShaderCompilationFailed(format!(
-                "{}: SPIR-V is {} bytes, which is neither a whole number of words nor at least a header",
-                shader_type.source_filename(),
-                spirv.len()
-            )));
-        }
+        self.load_stages(shader_type, crate::shader::ShaderStages::from(spirv))
+    }
 
-        let module = self
-            .device
-            .create_shader_module(&ShaderModuleDesc {
-                code: spirv.to_vec(),
-                format: ShaderFormat::SpirV,
-                entry_point: Some(UiShaderType::VERTEX_ENTRY.to_string()),
-                name: Some(shader_type.source_filename().to_string()),
-            })
-            .map_err(|e| {
-                UiError::ShaderCompilationFailed(format!(
-                    "{}: the backend refused the shader module: {e}",
-                    shader_type.source_filename()
-                ))
-            })?;
+    /// Per-stage form: SPIR-V carries both entry points in one blob, DXIL not.
+    pub fn load_stages(
+        &mut self,
+        shader_type: UiShaderType,
+        stages: crate::shader::ShaderStages,
+    ) -> UiResult<()> {
+        let len = stages.vertex.len();
+        let vertex = self.build(shader_type, stages.vertex, UiShaderType::VERTEX_ENTRY)?;
+        let fragment = match self.build(shader_type, stages.fragment, UiShaderType::FRAGMENT_ENTRY)
+        {
+            Ok(fragment) => fragment,
+            Err(e) => {
+                // The vertex module was created but never stored: without
+                // this release it leaks until device teardown.
+                self.device.release_shader_module(&vertex);
+                return Err(e);
+            }
+        };
 
         self.sources.insert(
             shader_type,
             UiShaderSource {
                 shader_type,
-                spirv_len: spirv.len(),
+                spirv_len: len,
             },
         );
-        if let Some(old) = self.modules.insert(shader_type, module) {
+        if let Some(old) = self.modules.insert(shader_type, vertex) {
+            self.device.release_shader_module(&old);
+        }
+        if let Some(old) = self.fragments.insert(shader_type, fragment) {
             self.device.release_shader_module(&old);
         }
         Ok(())
+    }
+
+    /// Build one stage's module, with the SPIR-V shape checks only where the
+    /// bytes really are SPIR-V.
+    fn build(
+        &self,
+        shader_type: UiShaderType,
+        code: Vec<u8>,
+        entry: &str,
+    ) -> UiResult<ShaderModule> {
+        if code.is_empty() {
+            return Err(UiError::ShaderCompilationFailed(format!(
+                "{}: the {entry} module is empty",
+                shader_type.source_filename()
+            )));
+        }
+        if ShaderFormat::from_bytes(&code) == Some(ShaderFormat::SpirV) {
+            // SPIR-V is five 32-bit words: magic, version, generator, bound,
+            // schema. A blob shorter than that cannot be a module, and handing
+            // it to the driver produces an error that does not name the real
+            // problem.
+            let word_aligned = code.len().is_multiple_of(4);
+            if !word_aligned || code.len() < 20 {
+                return Err(UiError::ShaderCompilationFailed(format!(
+                    "{}: SPIR-V is {} bytes, which is neither a whole number of words nor at least a header",
+                    shader_type.source_filename(),
+                    code.len()
+                )));
+            }
+        }
+        self.device
+            .create_shader_module(&ShaderModuleDesc {
+                code,
+                format: ShaderFormat::SpirV,
+                entry_point: Some(entry.to_string()),
+                name: Some(shader_type.source_filename().to_string()),
+            })
+            .map_err(|e| {
+                UiError::ShaderCompilationFailed(format!(
+                    "{}: the backend refused the {entry} shader module: {e}",
+                    shader_type.source_filename()
+                ))
+            })
     }
 
     /// Load every shader the renderer needs.
@@ -164,8 +205,20 @@ impl UiShaderManager {
         })
     }
 
+    /// The fragment-stage module for `shader_type`, or an error naming what is
+    /// missing (the same contract as [`Self::module`]).
+    pub fn fragment(&self, shader_type: UiShaderType) -> UiResult<&ShaderModule> {
+        self.fragments.get(&shader_type).ok_or_else(|| {
+            UiError::ShaderCompilationFailed(format!(
+                "{} has no fragment module loaded; loaded: {}",
+                shader_type.source_filename(),
+                describe_loaded(&self.sources),
+            ))
+        })
+    }
+
     pub fn is_loaded(&self, shader_type: UiShaderType) -> bool {
-        self.modules.contains_key(&shader_type)
+        self.modules.contains_key(&shader_type) && self.fragments.contains_key(&shader_type)
     }
 
     /// Provenance for a loaded shader, if it was recorded.
@@ -183,6 +236,9 @@ impl UiShaderManager {
     /// releasing keeps them in the backend teardown list until device destruction.
     pub fn release_all(&mut self) {
         for (_, module) in self.modules.drain() {
+            self.device.release_shader_module(&module);
+        }
+        for (_, module) in self.fragments.drain() {
             self.device.release_shader_module(&module);
         }
         self.sources.clear();
